@@ -86,10 +86,18 @@ class TestDeterministicSimulation:
         assert m.slippage_points == 3.0
         assert m.seed == 42
         assert m.nominal_rr == 4.0
-        assert m.net_rr_after_costs < m.nominal_rr  # costs must reduce effective R:R
+        assert 3.85 < m.net_rr_after_costs < m.nominal_rr  # ~2.1% friction on 1000-pt SL
         assert m.rr_target == 4.0
         assert m.account_equity == 10000.0
         assert m.risk_pct == 1.0
+        assert m.expectancy_per_trade_usd > 0
+        executed = [t for t in m.trade_log if t["outcome"] in {"WIN", "LOSS"}]
+        assert executed
+        assert executed[0]["lot_size"] == 0.10
+        assert 3000.0 <= executed[0]["entry_price"] <= 4000.0
+        assert abs(executed[0]["entry_price"] - executed[0]["stop_loss"]) == pytest.approx(
+            10.0, abs=0.02
+        )
 
     def test_spread_rejected_signals_tracked(self) -> None:
         """Spread rejections should be explicitly tracked."""
@@ -363,7 +371,8 @@ class TestBatchPipeline:
             dispatch_telegram=False,
         )
 
-        assert result.status not in {"FROZEN_HALT", "THROTTLED_NON_ESSENTIAL"}
+        assert result.status == "PROMOTED"
+        assert result.promoted is True
         assert set(result.rr_results.keys()) == {"2.0", "3.0", "4.0", "5.0"}
         assert result.comparison_table != ""
 

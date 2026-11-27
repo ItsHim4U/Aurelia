@@ -154,19 +154,23 @@ def simulate_xau_rr_strategy(
     rng = random.Random(seed)
     extra = params or {}
 
-    # Deterministic bar generation parameters
-    base_price = extra.get("base_price", 2350.0)
-    volatility = extra.get("volatility", 0.008)
-    signal_probability = extra.get("signal_probability", 0.15)
-    base_win_rate = extra.get("base_win_rate", 0.42)
+    # Deterministic bar generation parameters (XAU/USD around 3500.00, 1.00 USD = 100 points)
+    base_price = float(extra.get("base_price", 3500.0))
+    volatility = float(extra.get("volatility", 0.008))
+    signal_probability = float(extra.get("signal_probability", 0.15))
+    base_win_rate = float(extra.get("base_win_rate", 0.42))
 
     # Risk/sizing: $100 max risk (1% of $10,000), round down to 0.01 lots
+    # 1 standard lot = 100 oz; 1 point = $0.01/oz => $1.00 per point per standard lot
     max_risk_usd = account_equity * (risk_pct / 100.0)
-    point_value_per_lot = 100.0  # XAU: $100 per point per standard lot
+    point_size_usd = 0.01
+    point_value_per_lot = 1.0
 
-    # Risk per trade in points (SL distance)
-    sl_distance_points = extra.get("sl_distance_points", 15.0)
+    # Risk per trade in points (SL distance calibrated to realistic 500-1500 pts = $5-$15/oz)
+    sl_distance_points = float(extra.get("sl_distance_points", 1000.0))
     tp_distance_points = sl_distance_points * rr_target
+    sl_price_offset = sl_distance_points * point_size_usd
+    tp_price_offset = tp_distance_points * point_size_usd
 
     # Lot size: risk / (SL_distance * point_value), floor to 0.01
     raw_lot_size = max_risk_usd / (sl_distance_points * point_value_per_lot)
@@ -226,12 +230,12 @@ def simulate_xau_rr_strategy(
 
         if direction == "LONG":
             entry = round(bar_price, 2)
-            sl = round(entry - sl_distance_points, 2)
-            tp = round(entry + tp_distance_points, 2)
+            sl = round(entry - sl_price_offset, 2)
+            tp = round(entry + tp_price_offset, 2)
         else:
             entry = round(bar_price, 2)
-            sl = round(entry + sl_distance_points, 2)
-            tp = round(entry - tp_distance_points, 2)
+            sl = round(entry + sl_price_offset, 2)
+            tp = round(entry - tp_price_offset, 2)
 
         # Win/loss outcome (deterministic from seed)
         # Adjust win rate slightly based on R:R (higher R:R → lower win rate)
