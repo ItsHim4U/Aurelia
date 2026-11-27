@@ -21,7 +21,9 @@ from aurelia.charter import (
     validate_charter_rules,
 )
 from aurelia.config import LOCKED_ROSTER, Settings, get_active_roster, get_settings
+from aurelia.drills import generate_daily_drill, grade_drill_submission
 from aurelia.graph import AureliaState, compile_founding_core
+from aurelia.job_hunt import generate_job_hunt_batch
 from aurelia.ledger import (
     BoardPacketRecord,
     LedgerRepository,
@@ -37,6 +39,12 @@ from aurelia.verdicts import (
     RunNotAwaitingVerdictError,
     RunNotFoundError,
     apply_founder_verdict,
+)
+from aurelia.xau_backtester import (
+    DEFAULT_SEED,
+    DEFAULT_SLIPPAGE_POINTS,
+    DEFAULT_SPREAD_POINTS,
+    run_xau_backtest_batch,
 )
 
 
@@ -113,6 +121,44 @@ class FounderVerdictResponse(BaseModel):
     system_frozen: bool
 
 
+class DrillGenerateRequest(BaseModel):
+    """Request payload to generate a Seat #2 DS/AI active-recall drill."""
+
+    topic: str | None = None
+    difficulty: str = "senior"
+    dispatch_telegram: bool = True
+
+
+class DrillAnswerRequest(BaseModel):
+    """Request payload to submit a Founder answer for Seat #6 blind grading."""
+
+    answer: str | None = None
+    founder_answer: str | None = None
+    dispatch_telegram: bool = True
+
+    def resolved_answer(self) -> str:
+        text = (self.answer if self.answer is not None else self.founder_answer) or ""
+        return text.strip()
+
+
+class JobHuntGenerateRequest(BaseModel):
+    """Request payload to generate xdityx-mapped job-hunt targets with Seat #6 QA."""
+
+    count: int = Field(default=3, ge=1, le=10)
+    dispatch_telegram: bool = True
+
+
+class XauBacktestRequest(BaseModel):
+    """Request payload to run a deterministic XAU/USD R:R batch backtest."""
+
+    rr_targets: list[float] | None = None
+    seed: int = DEFAULT_SEED
+    spread_points: float = DEFAULT_SPREAD_POINTS
+    slippage_points: float = DEFAULT_SLIPPAGE_POINTS
+    is_essential: bool = False
+    dispatch_telegram: bool = True
+
+
 def get_app_settings(request: Request) -> Settings:
     """Resolve active runtime settings from app state."""
     return request.app.state.settings
@@ -160,6 +206,7 @@ def get_scheduler(request: Request) -> ISTGovernanceScheduler:
 
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
 LedgerDep = Annotated[LedgerRepository, Depends(get_ledger)]
+RouterDep = Annotated[SeatModelRouter, Depends(get_router)]
 GraphDep = Annotated[CompiledStateGraph[Any], Depends(get_founding_graph)]
 TelegramDep = Annotated[TelegramBridge, Depends(get_telegram_bridge)]
 SchedulerDep = Annotated[ISTGovernanceScheduler, Depends(get_scheduler)]
@@ -522,6 +569,255 @@ def create_app(
                 detail="Telegram webhook payload must be a JSON object.",
             )
         return bridge.handle_update(update)
+
+    @app.post("/drills/generate")
+    def generate_drill_endpoint(
+        app_settings: SettingsDep,
+        repo: LedgerDep,
+        seat_router: RouterDep,
+        bridge: TelegramDep,
+        payload: DrillGenerateRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload or DrillGenerateRequest()
+        try:
+            result = generate_daily_drill(
+                topic=req.topic,
+                difficulty=req.difficulty,
+                ledger=repo,
+                router=seat_router,
+                telegram_bridge=bridge if req.dispatch_telegram else None,
+                settings=app_settings,
+            )
+        except SpendGateBlockedError as exc:
+            is_frozen = repo.is_system_frozen() or app_settings.system_frozen
+            code = (
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if is_frozen
+                else status.HTTP_429_TOO_MANY_REQUESTS
+            )
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        return {
+            "drill_id": result.drill.id,
+            "run_id": result.run_id,
+            "ist_date": result.drill.ist_date,
+            "topic": result.drill.topic,
+            "difficulty": result.drill.difficulty,
+            "status": result.drill.status,
+            "question_prompt": result.drill.question_payload.get("question_prompt"),
+            "constraints": result.drill.question_payload.get("constraints", []),
+            "prompt_message": result.prompt_message,
+        }
+
+    @app.post("/drills/{drill_id}/answer")
+    def answer_drill_endpoint(
+        drill_id: int,
+        payload: DrillAnswerRequest,
+        app_settings: SettingsDep,
+        repo: LedgerDep,
+        seat_router: RouterDep,
+        bridge: TelegramDep,
+    ) -> dict[str, Any]:
+        answer_text = payload.resolved_answer()
+        if not answer_text:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="answer (or founder_answer) must be non-empty.",
+            )
+        try:
+            graded = grade_drill_submission(
+                drill_id=drill_id,
+                founder_answer=answer_text,
+                ledger=repo,
+                router=seat_router,
+                telegram_bridge=bridge if payload.dispatch_telegram else None,
+                settings=app_settings,
+            )
+        except SpendGateBlockedError as exc:
+            is_frozen = repo.is_system_frozen() or app_settings.system_frozen
+            code = (
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if is_frozen
+                else status.HTTP_429_TOO_MANY_REQUESTS
+            )
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+        except LookupError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+
+        return {
+            "drill_id": graded.drill.id,
+            "status": graded.drill.status,
+            "score": graded.score,
+            "strengths": graded.strengths,
+            "blind_spots": graded.blind_spots,
+            "optimal_interview_framing": graded.optimal_interview_framing,
+            "accuracy_stats": graded.accuracy_stats,
+            "feedback_message": graded.feedback_message,
+        }
+
+    @app.get("/drills/stats")
+    def drill_stats_endpoint(repo: LedgerDep) -> dict[str, Any]:
+        stats = dict(repo.get_drill_accuracy_stats(days=7))
+        latest_open = repo.get_latest_open_drill()
+        stats["latest_open_drill_id"] = latest_open.id if latest_open is not None else None
+        return stats
+
+    @app.post("/jobs/generate")
+    def generate_jobs_endpoint(
+        app_settings: SettingsDep,
+        repo: LedgerDep,
+        seat_router: RouterDep,
+        bridge: TelegramDep,
+        payload: JobHuntGenerateRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload or JobHuntGenerateRequest()
+        try:
+            batch = generate_job_hunt_batch(
+                count=req.count,
+                ledger=repo,
+                router=seat_router,
+                telegram_bridge=bridge if req.dispatch_telegram else None,
+                settings=app_settings,
+            )
+        except SpendGateBlockedError as exc:
+            is_frozen = repo.is_system_frozen() or app_settings.system_frozen
+            code = (
+                status.HTTP_503_SERVICE_UNAVAILABLE
+                if is_frozen
+                else status.HTTP_429_TOO_MANY_REQUESTS
+            )
+            raise HTTPException(status_code=code, detail=str(exc)) from exc
+
+        return {
+            "run_id": batch.run_id,
+            "requested_count": batch.requested_count,
+            "effective_count": batch.effective_count,
+            "throttled_by_soft_cap": batch.throttled_by_soft_cap,
+            "qa_status": batch.qa_status,
+            "qa_notes": batch.qa_notes,
+            "weekly_stats": batch.weekly_stats,
+            "targets": [
+                {
+                    "id": t.id,
+                    "company_tier": t.company_tier,
+                    "target_company": t.target_company,
+                    "role_title": t.role_title,
+                    "mapped_repo": t.mapped_repo,
+                    "qa_status": t.qa_status,
+                    "application_status": t.application_status,
+                    "pitch_brief": t.pitch_brief,
+                }
+                for t in batch.targets
+            ],
+            "summary_message": batch.summary_message,
+        }
+
+    @app.post("/xau/backtest")
+    def run_xau_backtest_endpoint(
+        app_settings: SettingsDep,
+        repo: LedgerDep,
+        seat_router: RouterDep,
+        bridge: TelegramDep,
+        payload: XauBacktestRequest | None = None,
+    ) -> dict[str, Any]:
+        req = payload or XauBacktestRequest()
+        result = run_xau_backtest_batch(
+            rr_targets=req.rr_targets,
+            seed=req.seed,
+            spread_points=req.spread_points,
+            slippage_points=req.slippage_points,
+            is_essential=req.is_essential,
+            dispatch_telegram=req.dispatch_telegram,
+            ledger=repo,
+            router=seat_router,
+            settings=app_settings,
+            telegram_bridge=bridge if req.dispatch_telegram else None,
+        )
+        if result.status == "FROZEN_HALT":
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="System frozen ($4.00 hard-cap halt active).",
+            )
+        if result.status == "THROTTLED_NON_ESSENTIAL":
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Soft-cap throttle active ($2.50): non-essential Seat #5 batch paused.",
+            )
+        if result.status == "SEAT4_REJECTED":
+            issues = "; ".join(result.seat4_validation.get("issues", []))
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Seat #4 rejected parameters: {issues}",
+            )
+
+        return {
+            "run_id": result.run_id,
+            "ist_date": result.ist_date,
+            "seed": result.seed,
+            "spread_points": result.spread_points,
+            "slippage_points": result.slippage_points,
+            "status": result.status,
+            "promoted": result.promoted,
+            "comparison_table": result.comparison_table,
+            "seat4_validation": result.seat4_validation,
+            "seat6_qa": result.seat6_qa,
+            "rr_results": {
+                k: {
+                    "seed": m.seed,
+                    "rr_target": m.rr_target,
+                    "nominal_rr": m.nominal_rr,
+                    "net_rr_after_costs": m.net_rr_after_costs,
+                    "spread_points": m.spread_points,
+                    "slippage_points": m.slippage_points,
+                    "total_signals": m.total_signals,
+                    "spread_rejected_signals": m.spread_rejected_signals,
+                    "executed_trades": m.executed_trades,
+                    "wins": m.wins,
+                    "losses": m.losses,
+                    "win_rate": m.win_rate,
+                    "gross_pnl_usd": m.gross_pnl_usd,
+                    "net_pnl_usd": m.net_pnl_usd,
+                    "expectancy_per_trade_usd": m.expectancy_per_trade_usd,
+                    "profit_factor": m.profit_factor,
+                    "max_drawdown_usd": m.max_drawdown_usd,
+                    "max_drawdown_pct": m.max_drawdown_pct,
+                }
+                for k, m in result.rr_results.items()
+            },
+        }
+
+    @app.get("/xau/backtests")
+    def list_xau_backtests_endpoint(
+        repo: LedgerDep,
+        limit: int = 20,
+        run_id: str | None = None,
+    ) -> dict[str, Any]:
+        runs = repo.list_backtest_runs(limit=limit, run_id=run_id)
+        return {
+            "runs": [
+                {
+                    "id": r.id,
+                    "run_id": r.run_id,
+                    "ist_date": r.ist_date,
+                    "seed": r.seed,
+                    "rr_target": r.rr_target,
+                    "max_spread_points": r.max_spread_points,
+                    "slippage_points": r.slippage_points,
+                    "params_payload": r.params_payload,
+                    "metrics_payload": r.metrics_payload,
+                    "seat4_validation": r.seat4_validation,
+                    "qa_status": r.qa_status,
+                    "qa_notes": r.qa_notes,
+                    "promoted": r.promoted,
+                    "created_at": r.created_at.isoformat(),
+                }
+                for r in runs
+            ]
+        }
 
     return app
 

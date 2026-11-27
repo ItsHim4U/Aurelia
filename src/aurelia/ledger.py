@@ -4,7 +4,7 @@ import json
 import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, Protocol, TypeVar
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -128,6 +128,75 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_governance_rollups_ist_date_type
         ON governance_rollups (ist_date, rollup_type)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS ds_drill_sessions (
+        id BIGSERIAL PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        ist_date TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        difficulty TEXT NOT NULL,
+        question_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        founder_response TEXT NULL,
+        seat6_score NUMERIC(5, 2) NULL,
+        seat6_feedback JSONB NULL,
+        status TEXT NOT NULL DEFAULT 'AWAITING_ANSWER',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        graded_at TIMESTAMPTZ NULL
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_ds_drill_sessions_status_created
+        ON ds_drill_sessions (status, created_at DESC)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_ds_drill_sessions_ist_date
+        ON ds_drill_sessions (ist_date)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS job_hunt_targets (
+        id BIGSERIAL PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        ist_date TEXT NOT NULL,
+        company_tier TEXT NOT NULL,
+        role_title TEXT NOT NULL,
+        target_company TEXT NOT NULL,
+        mapped_repo TEXT NOT NULL,
+        pitch_brief JSONB NOT NULL DEFAULT '{}'::jsonb,
+        qa_status TEXT NOT NULL DEFAULT 'PENDING',
+        application_status TEXT NOT NULL DEFAULT 'SHORTLISTED',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_job_hunt_targets_ist_date
+        ON job_hunt_targets (ist_date)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS xau_backtest_runs (
+        id BIGSERIAL PRIMARY KEY,
+        run_id TEXT NOT NULL,
+        ist_date TEXT NOT NULL,
+        seed INTEGER NOT NULL,
+        rr_target NUMERIC(4, 2) NOT NULL,
+        max_spread_points NUMERIC(6, 2) NOT NULL DEFAULT 30.0,
+        slippage_points NUMERIC(6, 2) NOT NULL,
+        params_payload JSONB,
+        metrics_payload JSONB,
+        seat4_validation JSONB NULL,
+        qa_status TEXT NOT NULL DEFAULT 'PENDING',
+        qa_notes TEXT NULL,
+        promoted BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_xau_backtest_runs_run_id
+        ON xau_backtest_runs (run_id)
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_xau_backtest_runs_ist_date
+        ON xau_backtest_runs (ist_date)
     """,
 )
 
@@ -316,6 +385,61 @@ class GovernanceRollupRecord:
     id: int | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class DSDrillSessionRecord:
+    """Persisted DS/AI active-recall drill session and optional Seat #6 blind grade."""
+
+    run_id: str
+    ist_date: str
+    topic: str
+    difficulty: str
+    question_payload: dict[str, Any]
+    founder_response: str | None = None
+    seat6_score: float | None = None
+    seat6_feedback: dict[str, Any] | None = None
+    status: str = "AWAITING_ANSWER"
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    graded_at: datetime | None = None
+    id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class JobHuntTargetRecord:
+    """Persisted xdityx repository-mapped job-hunt target package."""
+
+    run_id: str
+    ist_date: str
+    company_tier: str
+    role_title: str
+    target_company: str
+    mapped_repo: str
+    pitch_brief: dict[str, Any]
+    qa_status: str = "PENDING"
+    application_status: str = "SHORTLISTED"
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    id: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class BacktestRunRecord:
+    """Persisted XAU/USD R:R batch backtest run record."""
+
+    run_id: str
+    ist_date: str
+    seed: int
+    rr_target: float
+    max_spread_points: float
+    slippage_points: float
+    params_payload: dict[str, Any]
+    metrics_payload: dict[str, Any]
+    seat4_validation: dict[str, Any] | None = None
+    qa_status: str = "PENDING"
+    qa_notes: str | None = None
+    promoted: bool = False
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    id: int | None = None
+
+
 class SpendAlertSender(Protocol):
     """Callback interface for dispatching zero-spend Telegram spend-cap alerts."""
 
@@ -382,6 +506,77 @@ class LedgerRepository(Protocol):
         ist_date: str | None = None,
     ) -> GovernanceRollupRecord | None: ...
 
+    def get_latest_approved_charter(self) -> CharterRecord | None: ...
+
+    def create_drill_session(self, session: DSDrillSessionRecord) -> DSDrillSessionRecord: ...
+
+    def get_drill_session(self, drill_id: int) -> DSDrillSessionRecord | None: ...
+
+    def get_latest_open_drill(self) -> DSDrillSessionRecord | None: ...
+
+    def update_drill_grade(
+        self,
+        drill_id: int,
+        *,
+        founder_response: str,
+        seat6_score: float,
+        seat6_feedback: dict[str, Any],
+        status: str = "GRADED",
+        graded_at: datetime | None = None,
+    ) -> DSDrillSessionRecord | None: ...
+
+    def list_drill_sessions(
+        self,
+        limit: int = 20,
+        status: str | None = None,
+    ) -> list[DSDrillSessionRecord]: ...
+
+    def get_drill_accuracy_stats(self, days: int = 7) -> dict[str, Any]: ...
+
+    def save_job_hunt_target(self, target: JobHuntTargetRecord) -> JobHuntTargetRecord: ...
+
+    def list_job_hunt_targets(
+        self,
+        limit: int = 20,
+        ist_date: str | None = None,
+    ) -> list[JobHuntTargetRecord]: ...
+
+    def get_weekly_job_hunt_stats(self, days: int = 7) -> dict[str, Any]: ...
+
+    def save_backtest_run(
+        self,
+        *,
+        run_id: str,
+        ist_date: str,
+        seed: int,
+        rr_target: float,
+        max_spread_points: float,
+        slippage_points: float,
+        params_payload: dict[str, Any] | None = None,
+        metrics_payload: dict[str, Any] | None = None,
+        seat4_validation: dict[str, Any] | None = None,
+        qa_status: str = "PENDING",
+        qa_notes: str | None = None,
+        promoted: bool = False,
+    ) -> BacktestRunRecord: ...
+
+    def get_backtest_run(self, backtest_id: int) -> BacktestRunRecord | None: ...
+
+    def list_backtest_runs(
+        self,
+        limit: int = 20,
+        run_id: str | None = None,
+    ) -> list[BacktestRunRecord]: ...
+
+    def update_backtest_qa_and_promotion(
+        self,
+        backtest_id: int,
+        *,
+        qa_status: str,
+        qa_notes: str | None = None,
+        promoted: bool,
+    ) -> BacktestRunRecord | None: ...
+
 
 def _ensure_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
@@ -436,6 +631,12 @@ class InMemoryLedgerRepository:
         self.telegram_alerts_sent: dict[tuple[str, str], datetime] = {}
         self.luna_sessions: dict[str, LunaTelegramSession] = {}
         self.governance_rollups: list[GovernanceRollupRecord] = []
+        self.drill_sessions: dict[int, DSDrillSessionRecord] = {}
+        self._next_drill_id: int = 1
+        self.job_hunt_targets: dict[int, JobHuntTargetRecord] = {}
+        self._next_job_target_id: int = 1
+        self.backtest_runs: dict[int, BacktestRunRecord] = {}
+        self._next_backtest_id: int = 1
 
     def ensure_schema(self) -> None:
         return None
@@ -638,6 +839,265 @@ class InMemoryLedgerRepository:
             limit=1,
         )
         return matches[0] if matches else None
+
+    def get_latest_approved_charter(self) -> CharterRecord | None:
+        approved = [
+            c
+            for c in self.charters.values()
+            if c.status.upper() in {"APPROVED", "ACCEPTED"}
+        ]
+        if not approved:
+            return None
+        approved.sort(
+            key=lambda c: (
+                _ensure_utc(c.approved_at)
+                if c.approved_at is not None
+                else datetime.min.replace(tzinfo=UTC),
+                c.version,
+            ),
+            reverse=True,
+        )
+        return approved[0]
+
+    def create_drill_session(self, session: DSDrillSessionRecord) -> DSDrillSessionRecord:
+        drill_id = session.id if session.id is not None else self._next_drill_id
+        self._next_drill_id = max(self._next_drill_id + 1, drill_id + 1)
+        stored = DSDrillSessionRecord(
+            id=drill_id,
+            run_id=session.run_id,
+            ist_date=session.ist_date,
+            topic=session.topic,
+            difficulty=session.difficulty,
+            question_payload=dict(session.question_payload),
+            founder_response=session.founder_response,
+            seat6_score=session.seat6_score,
+            seat6_feedback=(
+                dict(session.seat6_feedback) if session.seat6_feedback is not None else None
+            ),
+            status=session.status,
+            created_at=session.created_at,
+            graded_at=session.graded_at,
+        )
+        self.drill_sessions[drill_id] = stored
+        return stored
+
+    def get_drill_session(self, drill_id: int) -> DSDrillSessionRecord | None:
+        return self.drill_sessions.get(int(drill_id))
+
+    def get_latest_open_drill(self) -> DSDrillSessionRecord | None:
+        open_drills = [
+            d for d in self.drill_sessions.values() if d.status == "AWAITING_ANSWER"
+        ]
+        if not open_drills:
+            return None
+        open_drills.sort(key=lambda d: (_ensure_utc(d.created_at), d.id or 0), reverse=True)
+        return open_drills[0]
+
+    def update_drill_grade(
+        self,
+        drill_id: int,
+        *,
+        founder_response: str,
+        seat6_score: float,
+        seat6_feedback: dict[str, Any],
+        status: str = "GRADED",
+        graded_at: datetime | None = None,
+    ) -> DSDrillSessionRecord | None:
+        existing = self.drill_sessions.get(int(drill_id))
+        if existing is None:
+            return None
+        updated = DSDrillSessionRecord(
+            id=existing.id,
+            run_id=existing.run_id,
+            ist_date=existing.ist_date,
+            topic=existing.topic,
+            difficulty=existing.difficulty,
+            question_payload=dict(existing.question_payload),
+            founder_response=founder_response,
+            seat6_score=round(float(seat6_score), 2),
+            seat6_feedback=dict(seat6_feedback),
+            status=status,
+            created_at=existing.created_at,
+            graded_at=graded_at or datetime.now(UTC),
+        )
+        self.drill_sessions[int(drill_id)] = updated
+        return updated
+
+    def list_drill_sessions(
+        self,
+        limit: int = 20,
+        status: str | None = None,
+    ) -> list[DSDrillSessionRecord]:
+        items = [
+            d
+            for d in self.drill_sessions.values()
+            if status is None or d.status == status
+        ]
+        items.sort(key=lambda d: (_ensure_utc(d.created_at), d.id or 0), reverse=True)
+        return items[:limit]
+
+    def get_drill_accuracy_stats(self, days: int = 7) -> dict[str, Any]:
+        ist_tz = self._ist_tz()
+        cutoff = datetime.now(ist_tz).date() - timedelta(days=max(0, days - 1))
+        graded = [
+            d
+            for d in self.drill_sessions.values()
+            if d.status == "GRADED"
+            and d.seat6_score is not None
+            and _ensure_utc(d.graded_at or d.created_at).astimezone(ist_tz).date() >= cutoff
+        ]
+        open_count = sum(
+            1 for d in self.drill_sessions.values() if d.status == "AWAITING_ANSWER"
+        )
+        graded_count = len(graded)
+        avg_score = (
+            round(sum(float(d.seat6_score or 0.0) for d in graded) / graded_count, 2)
+            if graded_count > 0
+            else 0.0
+        )
+        passing_count = sum(1 for d in graded if float(d.seat6_score or 0.0) >= 80.0)
+        return {
+            "window_days": days,
+            "graded_count": graded_count,
+            "passing_count": passing_count,
+            "accuracy_pct": avg_score,
+            "charter_kpi_target_pct": 80.0,
+            "meets_kpi": graded_count > 0 and avg_score >= 80.0,
+            "open_drills_count": open_count,
+        }
+
+    def save_job_hunt_target(self, target: JobHuntTargetRecord) -> JobHuntTargetRecord:
+        target_id = target.id if target.id is not None else self._next_job_target_id
+        self._next_job_target_id = max(self._next_job_target_id + 1, target_id + 1)
+        stored = JobHuntTargetRecord(
+            id=target_id,
+            run_id=target.run_id,
+            ist_date=target.ist_date,
+            company_tier=target.company_tier,
+            role_title=target.role_title,
+            target_company=target.target_company,
+            mapped_repo=target.mapped_repo,
+            pitch_brief=dict(target.pitch_brief),
+            qa_status=target.qa_status,
+            application_status=target.application_status,
+            created_at=target.created_at,
+        )
+        self.job_hunt_targets[target_id] = stored
+        return stored
+
+    def list_job_hunt_targets(
+        self,
+        limit: int = 20,
+        ist_date: str | None = None,
+    ) -> list[JobHuntTargetRecord]:
+        items = [
+            t
+            for t in self.job_hunt_targets.values()
+            if ist_date is None or t.ist_date == ist_date
+        ]
+        items.sort(key=lambda t: (_ensure_utc(t.created_at), t.id or 0), reverse=True)
+        return items[:limit]
+
+    def get_weekly_job_hunt_stats(self, days: int = 7) -> dict[str, Any]:
+        ist_tz = self._ist_tz()
+        cutoff = datetime.now(ist_tz).date() - timedelta(days=max(0, days - 1))
+        recent = [
+            t
+            for t in self.job_hunt_targets.values()
+            if _ensure_utc(t.created_at).astimezone(ist_tz).date() >= cutoff
+        ]
+        qa_passed = sum(1 for t in recent if t.qa_status.upper() == "PASSED")
+        return {
+            "window_days": days,
+            "total_targets": len(recent),
+            "qa_passed_count": qa_passed,
+            "charter_kpi_target": 3,
+            "meets_kpi": len(recent) >= 3,
+        }
+
+    def save_backtest_run(
+        self,
+        *,
+        run_id: str,
+        ist_date: str,
+        seed: int,
+        rr_target: float,
+        max_spread_points: float,
+        slippage_points: float,
+        params_payload: dict[str, Any] | None = None,
+        metrics_payload: dict[str, Any] | None = None,
+        seat4_validation: dict[str, Any] | None = None,
+        qa_status: str = "PENDING",
+        qa_notes: str | None = None,
+        promoted: bool = False,
+    ) -> BacktestRunRecord:
+        bt_id = self._next_backtest_id
+        self._next_backtest_id += 1
+        record = BacktestRunRecord(
+            id=bt_id,
+            run_id=run_id,
+            ist_date=ist_date,
+            seed=seed,
+            rr_target=rr_target,
+            max_spread_points=max_spread_points,
+            slippage_points=slippage_points,
+            params_payload=dict(params_payload) if params_payload else {},
+            metrics_payload=dict(metrics_payload) if metrics_payload else {},
+            seat4_validation=dict(seat4_validation) if seat4_validation else None,
+            qa_status=qa_status,
+            qa_notes=qa_notes,
+            promoted=promoted,
+        )
+        self.backtest_runs[bt_id] = record
+        return record
+
+    def get_backtest_run(self, backtest_id: int) -> BacktestRunRecord | None:
+        return self.backtest_runs.get(int(backtest_id))
+
+    def list_backtest_runs(
+        self,
+        limit: int = 20,
+        run_id: str | None = None,
+    ) -> list[BacktestRunRecord]:
+        items = [
+            r
+            for r in self.backtest_runs.values()
+            if run_id is None or r.run_id == run_id
+        ]
+        items.sort(key=lambda r: (_ensure_utc(r.created_at), r.id or 0), reverse=True)
+        return items[:limit]
+
+    def update_backtest_qa_and_promotion(
+        self,
+        backtest_id: int,
+        *,
+        qa_status: str,
+        qa_notes: str | None = None,
+        promoted: bool,
+    ) -> BacktestRunRecord | None:
+        existing = self.backtest_runs.get(int(backtest_id))
+        if existing is None:
+            return None
+        updated = BacktestRunRecord(
+            id=existing.id,
+            run_id=existing.run_id,
+            ist_date=existing.ist_date,
+            seed=existing.seed,
+            rr_target=existing.rr_target,
+            max_spread_points=existing.max_spread_points,
+            slippage_points=existing.slippage_points,
+            params_payload=dict(existing.params_payload),
+            metrics_payload=dict(existing.metrics_payload),
+            seat4_validation=(
+                dict(existing.seat4_validation) if existing.seat4_validation else None
+            ),
+            qa_status=qa_status,
+            qa_notes=qa_notes,
+            promoted=promoted,
+            created_at=existing.created_at,
+        )
+        self.backtest_runs[int(backtest_id)] = updated
+        return updated
 
 
 class PostgresLedgerRepository:
@@ -1121,3 +1581,411 @@ class PostgresLedgerRepository:
             limit=1,
         )
         return matches[0] if matches else None
+
+
+    def get_latest_approved_charter(self) -> CharterRecord | None:
+        sql = """
+            SELECT version, run_id, charter_json, status, approved_at
+            FROM institutional_charters
+            WHERE UPPER(status) IN ('APPROVED', 'ACCEPTED')
+            ORDER BY approved_at DESC NULLS LAST, version DESC, id DESC
+            LIMIT 1
+        """
+        row = self._run_with_retry(lambda conn: conn.execute(sql).fetchone())
+        if not row:
+            return None
+        return CharterRecord(
+            version=int(row[0]),
+            run_id=row[1] if isinstance(row[1], UUID) else UUID(str(row[1])),
+            charter_json=_coerce_json_dict(row[2]),
+            status=str(row[3]),
+            approved_at=row[4],
+        )
+
+    @staticmethod
+    def _row_to_drill_session(row: Any) -> DSDrillSessionRecord:
+        return DSDrillSessionRecord(
+            id=int(row[0]),
+            run_id=str(row[1]),
+            ist_date=str(row[2]),
+            topic=str(row[3]),
+            difficulty=str(row[4]),
+            question_payload=_coerce_json_dict(row[5]),
+            founder_response=str(row[6]) if row[6] is not None else None,
+            seat6_score=float(row[7]) if row[7] is not None else None,
+            seat6_feedback=_coerce_json_dict(row[8]) if row[8] is not None else None,
+            status=str(row[9]),
+            created_at=row[10] or datetime.now(UTC),
+            graded_at=row[11],
+        )
+
+    def create_drill_session(self, session: DSDrillSessionRecord) -> DSDrillSessionRecord:
+        sql = """
+            INSERT INTO ds_drill_sessions (
+                run_id, ist_date, topic, difficulty, question_payload,
+                founder_response, seat6_score, seat6_feedback, status, created_at, graded_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING
+                id, run_id, ist_date, topic, difficulty, question_payload,
+                founder_response, seat6_score, seat6_feedback, status, created_at, graded_at
+        """
+        params = (
+            session.run_id,
+            session.ist_date,
+            session.topic,
+            session.difficulty,
+            Jsonb(dict(session.question_payload)),
+            session.founder_response,
+            session.seat6_score,
+            Jsonb(dict(session.seat6_feedback)) if session.seat6_feedback is not None else None,
+            session.status,
+            _ensure_utc(session.created_at),
+            _ensure_utc(session.graded_at) if session.graded_at is not None else None,
+        )
+        row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
+        if not row:
+            raise RuntimeError("Failed to insert ds_drill_sessions record.")
+        return self._row_to_drill_session(row)
+
+    def get_drill_session(self, drill_id: int) -> DSDrillSessionRecord | None:
+        sql = """
+            SELECT
+                id, run_id, ist_date, topic, difficulty, question_payload,
+                founder_response, seat6_score, seat6_feedback, status, created_at, graded_at
+            FROM ds_drill_sessions
+            WHERE id = %s
+        """
+        row = self._run_with_retry(lambda conn: conn.execute(sql, (int(drill_id),)).fetchone())
+        return self._row_to_drill_session(row) if row else None
+
+    def get_latest_open_drill(self) -> DSDrillSessionRecord | None:
+        sql = """
+            SELECT
+                id, run_id, ist_date, topic, difficulty, question_payload,
+                founder_response, seat6_score, seat6_feedback, status, created_at, graded_at
+            FROM ds_drill_sessions
+            WHERE status = 'AWAITING_ANSWER'
+            ORDER BY created_at DESC, id DESC
+            LIMIT 1
+        """
+        row = self._run_with_retry(lambda conn: conn.execute(sql).fetchone())
+        return self._row_to_drill_session(row) if row else None
+
+    def update_drill_grade(
+        self,
+        drill_id: int,
+        *,
+        founder_response: str,
+        seat6_score: float,
+        seat6_feedback: dict[str, Any],
+        status: str = "GRADED",
+        graded_at: datetime | None = None,
+    ) -> DSDrillSessionRecord | None:
+        sql = """
+            UPDATE ds_drill_sessions
+            SET founder_response = %s,
+                seat6_score = %s,
+                seat6_feedback = %s,
+                status = %s,
+                graded_at = %s
+            WHERE id = %s
+            RETURNING
+                id, run_id, ist_date, topic, difficulty, question_payload,
+                founder_response, seat6_score, seat6_feedback, status, created_at, graded_at
+        """
+        params = (
+            founder_response,
+            round(float(seat6_score), 2),
+            Jsonb(dict(seat6_feedback)),
+            status,
+            _ensure_utc(graded_at or datetime.now(UTC)),
+            int(drill_id),
+        )
+        row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
+        return self._row_to_drill_session(row) if row else None
+
+    def list_drill_sessions(
+        self,
+        limit: int = 20,
+        status: str | None = None,
+    ) -> list[DSDrillSessionRecord]:
+        where_sql = "WHERE status = %s" if status is not None else ""
+        sql = f"""
+            SELECT
+                id, run_id, ist_date, topic, difficulty, question_payload,
+                founder_response, seat6_score, seat6_feedback, status, created_at, graded_at
+            FROM ds_drill_sessions
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s
+        """
+        params: tuple[Any, ...] = (status, limit) if status is not None else (limit,)
+        rows = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchall())
+        return [self._row_to_drill_session(row) for row in (rows or [])]
+
+    def get_drill_accuracy_stats(self, days: int = 7) -> dict[str, Any]:
+        cutoff = datetime.now(self._ist_tz()).date() - timedelta(days=max(0, days - 1))
+        sql = """
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE status = 'GRADED'
+                      AND seat6_score IS NOT NULL
+                      AND (COALESCE(graded_at, created_at) AT TIME ZONE 'Asia/Kolkata')::date >= %s
+                ) AS graded_count,
+                COUNT(*) FILTER (
+                    WHERE status = 'GRADED'
+                      AND seat6_score >= 80
+                      AND (COALESCE(graded_at, created_at) AT TIME ZONE 'Asia/Kolkata')::date >= %s
+                ) AS passing_count,
+                COALESCE(
+                    AVG(seat6_score) FILTER (
+                        WHERE status = 'GRADED'
+                          AND seat6_score IS NOT NULL
+                          AND (
+                              COALESCE(graded_at, created_at) AT TIME ZONE 'Asia/Kolkata'
+                          )::date >= %s
+                    ),
+                    0
+                )::double precision AS avg_score,
+                COUNT(*) FILTER (WHERE status = 'AWAITING_ANSWER') AS open_drills_count
+            FROM ds_drill_sessions
+        """
+        row = self._run_with_retry(
+            lambda conn: conn.execute(sql, (cutoff, cutoff, cutoff)).fetchone()
+        )
+        if not row:
+            return {
+                "window_days": days,
+                "graded_count": 0,
+                "passing_count": 0,
+                "accuracy_pct": 0.0,
+                "charter_kpi_target_pct": 80.0,
+                "meets_kpi": False,
+                "open_drills_count": 0,
+            }
+        graded_count = int(row[0] or 0)
+        passing_count = int(row[1] or 0)
+        avg_score = round(float(row[2] or 0.0), 2)
+        open_count = int(row[3] or 0)
+        return {
+            "window_days": days,
+            "graded_count": graded_count,
+            "passing_count": passing_count,
+            "accuracy_pct": avg_score,
+            "charter_kpi_target_pct": 80.0,
+            "meets_kpi": graded_count > 0 and avg_score >= 80.0,
+            "open_drills_count": open_count,
+        }
+
+    @staticmethod
+    def _row_to_job_hunt_target(row: Any) -> JobHuntTargetRecord:
+        return JobHuntTargetRecord(
+            id=int(row[0]),
+            run_id=str(row[1]),
+            ist_date=str(row[2]),
+            company_tier=str(row[3]),
+            role_title=str(row[4]),
+            target_company=str(row[5]),
+            mapped_repo=str(row[6]),
+            pitch_brief=_coerce_json_dict(row[7]),
+            qa_status=str(row[8]),
+            application_status=str(row[9]),
+            created_at=row[10] or datetime.now(UTC),
+        )
+
+    def save_job_hunt_target(self, target: JobHuntTargetRecord) -> JobHuntTargetRecord:
+        sql = """
+            INSERT INTO job_hunt_targets (
+                run_id, ist_date, company_tier, role_title, target_company,
+                mapped_repo, pitch_brief, qa_status, application_status, created_at
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING
+                id, run_id, ist_date, company_tier, role_title, target_company,
+                mapped_repo, pitch_brief, qa_status, application_status, created_at
+        """
+        params = (
+            target.run_id,
+            target.ist_date,
+            target.company_tier,
+            target.role_title,
+            target.target_company,
+            target.mapped_repo,
+            Jsonb(dict(target.pitch_brief)),
+            target.qa_status,
+            target.application_status,
+            _ensure_utc(target.created_at),
+        )
+        row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
+        if not row:
+            raise RuntimeError("Failed to insert job_hunt_targets record.")
+        return self._row_to_job_hunt_target(row)
+
+    def list_job_hunt_targets(
+        self,
+        limit: int = 20,
+        ist_date: str | None = None,
+    ) -> list[JobHuntTargetRecord]:
+        where_sql = "WHERE ist_date = %s" if ist_date is not None else ""
+        sql = f"""
+            SELECT
+                id, run_id, ist_date, company_tier, role_title, target_company,
+                mapped_repo, pitch_brief, qa_status, application_status, created_at
+            FROM job_hunt_targets
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s
+        """
+        params: tuple[Any, ...] = (ist_date, limit) if ist_date is not None else (limit,)
+        rows = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchall())
+        return [self._row_to_job_hunt_target(row) for row in (rows or [])]
+
+    def get_weekly_job_hunt_stats(self, days: int = 7) -> dict[str, Any]:
+        cutoff = datetime.now(self._ist_tz()).date() - timedelta(days=max(0, days - 1))
+        sql = """
+            SELECT
+                COUNT(*) FILTER (
+                    WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date >= %s
+                ) AS total_targets,
+                COUNT(*) FILTER (
+                    WHERE UPPER(qa_status) = 'PASSED'
+                      AND (created_at AT TIME ZONE 'Asia/Kolkata')::date >= %s
+                ) AS qa_passed_count
+            FROM job_hunt_targets
+        """
+        row = self._run_with_retry(lambda conn: conn.execute(sql, (cutoff, cutoff)).fetchone())
+        if not row:
+            return {
+                "window_days": days,
+                "total_targets": 0,
+                "qa_passed_count": 0,
+                "charter_kpi_target": 3,
+                "meets_kpi": False,
+            }
+        total_targets = int(row[0] or 0)
+        qa_passed = int(row[1] or 0)
+        return {
+            "window_days": days,
+            "total_targets": total_targets,
+            "qa_passed_count": qa_passed,
+            "charter_kpi_target": 3,
+            "meets_kpi": total_targets >= 3,
+        }
+
+    @staticmethod
+    def _row_to_backtest_run(row: Any) -> BacktestRunRecord:
+        return BacktestRunRecord(
+            id=int(row[0]),
+            run_id=str(row[1]),
+            ist_date=str(row[2]),
+            seed=int(row[3]),
+            rr_target=float(row[4]),
+            max_spread_points=float(row[5]),
+            slippage_points=float(row[6]),
+            params_payload=_coerce_json_dict(row[7]),
+            metrics_payload=_coerce_json_dict(row[8]),
+            seat4_validation=_coerce_json_dict(row[9]) if row[9] is not None else None,
+            qa_status=str(row[10]),
+            qa_notes=str(row[11]) if row[11] is not None else None,
+            promoted=bool(row[12]),
+            created_at=row[13] or datetime.now(UTC),
+        )
+
+    def save_backtest_run(
+        self,
+        *,
+        run_id: str,
+        ist_date: str,
+        seed: int,
+        rr_target: float,
+        max_spread_points: float,
+        slippage_points: float,
+        params_payload: dict[str, Any] | None = None,
+        metrics_payload: dict[str, Any] | None = None,
+        seat4_validation: dict[str, Any] | None = None,
+        qa_status: str = "PENDING",
+        qa_notes: str | None = None,
+        promoted: bool = False,
+    ) -> BacktestRunRecord:
+        sql = """
+            INSERT INTO xau_backtest_runs (
+                run_id, ist_date, seed, rr_target, max_spread_points, slippage_points,
+                params_payload, metrics_payload, seat4_validation, qa_status, qa_notes, promoted
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            RETURNING
+                id, run_id, ist_date, seed, rr_target, max_spread_points, slippage_points,
+                params_payload, metrics_payload, seat4_validation, qa_status, qa_notes,
+                promoted, created_at
+        """
+        params = (
+            run_id,
+            ist_date,
+            int(seed),
+            float(rr_target),
+            float(max_spread_points),
+            float(slippage_points),
+            Jsonb(dict(params_payload or {})),
+            Jsonb(dict(metrics_payload or {})),
+            Jsonb(dict(seat4_validation)) if seat4_validation is not None else None,
+            qa_status,
+            qa_notes,
+            bool(promoted),
+        )
+        row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
+        if not row:
+            raise RuntimeError("Failed to insert xau_backtest_runs record.")
+        return self._row_to_backtest_run(row)
+
+    def get_backtest_run(self, backtest_id: int) -> BacktestRunRecord | None:
+        sql = """
+            SELECT
+                id, run_id, ist_date, seed, rr_target, max_spread_points, slippage_points,
+                params_payload, metrics_payload, seat4_validation, qa_status, qa_notes,
+                promoted, created_at
+            FROM xau_backtest_runs
+            WHERE id = %s
+        """
+        row = self._run_with_retry(lambda conn: conn.execute(sql, (int(backtest_id),)).fetchone())
+        return self._row_to_backtest_run(row) if row else None
+
+    def list_backtest_runs(
+        self,
+        limit: int = 20,
+        run_id: str | None = None,
+    ) -> list[BacktestRunRecord]:
+        where_sql = "WHERE run_id = %s" if run_id is not None else ""
+        sql = f"""
+            SELECT
+                id, run_id, ist_date, seed, rr_target, max_spread_points, slippage_points,
+                params_payload, metrics_payload, seat4_validation, qa_status, qa_notes,
+                promoted, created_at
+            FROM xau_backtest_runs
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s
+        """
+        params: tuple[Any, ...] = (run_id, limit) if run_id is not None else (limit,)
+        rows = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchall())
+        return [self._row_to_backtest_run(row) for row in (rows or [])]
+
+    def update_backtest_qa_and_promotion(
+        self,
+        backtest_id: int,
+        *,
+        qa_status: str,
+        qa_notes: str | None = None,
+        promoted: bool,
+    ) -> BacktestRunRecord | None:
+        sql = """
+            UPDATE xau_backtest_runs
+            SET qa_status = %s,
+                qa_notes = %s,
+                promoted = %s
+            WHERE id = %s
+            RETURNING
+                id, run_id, ist_date, seed, rr_target, max_spread_points, slippage_points,
+                params_payload, metrics_payload, seat4_validation, qa_status, qa_notes,
+                promoted, created_at
+        """
+        params = (qa_status, qa_notes, bool(promoted), int(backtest_id))
+        row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
+        return self._row_to_backtest_run(row) if row else None

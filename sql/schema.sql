@@ -86,3 +86,64 @@ CREATE TABLE IF NOT EXISTS governance_rollups (
 
 CREATE INDEX IF NOT EXISTS idx_governance_rollups_ist_date_type
     ON governance_rollups (ist_date, rollup_type);
+
+CREATE TABLE IF NOT EXISTS ds_drill_sessions (
+    id BIGSERIAL PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    ist_date TEXT NOT NULL,
+    topic TEXT NOT NULL,
+    difficulty TEXT NOT NULL,
+    question_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    founder_response TEXT NULL,
+    seat6_score NUMERIC(5, 2) NULL,
+    seat6_feedback JSONB NULL,
+    status TEXT NOT NULL DEFAULT 'AWAITING_ANSWER',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    graded_at TIMESTAMPTZ NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_ds_drill_sessions_status_created
+    ON ds_drill_sessions (status, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ds_drill_sessions_ist_date
+    ON ds_drill_sessions (ist_date);
+
+CREATE TABLE IF NOT EXISTS job_hunt_targets (
+    id BIGSERIAL PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    ist_date TEXT NOT NULL,
+    company_tier TEXT NOT NULL,
+    role_title TEXT NOT NULL,
+    target_company TEXT NOT NULL,
+    mapped_repo TEXT NOT NULL,
+    pitch_brief JSONB NOT NULL DEFAULT '{}'::jsonb,
+    qa_status TEXT NOT NULL DEFAULT 'PENDING',
+    application_status TEXT NOT NULL DEFAULT 'SHORTLISTED',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_job_hunt_targets_ist_date
+    ON job_hunt_targets (ist_date);
+
+CREATE TABLE IF NOT EXISTS xau_backtest_runs (
+    id BIGSERIAL PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    ist_date TEXT NOT NULL,
+    seed INTEGER NOT NULL,
+    rr_target NUMERIC(4, 2) NOT NULL,
+    max_spread_points NUMERIC(6, 2) NOT NULL DEFAULT 30.0,
+    slippage_points NUMERIC(6, 2) NOT NULL,
+    params_payload JSONB,
+    metrics_payload JSONB,
+    seat4_validation JSONB NULL,
+    qa_status TEXT NOT NULL DEFAULT 'PENDING',
+    qa_notes TEXT NULL,
+    promoted BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_xau_backtest_runs_run_id
+    ON xau_backtest_runs (run_id);
+
+CREATE INDEX IF NOT EXISTS idx_xau_backtest_runs_ist_date
+    ON xau_backtest_runs (ist_date);

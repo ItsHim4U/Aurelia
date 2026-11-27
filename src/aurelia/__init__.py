@@ -24,6 +24,7 @@ from aurelia.config import (
 )
 from aurelia.graph import AureliaState, compile_founding_core
 from aurelia.ledger import (
+    BacktestRunRecord,
     BoardPacketRecord,
     CharterRecord,
     GovernanceRollupRecord,
@@ -59,9 +60,18 @@ from aurelia.verdicts import (
     RunNotFoundError,
     apply_founder_verdict,
 )
+from aurelia.xau_backtester import (
+    BacktestMetrics,
+    BatchBacktestResult,
+    run_xau_backtest_batch,
+    simulate_xau_rr_strategy,
+)
 
 __all__ = [
     "AureliaState",
+    "BacktestMetrics",
+    "BacktestRunRecord",
+    "BatchBacktestResult",
     "BatchOnlySeatError",
     "BlindAuditPacket",
     "BoardPacketRecord",
@@ -107,6 +117,8 @@ __all__ = [
     "run_eod_rollup",
     "run_midnight_reset",
     "run_task_001",
+    "run_xau_backtest_batch",
     "should_auto_freeze",
+    "simulate_xau_rr_strategy",
     "validate_charter_rules",
 ]

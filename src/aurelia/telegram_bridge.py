@@ -15,6 +15,8 @@ from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.graph.state import CompiledStateGraph
 
 from aurelia.config import Settings, get_settings
+from aurelia.drills import generate_daily_drill, grade_drill_submission
+from aurelia.job_hunt import generate_job_hunt_batch
 from aurelia.ledger import (
     InMemoryLedgerRepository,
     LedgerRepository,
@@ -26,6 +28,11 @@ from aurelia.verdicts import (
     RunNotAwaitingVerdictError,
     RunNotFoundError,
     apply_founder_verdict,
+)
+from aurelia.xau_backtester import (
+    DEFAULT_SEED,
+    DEFAULT_SPREAD_POINTS,
+    run_xau_backtest_batch,
 )
 
 logger = logging.getLogger(__name__)
@@ -42,8 +49,8 @@ LUNA_TELEGRAM_SYSTEM_PROMPT = (
     "- Never invent clauses, figures, statuses, or run IDs not present in the provided context.\n"
     "- When asked to explain a clause, compare options, or summarize QA risks, answer clearly "
     "using bullet points or brief paragraphs.\n"
-    "- End your response with a concise prompt reminding Aditya that they can tap "
-    "Approve / Reject or reply `/approve [notes]` or `/reject <reason>`."
+    "- Only when a PENDING Board packet exists, end your response with a concise prompt reminding "
+    "Aditya that they can tap Approve / Reject or reply `/approve [notes]` or `/reject <reason>`."
 )
 
 
@@ -647,12 +654,324 @@ class TelegramBridge:
                 "llm_invoked": False,
             }
 
+        if cmd == "/drill":
+            topic_arg = args_text or None
+            try:
+                result = generate_daily_drill(
+                    topic=topic_arg,
+                    ledger=self.ledger,
+                    router=self.router,
+                    telegram_bridge=None,
+                    settings=self.settings,
+                )
+            except SpendGateBlockedError:
+                halt_reply = self._format_hard_cap_halt_message(chat_id)
+                self.send_message(halt_reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/drill",
+                    "reply": halt_reply,
+                    "llm_invoked": False,
+                }
+            except ValueError as exc:
+                reply = str(exc)
+                self.send_message(reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/drill",
+                    "reply": reply,
+                    "llm_invoked": False,
+                }
+
+            self.send_message(result.prompt_message, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/drill",
+                "drill_id": result.drill.id,
+                "topic": result.drill.topic,
+                "reply": result.prompt_message,
+                "llm_invoked": True,
+            }
+
+        if cmd == "/answer":
+            if not args_text:
+                reply = "Usage: /answer [drill_id] <your_answer>"
+                self.send_message(reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/answer",
+                    "reply": reply,
+                    "llm_invoked": False,
+                }
+
+            parts = args_text.split(None, 1)
+            if parts[0].isdigit() and len(parts) == 2 and parts[1].strip():
+                target_drill_id: int | None = int(parts[0])
+                answer_text = parts[1].strip()
+            else:
+                target_drill_id = None
+                answer_text = args_text
+
+            try:
+                graded = grade_drill_submission(
+                    drill_id=target_drill_id,
+                    founder_answer=answer_text,
+                    ledger=self.ledger,
+                    router=self.router,
+                    telegram_bridge=None,
+                    settings=self.settings,
+                )
+            except SpendGateBlockedError:
+                halt_reply = self._format_hard_cap_halt_message(chat_id)
+                self.send_message(halt_reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/answer",
+                    "reply": halt_reply,
+                    "llm_invoked": False,
+                }
+            except (LookupError, ValueError) as exc:
+                reply = str(exc)
+                self.send_message(reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/answer",
+                    "reply": reply,
+                    "llm_invoked": False,
+                }
+
+            self.send_message(graded.feedback_message, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/answer",
+                "drill_id": graded.drill.id,
+                "score": graded.score,
+                "reply": graded.feedback_message,
+                "llm_invoked": True,
+            }
+
+        if cmd == "/drill_stats":
+            stats = self.ledger.get_drill_accuracy_stats(days=7)
+            latest_open = self.ledger.get_latest_open_drill()
+            kpi_status = "MEETS KPI" if stats.get("meets_kpi") else "BELOW KPI"
+            lines = [
+                "DS/AI Active-Recall Drill Stats (Rolling 7 Days)",
+                f"Graded Drills: {stats['graded_count']} (Passing >=80%: {stats['passing_count']})",
+                f"Rolling 7-Day Accuracy: {stats['accuracy_pct']:.2f}% "
+                f"(Charter KPI >= {stats['charter_kpi_target_pct']:.0f}%: {kpi_status})",
+                f"Open Drills Awaiting Answer: {stats['open_drills_count']}",
+            ]
+            if latest_open is not None:
+                lines.append(
+                    f"Latest Open Drill: #{latest_open.id} ({latest_open.topic}) — "
+                    f"reply `/answer {latest_open.id} <your_answer>`"
+                )
+            reply = "\n".join(lines)
+            self.send_message(reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/drill_stats",
+                "stats": stats,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        if cmd == "/jobs":
+            count = 3
+            if args_text:
+                first_token = args_text.split(None, 1)[0]
+                if first_token.isdigit():
+                    count = max(1, min(10, int(first_token)))
+                else:
+                    reply = "Usage: /jobs [count]"
+                    self.send_message(reply, chat_id=chat_id)
+                    return {
+                        "ok": True,
+                        "authorized": True,
+                        "update_type": "message",
+                        "action": "command:/jobs",
+                        "reply": reply,
+                        "llm_invoked": False,
+                    }
+            try:
+                batch = generate_job_hunt_batch(
+                    count=count,
+                    ledger=self.ledger,
+                    router=self.router,
+                    telegram_bridge=None,
+                    settings=self.settings,
+                )
+            except SpendGateBlockedError:
+                halt_reply = self._format_hard_cap_halt_message(chat_id)
+                self.send_message(halt_reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/jobs",
+                    "reply": halt_reply,
+                    "llm_invoked": False,
+                }
+
+            self.send_message(batch.summary_message, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/jobs",
+                "qa_status": batch.qa_status,
+                "effective_count": batch.effective_count,
+                "throttled_by_soft_cap": batch.throttled_by_soft_cap,
+                "reply": batch.summary_message,
+                "llm_invoked": True,
+            }
+
+        if cmd == "/backtest":
+            tokens = args_text.split() if args_text else []
+            seed_val = DEFAULT_SEED
+            spread_val = DEFAULT_SPREAD_POINTS
+            try:
+                if len(tokens) >= 1:
+                    seed_val = int(tokens[0])
+                if len(tokens) >= 2:
+                    spread_val = float(tokens[1])
+                if len(tokens) > 2:
+                    raise ValueError("Too many arguments")
+            except ValueError:
+                reply = "Usage: /backtest [seed] [spread_pts]"
+                self.send_message(reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/backtest",
+                    "reply": reply,
+                    "llm_invoked": False,
+                }
+
+            result = run_xau_backtest_batch(
+                seed=seed_val,
+                spread_points=spread_val,
+                dispatch_telegram=False,
+                ledger=self.ledger,
+                router=self.router,
+                settings=self.settings,
+            )
+            if result.status == "FROZEN_HALT":
+                halt_reply = self._format_hard_cap_halt_message(chat_id)
+                self.send_message(halt_reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/backtest",
+                    "status": result.status,
+                    "reply": halt_reply,
+                    "llm_invoked": False,
+                }
+            if result.status == "THROTTLED_NON_ESSENTIAL":
+                throttle_reply = (
+                    "Soft-Cap Throttle Active ($2.50): Seat #5 non-essential batch "
+                    "backtests are paused until 00:00 IST."
+                )
+                self.send_message(throttle_reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/backtest",
+                    "status": result.status,
+                    "reply": throttle_reply,
+                    "llm_invoked": False,
+                }
+            if result.status == "SEAT4_REJECTED":
+                issues = "; ".join(result.seat4_validation.get("issues", []))
+                reject_reply = f"Seat #4 rejected backtest parameters: {issues}"
+                self.send_message(reject_reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/backtest",
+                    "status": result.status,
+                    "reply": reject_reply,
+                    "llm_invoked": False,
+                }
+
+            reply = (
+                f"XAU/USD R:R Batch Backtest ({result.status})\n"
+                f"Run ID: {result.run_id}\n"
+                f"Seed: {result.seed} | Spread: {result.spread_points}pts | "
+                f"Slippage: {result.slippage_points}pts | Promoted: {result.promoted}\n\n"
+                f"{result.comparison_table}"
+            )
+            self.send_message(reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/backtest",
+                "run_id": result.run_id,
+                "status": result.status,
+                "promoted": result.promoted,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        if cmd == "/backtest_status":
+            runs = self.ledger.list_backtest_runs(limit=10)
+            if not runs:
+                reply = "No XAU/USD backtest runs recorded yet."
+            else:
+                lines = ["Recent XAU/USD Backtest Runs:"]
+                for r in runs:
+                    exp = r.metrics_payload.get("expectancy_per_trade_usd", 0.0)
+                    wr = r.metrics_payload.get("win_rate", 0.0)
+                    lines.append(
+                        f"- {r.run_id[:8]} | 1:{r.rr_target:.0f} | seed={r.seed} | "
+                        f"WR={wr:.1%} | Exp=${exp:.2f} | QA={r.qa_status} | "
+                        f"Promoted={r.promoted}"
+                    )
+                reply = "\n".join(lines)
+            self.send_message(reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/backtest_status",
+                "count": len(runs),
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
         reply = (
             "Available commands:\n"
             "/status — IST time, spend, caps, freeze & active run\n"
             "/pending — List pending Board packets & activate latest\n"
             "/approve [run_id] [feedback] — Approve active or specified run\n"
             "/reject [run_id] <feedback> — Reject active or specified run\n"
+            "/drill [topic] — Generate a Seat #2 DS/AI active-recall drill\n"
+            "/answer [drill_id] <text> — Submit answer for Seat #6 blind grading\n"
+            "/drill_stats — Rolling 7-day drill recall accuracy vs 80% Charter KPI\n"
+            "/jobs [count] — Generate xdityx-mapped job targets with Seat #6 QA\n"
+            "/backtest [seed] [spread_pts] — Run XAU/USD 1:2..1:5 R:R batch backtest\n"
+            "/backtest_status — Show recent XAU/USD backtest runs & promotion status\n"
             "/reset_chat — Clear Luna chat history while keeping active_run_id\n"
             "Or send a message to discuss the active Board packet with Luna (Seat +1)."
         )
@@ -696,6 +1015,22 @@ class TelegramBridge:
 
         latest_scrum = self.ledger.get_latest_governance_rollup(rollup_type="DAILY_SCRUM")
         latest_eod = self.ledger.get_latest_governance_rollup(rollup_type="EOD_ROLLUP")
+        latest_charter = self.ledger.get_latest_approved_charter()
+        charter_snapshot: dict[str, Any] | None = None
+        if latest_charter is not None:
+            cj = latest_charter.charter_json
+            charter_snapshot = {
+                "version": latest_charter.version,
+                "run_id": str(latest_charter.run_id),
+                "status": latest_charter.status,
+                "institution_name": cj.get("institution_name"),
+                "bi_management_confirmed": cj.get("bi_management_confirmed"),
+                "ratification_timestamp": (
+                    latest_charter.approved_at.isoformat()
+                    if latest_charter.approved_at is not None
+                    else None
+                ),
+            }
 
         context_obj = {
             "ist_datetime": now_ist.isoformat(),
@@ -718,6 +1053,9 @@ class TelegramBridge:
                 }
                 for p in pending
             ],
+            "latest_ratified_charter": charter_snapshot,
+            "ds_drill_stats": self.ledger.get_drill_accuracy_stats(days=7),
+            "job_hunt_stats": self.ledger.get_weekly_job_hunt_stats(days=7),
             "latest_daily_scrum": (
                 {"ist_date": latest_scrum.ist_date, "payload": latest_scrum.payload}
                 if latest_scrum is not None
@@ -816,7 +1154,8 @@ class TelegramBridge:
 
         reply_text = response_text(response)
         lowered = reply_text.lower()
-        if "/approve" not in lowered and "/reject" not in lowered:
+        has_pending_packets = bool(self.ledger.list_pending_board_packets(limit=1))
+        if has_pending_packets and "/approve" not in lowered and "/reject" not in lowered:
             reply_text = (
                 f"{reply_text}\n\n"
                 "Tap ✅ Approve / ❌ Reject or reply `/approve [notes]` or `/reject <reason>`."
