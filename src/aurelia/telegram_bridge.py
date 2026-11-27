@@ -1,0 +1,910 @@
+"""Interactive Telegram Board Liaison (Seat +1 Luna) and governance alerts."""
+
+from __future__ import annotations
+
+import json
+import logging
+from collections.abc import Mapping
+from datetime import UTC, datetime
+from typing import Any, Literal
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import httpx
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langgraph.graph.state import CompiledStateGraph
+
+from aurelia.config import Settings, get_settings
+from aurelia.ledger import (
+    InMemoryLedgerRepository,
+    LedgerRepository,
+    LunaTelegramSession,
+)
+from aurelia.models import SeatModelRouter, SpendGateBlockedError
+from aurelia.nodes import response_text
+from aurelia.verdicts import (
+    RunNotAwaitingVerdictError,
+    RunNotFoundError,
+    apply_founder_verdict,
+)
+
+logger = logging.getLogger(__name__)
+
+TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+
+LUNA_TELEGRAM_SYSTEM_PROMPT = (
+    "You are Seat +1 (Luna, Founder's Board Liaison & Chief of Staff) for Aurelia, "
+    "communicating directly with Aditya (the Founder) via Telegram.\n"
+    "Rules:\n"
+    "- Be concise, executive, and strictly grounded in the live Aurelia context provided below "
+    "(active Board packet, QA notes, CEO notes, charter violations, IST spend ledger, and recent "
+    "Daily Scrum / EOD rollups).\n"
+    "- Never invent clauses, figures, statuses, or run IDs not present in the provided context.\n"
+    "- When asked to explain a clause, compare options, or summarize QA risks, answer clearly "
+    "using bullet points or brief paragraphs.\n"
+    "- End your response with a concise prompt reminding Aditya that they can tap "
+    "Approve / Reject or reply `/approve [notes]` or `/reject <reason>`."
+)
+
+
+def _truncate_telegram_text(text: str, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH) -> str:
+    if len(text) <= limit:
+        return text
+    suffix = "\n...[truncated]"
+    return text[: limit - len(suffix)] + suffix
+
+
+class TelegramBridge:
+    """Telegram Bot API bridge for spend alerts, Board briefings, commands, and Seat +1 chat."""
+
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        ledger: LedgerRepository | None = None,
+        router: SeatModelRouter | None = None,
+        graph: CompiledStateGraph[Any] | None = None,
+        http_client: httpx.Client | None = None,
+        api_base_url: str = "https://api.telegram.org",
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.ledger: LedgerRepository = ledger or InMemoryLedgerRepository(settings=self.settings)
+        self.router = router or SeatModelRouter(ledger=self.ledger, settings=self.settings)
+        self.graph = graph
+        self.api_base_url = api_base_url.rstrip("/")
+        self._owns_client = http_client is None
+        self._http_client = http_client or httpx.Client(timeout=35.0)
+        self._update_offset: int | None = None
+
+    def close(self) -> None:
+        """Close the owned HTTP client if constructed internally."""
+        if self._owns_client:
+            self._http_client.close()
+
+    @property
+    def bot_token(self) -> str:
+        return (self.settings.telegram_bot_token or "").strip()
+
+    @property
+    def founder_chat_id(self) -> str:
+        return (self.settings.telegram_founder_chat_id or "").strip()
+
+    @property
+    def is_enabled(self) -> bool:
+        """Return True only when Telegram is enabled and bot token + Founder chat ID are set."""
+        return bool(self.settings.telegram_enabled and self.bot_token and self.founder_chat_id)
+
+    def _ist_tz(self) -> ZoneInfo:
+        return ZoneInfo(self.settings.ist_timezone)
+
+    def _now_ist(self) -> datetime:
+        return datetime.now(self._ist_tz())
+
+    def _post_bot_api(
+        self,
+        method: str,
+        payload: dict[str, Any],
+        *,
+        timeout: float | None = None,
+    ) -> dict[str, Any] | None:
+        if not self.is_enabled:
+            return None
+
+        url = f"{self.api_base_url}/bot{self.bot_token}/{method}"
+        try:
+            kwargs: dict[str, Any] = {"json": payload}
+            if timeout is not None:
+                kwargs["timeout"] = timeout
+            response = self._http_client.post(url, **kwargs)
+            response.raise_for_status()
+            data = response.json()
+            if isinstance(data, Mapping) and not data.get("ok", True):
+                logger.warning("Telegram API %s returned ok=false: %s", method, data)
+                return None
+            return dict(data) if isinstance(data, Mapping) else {"ok": True}
+        except Exception:
+            logger.warning("Telegram Bot API call %s failed", method, exc_info=True)
+            return None
+
+    def send_message(
+        self,
+        text: str,
+        *,
+        chat_id: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+        parse_mode: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Send a Telegram message to the configured Founder chat (no-op when disabled)."""
+        if not self.is_enabled:
+            return None
+        target_chat_id = (chat_id or self.founder_chat_id).strip()
+        if not target_chat_id:
+            return None
+        payload: dict[str, Any] = {
+            "chat_id": target_chat_id,
+            "text": _truncate_telegram_text(text),
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
+        return self._post_bot_api("sendMessage", payload)
+
+    def answer_callback_query(
+        self,
+        callback_query_id: str,
+        text: str | None = None,
+        show_alert: bool = False,
+    ) -> dict[str, Any] | None:
+        """Acknowledge an inline keyboard button press (no-op when disabled)."""
+        if not self.is_enabled or not callback_query_id:
+            return None
+        payload: dict[str, Any] = {"callback_query_id": callback_query_id}
+        if text:
+            payload["text"] = text[:200]
+        if show_alert:
+            payload["show_alert"] = True
+        return self._post_bot_api("answerCallbackQuery", payload)
+
+    def get_updates(
+        self,
+        *,
+        offset: int | None = None,
+        timeout: int = 25,
+        allowed_updates: list[str] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Long-poll Telegram getUpdates (no-op returning [] when disabled)."""
+        if not self.is_enabled:
+            return []
+        payload: dict[str, Any] = {"timeout": max(0, int(timeout))}
+        if offset is not None:
+            payload["offset"] = offset
+        if allowed_updates is not None:
+            payload["allowed_updates"] = allowed_updates
+        result = self._post_bot_api(
+            "getUpdates",
+            payload,
+            timeout=max(10.0, float(timeout) + 10.0),
+        )
+        if not result:
+            return []
+        updates = result.get("result")
+        if not isinstance(updates, list):
+            return []
+        return [dict(item) for item in updates if isinstance(item, Mapping)]
+
+    def send_spend_alert(
+        self,
+        level: str,
+        daily_spend_usd: float,
+        ist_date: str,
+        details: str = "",
+    ) -> dict[str, Any] | None:
+        """Dispatch a zero-LLM-spend Telegram soft-cap or hard-cap alert."""
+        normalized = level.strip().upper()
+        if normalized == "HARD_CAP":
+            lines = [
+                "Aurelia Spend Alert [HARD_CAP]: $4.00 Hard Cap Uniform Halt",
+                f"IST Date: {ist_date}",
+                (
+                    f"Daily IST Spend: ${daily_spend_usd:.4f} / "
+                    f"${self.settings.daily_hard_cap_usd:.2f}"
+                ),
+                "Action: Seat #7 halted all seats until 00:00 IST (zero new compute/spend).",
+                "Recipients: Seat #1 (CEO), Seat +1 (Luna), and Aditya (Founder).",
+                "Zero-spend commands available: /status, /pending, /approve, /reject",
+            ]
+        else:
+            lines = [
+                "Aurelia Spend Alert [SOFT_CAP]: $2.50 Soft Cap Throttle",
+                f"IST Date: {ist_date}",
+                (
+                    f"Daily IST Spend: ${daily_spend_usd:.4f} / "
+                    f"${self.settings.daily_soft_cap_usd:.2f} "
+                    f"(Hard cap: ${self.settings.daily_hard_cap_usd:.2f})"
+                ),
+                (
+                    "Action: Seat #7 throttled pool (pool_fast, pool_deep) and "
+                    "non-essential batch Seat #5."
+                ),
+                "Recipients: Seat #1 (CEO) and Seat +1 (Luna).",
+            ]
+        if details:
+            lines.append(f"Details: {details}")
+        return self.send_message("\n".join(lines))
+
+    def _set_active_run_id(self, chat_id: str, run_id: str | None) -> LunaTelegramSession:
+        existing = self.ledger.get_luna_session(chat_id)
+        updated = LunaTelegramSession(
+            chat_id=chat_id,
+            active_run_id=run_id,
+            history=list(existing.history) if existing else [],
+            updated_at=datetime.now(UTC),
+        )
+        self.ledger.upsert_luna_session(updated)
+        return updated
+
+    @staticmethod
+    def build_briefing_keyboard(run_id: str) -> dict[str, Any]:
+        """Build Telegram InlineKeyboardMarkup for a Luna Board briefing."""
+        return {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ Approve", "callback_data": f"verdict:approve:{run_id}"},
+                    {"text": "❌ Reject", "callback_data": f"verdict:reject:{run_id}"},
+                ],
+                [
+                    {"text": "📋 Inspect Details", "callback_data": f"inspect:{run_id}"},
+                ],
+            ]
+        }
+
+    def send_luna_briefing(
+        self,
+        run_id: str,
+        title: str,
+        briefing: str,
+    ) -> dict[str, Any] | None:
+        """Persist active_run_id in session and push Luna briefing with inline verdict buttons."""
+        chat_id = self.founder_chat_id
+        if chat_id:
+            self._set_active_run_id(chat_id, run_id)
+
+        message_text = (
+            f"Luna Board Briefing\n"
+            f"Run ID: {run_id}\n"
+            f"Title: {title}\n\n"
+            f"{briefing}\n\n"
+            f"Reply with questions for Luna, tap a button below, or use "
+            f"/approve [notes] / /reject <reason>."
+        )
+        return self.send_message(
+            message_text,
+            reply_markup=self.build_briefing_keyboard(run_id),
+        )
+
+    def send_eod_rollup(self, ist_date: str, summary: str) -> dict[str, Any] | None:
+        """Push the 18:00 IST EOD rollup to the Founder Telegram chat."""
+        text = f"Aurelia 18:00 IST EOD Rollup ({ist_date})\n\n{summary}"
+        return self.send_message(text)
+
+    def _is_authorized_chat(self, chat_id: Any) -> bool:
+        expected = self.founder_chat_id
+        if not expected or chat_id is None:
+            return False
+        return str(chat_id).strip() == expected
+
+    def _resolve_active_or_latest_pending_run(self, chat_id: str) -> str | None:
+        session = self.ledger.get_luna_session(chat_id)
+        candidate = session.active_run_id if session else None
+        if candidate:
+            packet = self.ledger.get_board_packet(candidate)
+            if packet is not None and packet.founder_verdict == "PENDING":
+                return candidate
+            pending = self.ledger.list_pending_board_packets(limit=1)
+            if pending:
+                return pending[0].run_id
+            return candidate
+        pending = self.ledger.list_pending_board_packets(limit=1)
+        return pending[0].run_id if pending else None
+
+    def _looks_like_run_id(self, token: str) -> bool:
+        try:
+            UUID(token)
+            return True
+        except ValueError:
+            pass
+        if self.ledger.get_board_packet(token) is not None:
+            return True
+        if self.graph is not None:
+            try:
+                snap = self.graph.get_state({"configurable": {"thread_id": token}})
+                if snap and snap.values:
+                    return True
+            except Exception:
+                return False
+        return False
+
+    def _execute_verdict(
+        self,
+        *,
+        run_id: str,
+        verdict: Literal["ACCEPTED", "REJECTED"],
+        feedback: str | None,
+    ) -> tuple[bool, str]:
+        try:
+            outcome = apply_founder_verdict(
+                run_id=run_id,
+                verdict=verdict,
+                feedback=feedback,
+                settings=self.settings,
+                ledger=self.ledger,
+                graph=self.graph,
+                allow_ledger_only_when_untracked=True,
+            )
+        except RunNotFoundError:
+            return False, f"Run `{run_id}` was not found in board_packets or graph checkpoints."
+        except RunNotAwaitingVerdictError as exc:
+            return False, f"Run `{run_id}` is not awaiting a Board verdict: {exc}"
+
+        icon = "✅" if outcome.verdict == "ACCEPTED" else "❌"
+        parts = [
+            f"{icon} Verdict recorded for run `{outcome.run_id}`: {outcome.verdict}",
+            f"Status: {outcome.status}",
+            f"Founder escape rate: {outcome.founder_escape_rate:.2f}%",
+        ]
+        if outcome.feedback:
+            parts.append(f"Feedback: {outcome.feedback}")
+        if outcome.auto_frozen:
+            parts.append("Notice: System auto-frozen because Founder escape rate exceeded ceiling.")
+        return True, "\n".join(parts)
+
+    def _format_inspect_details(self, run_id: str) -> str:
+        packet = self.ledger.get_board_packet(run_id)
+        if packet is None:
+            return f"Run `{run_id}` was not found in board_packets."
+
+        payload = packet.payload if isinstance(packet.payload, Mapping) else {}
+        violations = payload.get("charter_violations")
+        draft = payload.get("draft_payload")
+        lines = [
+            f"Board Packet Inspection: {packet.run_id}",
+            f"Title: {packet.title}",
+            f"Origin Seat: {packet.origin_seat}",
+            f"QA Status: {packet.qa_status}",
+            f"QA Notes: {payload.get('qa_notes') or '(none)'}",
+            f"CEO Status: {packet.ceo_status}",
+            f"CEO Notes: {payload.get('ceo_notes') or '(none)'}",
+            f"Founder Verdict: {packet.founder_verdict}",
+        ]
+        if violations:
+            lines.append(f"Charter Violations: {json.dumps(violations, default=str)}")
+        if draft:
+            draft_str = json.dumps(draft, indent=2, default=str)
+            if len(draft_str) > 1500:
+                draft_str = draft_str[:1500] + "\n... [truncated]"
+            lines.append(f"Draft Payload:\n{draft_str}")
+        return "\n".join(lines)
+
+    def _format_status_message(self, chat_id: str) -> str:
+        now_ist = self._now_ist()
+        ist_date = now_ist.date()
+        daily_spend = self.ledger.get_daily_spend_ist(ist_date)
+        is_frozen = bool(self.ledger.is_system_frozen() or self.settings.system_frozen)
+        soft_active = daily_spend >= self.settings.daily_soft_cap_usd
+        hard_active = is_frozen or daily_spend >= self.settings.daily_hard_cap_usd
+        session = self.ledger.get_luna_session(chat_id)
+        active_run_id = session.active_run_id if session else None
+
+        soft_label = "TRIGGERED (pool & Seat #5 throttled)" if soft_active else "OK"
+        hard_label = "HALTED (all seats frozen until 00:00 IST)" if hard_active else "OK"
+        return "\n".join(
+            [
+                "Aurelia Governance Status",
+                f"IST Time: {now_ist.strftime('%Y-%m-%d %H:%M:%S %Z')}",
+                f"Daily IST Spend: ${daily_spend:.4f}",
+                f"Soft Cap (${self.settings.daily_soft_cap_usd:.2f}): {soft_label}",
+                f"Hard Cap (${self.settings.daily_hard_cap_usd:.2f}): {hard_label}",
+                f"system_frozen: {is_frozen}",
+                f"active_run_id: {active_run_id or 'None'}",
+            ]
+        )
+
+    def _format_hard_cap_halt_message(self, chat_id: str) -> str:
+        now_ist = self._now_ist()
+        daily_spend = self.ledger.get_daily_spend_ist(now_ist.date())
+        session = self.ledger.get_luna_session(chat_id)
+        pending = self.ledger.list_pending_board_packets(limit=5)
+        active_run_id = session.active_run_id if session else None
+        if not active_run_id and pending:
+            active_run_id = pending[0].run_id
+        pending_ids = ", ".join(p.run_id for p in pending) if pending else "None"
+
+        return "\n".join(
+            [
+                "Hard-Cap Freeze Active ($4.00 Halt Until 00:00 IST)",
+                (
+                    "Zero new LLM compute or spend is permitted while system_frozen=True "
+                    "or daily spend >= hard cap."
+                ),
+                f"IST Date: {now_ist.date().isoformat()}",
+                (
+                    f"Current Daily Spend: ${daily_spend:.4f} / "
+                    f"${self.settings.daily_hard_cap_usd:.2f}"
+                ),
+                f"Active Run ID: {active_run_id or 'None'}",
+                f"Pending Board Runs: {pending_ids}",
+                "Available zero-spend commands: /status, /pending, /approve, /reject",
+            ]
+        )
+
+    def _handle_callback_query(self, cq: Mapping[str, Any]) -> dict[str, Any]:
+        cq_id = str(cq.get("id") or "")
+        message = cq.get("message")
+        chat_id = message.get("chat", {}).get("id") if isinstance(message, Mapping) else None
+        if chat_id is None and isinstance(cq.get("from"), Mapping):
+            chat_id = cq["from"].get("id")
+
+        if not self._is_authorized_chat(chat_id):
+            logger.warning("Unauthorized Telegram callback_query ignored from chat_id=%r", chat_id)
+            return {
+                "ok": True,
+                "authorized": False,
+                "ignored": True,
+                "update_type": "callback_query",
+            }
+
+        chat_id_str = str(chat_id).strip()
+        data = str(cq.get("data") or "").strip()
+
+        if data.startswith("verdict:"):
+            parts = data.split(":", 2)
+            if len(parts) == 3 and parts[1] in {"approve", "reject"} and parts[2]:
+                action, run_id = parts[1], parts[2]
+                verdict: Literal["ACCEPTED", "REJECTED"] = (
+                    "ACCEPTED" if action == "approve" else "REJECTED"
+                )
+                feedback = (
+                    "Approved via Telegram inline button"
+                    if verdict == "ACCEPTED"
+                    else "Rejected via Telegram inline button"
+                )
+                self._set_active_run_id(chat_id_str, run_id)
+                ok, confirmation = self._execute_verdict(
+                    run_id=run_id,
+                    verdict=verdict,
+                    feedback=feedback,
+                )
+                self.answer_callback_query(
+                    cq_id,
+                    text=f"{verdict} recorded for {run_id}" if ok else confirmation,
+                )
+                self.send_message(confirmation, chat_id=chat_id_str)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "callback_query",
+                    "action": f"verdict:{action}",
+                    "run_id": run_id,
+                    "verdict_applied": ok,
+                    "reply": confirmation,
+                    "llm_invoked": False,
+                }
+
+        if data.startswith("inspect:"):
+            run_id = data.split(":", 1)[1].strip()
+            if run_id:
+                packet = self.ledger.get_board_packet(run_id)
+                if packet is not None:
+                    self._set_active_run_id(chat_id_str, run_id)
+                details = self._format_inspect_details(run_id)
+                self.answer_callback_query(
+                    cq_id,
+                    text=f"Details loaded for {run_id}" if packet else f"Run {run_id} not found",
+                )
+                self.send_message(details, chat_id=chat_id_str)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "callback_query",
+                    "action": "inspect",
+                    "run_id": run_id,
+                    "reply": details,
+                    "llm_invoked": False,
+                }
+
+        self.answer_callback_query(cq_id, text="Unsupported action.")
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "unknown",
+            "llm_invoked": False,
+        }
+
+    def _handle_command(self, chat_id: str, text: str) -> dict[str, Any]:
+        raw_cmd, _, rest = text.partition(" ")
+        cmd = raw_cmd.split("@", 1)[0].lower()
+        args_text = rest.strip()
+
+        if cmd == "/status":
+            reply = self._format_status_message(chat_id)
+            self.send_message(reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/status",
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        if cmd == "/pending":
+            pending = self.ledger.list_pending_board_packets(limit=10)
+            if pending:
+                self._set_active_run_id(chat_id, pending[0].run_id)
+                lines = ["Pending Board Packets (AWAITING_FOUNDER_VERDICT):"]
+                for idx, pkt in enumerate(pending, start=1):
+                    marker = " [active]" if idx == 1 else ""
+                    lines.append(
+                        f"{idx}. {pkt.run_id}{marker} — {pkt.title} "
+                        f"(QA={pkt.qa_status}, CEO={pkt.ceo_status})"
+                    )
+                lines.append("Reply `/approve [notes]` or `/reject <reason>` for the active run.")
+                reply = "\n".join(lines)
+            else:
+                reply = "No pending Board packets awaiting Founder verdict."
+            self.send_message(reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/pending",
+                "active_run_id": pending[0].run_id if pending else None,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        if cmd in {"/approve", "/reject"}:
+            parts = args_text.split(None, 1) if args_text else []
+            if parts and self._looks_like_run_id(parts[0]):
+                target_run_id: str | None = parts[0]
+                feedback: str | None = (
+                    parts[1].strip() if len(parts) > 1 and parts[1].strip() else None
+                )
+            else:
+                target_run_id = self._resolve_active_or_latest_pending_run(chat_id)
+                feedback = args_text or None
+
+            if not target_run_id:
+                reply = "No active or pending Board packet found. Run /pending to check."
+                self.send_message(reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": f"command:{cmd}",
+                    "verdict_applied": False,
+                    "reply": reply,
+                    "llm_invoked": False,
+                }
+
+            if cmd == "/reject" and not feedback:
+                reply = "Rejection reason required. Usage: /reject [run_id] <feedback>"
+                self.send_message(reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/reject",
+                    "verdict_applied": False,
+                    "reply": reply,
+                    "llm_invoked": False,
+                }
+
+            verdict: Literal["ACCEPTED", "REJECTED"] = (
+                "ACCEPTED" if cmd == "/approve" else "REJECTED"
+            )
+            ok, reply = self._execute_verdict(
+                run_id=target_run_id,
+                verdict=verdict,
+                feedback=feedback,
+            )
+            self.send_message(reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": f"command:{cmd}",
+                "run_id": target_run_id,
+                "verdict_applied": ok,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        if cmd == "/reset_chat":
+            existing = self.ledger.get_luna_session(chat_id)
+            active_run_id = existing.active_run_id if existing else None
+            self.ledger.upsert_luna_session(
+                LunaTelegramSession(
+                    chat_id=chat_id,
+                    active_run_id=active_run_id,
+                    history=[],
+                    updated_at=datetime.now(UTC),
+                )
+            )
+            reply = (
+                f"Conversation history cleared. Preserved active_run_id={active_run_id or 'None'}."
+            )
+            self.send_message(reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/reset_chat",
+                "active_run_id": active_run_id,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        reply = (
+            "Available commands:\n"
+            "/status — IST time, spend, caps, freeze & active run\n"
+            "/pending — List pending Board packets & activate latest\n"
+            "/approve [run_id] [feedback] — Approve active or specified run\n"
+            "/reject [run_id] <feedback> — Reject active or specified run\n"
+            "/reset_chat — Clear Luna chat history while keeping active_run_id\n"
+            "Or send a message to discuss the active Board packet with Luna (Seat +1)."
+        )
+        self.send_message(reply, chat_id=chat_id)
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": f"command:{cmd}",
+            "reply": reply,
+            "llm_invoked": False,
+        }
+
+    def _build_live_context(self, chat_id: str, active_run_id: str | None) -> str:
+        now_ist = self._now_ist()
+        ist_date = now_ist.date()
+        ist_date_str = ist_date.isoformat()
+        daily_spend = self.ledger.get_daily_spend_ist(ist_date)
+        per_seat_spend = self.ledger.get_daily_spend_breakdown_ist(ist_date)
+        is_frozen = bool(self.ledger.is_system_frozen() or self.settings.system_frozen)
+        pending = self.ledger.list_pending_board_packets(limit=5)
+
+        packet_context: dict[str, Any] | None = None
+        if active_run_id:
+            pkt = self.ledger.get_board_packet(active_run_id)
+            if pkt is not None:
+                payload = pkt.payload if isinstance(pkt.payload, Mapping) else {}
+                packet_context = {
+                    "run_id": pkt.run_id,
+                    "title": pkt.title,
+                    "origin_seat": pkt.origin_seat,
+                    "qa_status": pkt.qa_status,
+                    "ceo_status": pkt.ceo_status,
+                    "founder_verdict": pkt.founder_verdict,
+                    "qa_notes": payload.get("qa_notes", ""),
+                    "ceo_notes": payload.get("ceo_notes", ""),
+                    "charter_violations": payload.get("charter_violations", []),
+                    "luna_briefing": payload.get("luna_briefing", ""),
+                    "draft_payload": payload.get("draft_payload", {}),
+                }
+
+        latest_scrum = self.ledger.get_latest_governance_rollup(rollup_type="DAILY_SCRUM")
+        latest_eod = self.ledger.get_latest_governance_rollup(rollup_type="EOD_ROLLUP")
+
+        context_obj = {
+            "ist_datetime": now_ist.isoformat(),
+            "ist_date": ist_date_str,
+            "spend_ledger": {
+                "daily_spend_usd": daily_spend,
+                "soft_cap_usd": self.settings.daily_soft_cap_usd,
+                "hard_cap_usd": self.settings.daily_hard_cap_usd,
+                "system_frozen": is_frozen,
+                "per_seat_spend_usd": per_seat_spend,
+            },
+            "active_run_id": active_run_id,
+            "active_board_packet": packet_context,
+            "pending_board_packets": [
+                {
+                    "run_id": p.run_id,
+                    "title": p.title,
+                    "qa_status": p.qa_status,
+                    "ceo_status": p.ceo_status,
+                }
+                for p in pending
+            ],
+            "latest_daily_scrum": (
+                {"ist_date": latest_scrum.ist_date, "payload": latest_scrum.payload}
+                if latest_scrum is not None
+                else None
+            ),
+            "latest_eod_rollup": (
+                {"ist_date": latest_eod.ist_date, "payload": latest_eod.payload}
+                if latest_eod is not None
+                else None
+            ),
+            "chat_id": chat_id,
+        }
+        return json.dumps(context_obj, indent=2, default=str)
+
+    def _handle_free_text(
+        self,
+        chat_id: str,
+        text: str,
+        *,
+        reply_to_text: str | None = None,
+    ) -> dict[str, Any]:
+        now_ist = self._now_ist()
+        ist_date = now_ist.date()
+        ist_date_str = ist_date.isoformat()
+        daily_spend = self.ledger.get_daily_spend_ist(ist_date)
+        is_frozen = bool(
+            self.ledger.is_system_frozen()
+            or self.settings.system_frozen
+            or daily_spend >= self.settings.daily_hard_cap_usd
+        )
+
+        if is_frozen:
+            halt_reply = self._format_hard_cap_halt_message(chat_id)
+            self.send_message(halt_reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "hard_cap_halt",
+                "reply": halt_reply,
+                "llm_invoked": False,
+            }
+
+        session = self.ledger.get_luna_session(chat_id)
+        active_run_id = session.active_run_id if session else None
+        if active_run_id is None:
+            pending = self.ledger.list_pending_board_packets(limit=1)
+            if pending:
+                active_run_id = pending[0].run_id
+                session = self._set_active_run_id(chat_id, active_run_id)
+
+        max_messages = max(1, int(self.settings.luna_max_history_turns)) * 2
+        prior_history = list(session.history[-max_messages:]) if session else []
+
+        messages: list[Any] = [SystemMessage(content=LUNA_TELEGRAM_SYSTEM_PROMPT)]
+        for turn in prior_history:
+            role = str(turn.get("role") or "user").lower()
+            content = str(turn.get("content") or "")
+            if not content:
+                continue
+            if role == "assistant":
+                messages.append(AIMessage(content=content))
+            else:
+                messages.append(HumanMessage(content=content))
+
+        live_context = self._build_live_context(chat_id, active_run_id)
+        reply_quote = f"Replying to message:\n{reply_to_text}\n\n" if reply_to_text else ""
+        messages.append(
+            HumanMessage(
+                content=(
+                    f"Live Aurelia Context:\n{live_context}\n\n"
+                    f"{reply_quote}"
+                    f"Founder Message:\n{text}"
+                )
+            )
+        )
+
+        invoke_run_id = active_run_id or f"luna-chat-{ist_date_str}"
+        try:
+            response, _, _ = self.router.invoke_seat_with_attribution(
+                "+1",
+                messages,
+                run_id=invoke_run_id,
+            )
+        except SpendGateBlockedError:
+            halt_reply = self._format_hard_cap_halt_message(chat_id)
+            self.send_message(halt_reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "hard_cap_halt",
+                "reply": halt_reply,
+                "llm_invoked": False,
+            }
+
+        reply_text = response_text(response)
+        lowered = reply_text.lower()
+        if "/approve" not in lowered and "/reject" not in lowered:
+            reply_text = (
+                f"{reply_text}\n\n"
+                "Tap ✅ Approve / ❌ Reject or reply `/approve [notes]` or `/reject <reason>`."
+            )
+
+        updated_history = [
+            *prior_history,
+            {"role": "user", "content": text, "timestamp": datetime.now(UTC).isoformat()},
+            {
+                "role": "assistant",
+                "content": reply_text,
+                "timestamp": datetime.now(UTC).isoformat(),
+            },
+        ][-max_messages:]
+        self.ledger.upsert_luna_session(
+            LunaTelegramSession(
+                chat_id=chat_id,
+                active_run_id=active_run_id,
+                history=updated_history,
+                updated_at=datetime.now(UTC),
+            )
+        )
+        self.send_message(reply_text, chat_id=chat_id)
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": "luna_chat",
+            "run_id": active_run_id,
+            "reply": reply_text,
+            "llm_invoked": True,
+        }
+
+    def handle_update(self, update: Mapping[str, Any]) -> dict[str, Any]:
+        """Process a single Telegram Update payload with strict Founder authentication."""
+        if "callback_query" in update and isinstance(update["callback_query"], Mapping):
+            return self._handle_callback_query(update["callback_query"])
+
+        message = update.get("message")
+        if isinstance(message, Mapping):
+            chat_id = (message.get("chat") or {}).get("id")
+            if not self._is_authorized_chat(chat_id):
+                logger.warning("Unauthorized Telegram message ignored from chat_id=%r", chat_id)
+                return {
+                    "ok": True,
+                    "authorized": False,
+                    "ignored": True,
+                    "update_type": "message",
+                }
+            chat_id_str = str(chat_id).strip()
+            text = str(message.get("text") or "").strip()
+            if not text:
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "ignored": True,
+                    "update_type": "message",
+                    "llm_invoked": False,
+                }
+            if text.startswith("/"):
+                return self._handle_command(chat_id_str, text)
+
+            reply_to = message.get("reply_to_message")
+            reply_to_text = (
+                str(reply_to.get("text") or "").strip()
+                if isinstance(reply_to, Mapping) and reply_to.get("text")
+                else None
+            )
+            return self._handle_free_text(chat_id_str, text, reply_to_text=reply_to_text)
+
+        return {
+            "ok": True,
+            "authorized": False,
+            "ignored": True,
+            "update_type": "unsupported",
+        }
+
+    def poll_once(self, *, timeout: int = 25) -> list[dict[str, Any]]:
+        """Fetch and handle a single batch of Telegram updates via getUpdates."""
+        updates = self.get_updates(
+            offset=self._update_offset,
+            timeout=timeout,
+            allowed_updates=["message", "callback_query"],
+        )
+        results: list[dict[str, Any]] = []
+        for update in updates:
+            update_id = update.get("update_id")
+            if isinstance(update_id, int):
+                self._update_offset = update_id + 1
+            results.append(self.handle_update(update))
+        return results

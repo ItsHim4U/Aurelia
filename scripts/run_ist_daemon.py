@@ -1,0 +1,320 @@
+"""IST Governance Scheduler (Seat #7) & Telegram long-polling daemon CLI."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import sys
+import time
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from datetime import datetime
+from typing import Any, Literal
+from zoneinfo import ZoneInfo
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg.rows import dict_row
+from psycopg_pool import ConnectionPool
+
+from aurelia.config import Settings, get_settings
+from aurelia.graph import compile_founding_core
+from aurelia.ledger import LedgerRepository, PostgresLedgerRepository, build_pool_options
+from aurelia.models import SeatModelRouter
+from aurelia.scheduler import ISTGovernanceScheduler
+from aurelia.telegram_bridge import TelegramBridge
+
+logger = logging.getLogger(__name__)
+
+OnceAction = Literal["reset", "scrum", "eod", "poll"]
+
+
+def _coerce_strict_msgpack(settings: Settings) -> None:
+    if settings.langgraph_strict_msgpack and os.getenv("LANGGRAPH_STRICT_MSGPACK") is None:
+        os.environ["LANGGRAPH_STRICT_MSGPACK"] = "true"
+
+
+def build_runtime_components(
+    *,
+    settings: Settings | None = None,
+    ledger: LedgerRepository | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    router: SeatModelRouter | None = None,
+    telegram_bridge: TelegramBridge | None = None,
+    scheduler: ISTGovernanceScheduler | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    stack: ExitStack,
+) -> tuple[Settings, LedgerRepository, TelegramBridge, ISTGovernanceScheduler]:
+    """Construct or bind governance runtime dependencies with deterministic cleanup."""
+    active_settings = settings or get_settings()
+    _coerce_strict_msgpack(active_settings)
+
+    active_ledger = ledger
+    if active_ledger is None:
+        pg_ledger = PostgresLedgerRepository.from_dsn(
+            active_settings.database_url,
+            settings=active_settings,
+        )
+        stack.callback(pg_ledger.close)
+        pg_ledger.ensure_schema()
+        active_ledger = pg_ledger
+
+    active_checkpointer = checkpointer
+    if active_checkpointer is None:
+        pg_pool = ConnectionPool(
+            conninfo=active_settings.database_url,
+            min_size=1,
+            max_size=5,
+            open=True,
+            **build_pool_options(
+                conn_kwargs={
+                    "autocommit": True,
+                    "prepare_threshold": 0,
+                    "row_factory": dict_row,
+                },
+                check=getattr(ConnectionPool, "check_connection", None),
+            ),
+        )
+        stack.callback(pg_pool.close)
+        saver = PostgresSaver(pg_pool)
+        saver.setup()
+        active_checkpointer = saver
+
+    active_router = router or SeatModelRouter(
+        ledger=active_ledger,
+        settings=active_settings,
+    )
+    compiled_graph = compile_founding_core(
+        checkpointer=active_checkpointer,
+        router=active_router,
+        settings=active_settings,
+    )
+
+    active_bridge = telegram_bridge
+    if active_bridge is None:
+        active_bridge = TelegramBridge(
+            settings=active_settings,
+            ledger=active_ledger,
+            router=active_router,
+            graph=compiled_graph,
+        )
+        stack.callback(active_bridge.close)
+
+    if hasattr(active_ledger, "set_telegram_bridge"):
+        active_ledger.set_telegram_bridge(active_bridge)
+
+    active_scheduler = scheduler or ISTGovernanceScheduler(
+        ledger=active_ledger,
+        router=active_router,
+        telegram_bridge=active_bridge,
+        settings=active_settings,
+        now_fn=now_fn,
+    )
+    return active_settings, active_ledger, active_bridge, active_scheduler
+
+
+def run_once(
+    action: OnceAction,
+    *,
+    settings: Settings | None = None,
+    ledger: LedgerRepository | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    router: SeatModelRouter | None = None,
+    telegram_bridge: TelegramBridge | None = None,
+    scheduler: ISTGovernanceScheduler | None = None,
+    poll_timeout: int = 25,
+) -> dict[str, Any]:
+    """Execute a single governance step or Telegram poll iteration."""
+    with ExitStack() as stack:
+        _, _, active_bridge, active_scheduler = build_runtime_components(
+            settings=settings,
+            ledger=ledger,
+            checkpointer=checkpointer,
+            router=router,
+            telegram_bridge=telegram_bridge,
+            scheduler=scheduler,
+            stack=stack,
+        )
+        if action == "reset":
+            return active_scheduler.run_midnight_reset()
+        if action == "scrum":
+            return active_scheduler.run_daily_scrum()
+        if action == "eod":
+            return active_scheduler.run_eod_rollup()
+        if action == "poll":
+            updates = active_bridge.poll_once(timeout=poll_timeout)
+            return {"action": "poll", "processed_count": len(updates), "results": updates}
+        raise ValueError(f"Unsupported --once action: {action!r}")
+
+
+def _should_trigger_slot(
+    now_ist: datetime,
+    target_hour: int,
+    target_minute: int,
+    *,
+    window_minutes: int = 5,
+) -> bool:
+    current_minutes = now_ist.hour * 60 + now_ist.minute
+    target_total = target_hour * 60 + target_minute
+    return target_total <= current_minutes < (target_total + window_minutes)
+
+
+def run_daemon_tick(
+    *,
+    scheduler: ISTGovernanceScheduler,
+    ledger: LedgerRepository,
+    bridge: TelegramBridge,
+    now_ist: datetime,
+    completed_slots: set[tuple[str, str]],
+    poll_timeout: int = 25,
+) -> dict[str, Any]:
+    """Execute one IST schedule evaluation + Telegram poll tick."""
+    ist_date_str = now_ist.date().isoformat()
+    executed_jobs: list[str] = []
+
+    schedule_slots: tuple[tuple[str, int, int, Callable[[], dict[str, Any]]], ...] = (
+        ("MIDNIGHT_RESET", 0, 0, scheduler.run_midnight_reset),
+        ("DAILY_SCRUM", 9, 30, scheduler.run_daily_scrum),
+        ("EOD_ROLLUP", 18, 0, scheduler.run_eod_rollup),
+    )
+
+    for rollup_type, hour, minute, fn in schedule_slots:
+        key = (ist_date_str, rollup_type)
+        if key in completed_slots:
+            continue
+        if not _should_trigger_slot(now_ist, hour, minute):
+            continue
+        existing = ledger.get_latest_governance_rollup(
+            rollup_type=rollup_type,
+            ist_date=ist_date_str,
+        )
+        if existing is not None:
+            completed_slots.add(key)
+            continue
+        fn()
+        completed_slots.add(key)
+        executed_jobs.append(rollup_type)
+
+    poll_results = bridge.poll_once(timeout=poll_timeout)
+    return {
+        "ist_date": ist_date_str,
+        "executed_jobs": executed_jobs,
+        "polled_updates": len(poll_results),
+    }
+
+
+def run_daemon(
+    *,
+    settings: Settings | None = None,
+    ledger: LedgerRepository | None = None,
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    router: SeatModelRouter | None = None,
+    telegram_bridge: TelegramBridge | None = None,
+    scheduler: ISTGovernanceScheduler | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+    poll_timeout: int = 25,
+    idle_sleep_seconds: float = 5.0,
+    max_iterations: int | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> list[dict[str, Any]]:
+    """Run the continuous Asia/Kolkata schedule loop and Telegram getUpdates polling loop."""
+    with ExitStack() as stack:
+        active_settings, active_ledger, active_bridge, active_scheduler = build_runtime_components(
+            settings=settings,
+            ledger=ledger,
+            checkpointer=checkpointer,
+            router=router,
+            telegram_bridge=telegram_bridge,
+            scheduler=scheduler,
+            now_fn=now_fn,
+            stack=stack,
+        )
+        ist_tz = ZoneInfo(active_settings.ist_timezone)
+        clock = now_fn or (lambda: datetime.now(ist_tz))
+        completed_slots: set[tuple[str, str]] = set()
+        tick_summaries: list[dict[str, Any]] = []
+        iteration = 0
+
+        try:
+            while max_iterations is None or iteration < max_iterations:
+                iteration += 1
+                current = clock()
+                if current.tzinfo is None:
+                    current = current.replace(tzinfo=ist_tz)
+                else:
+                    current = current.astimezone(ist_tz)
+
+                tick_result = run_daemon_tick(
+                    scheduler=active_scheduler,
+                    ledger=active_ledger,
+                    bridge=active_bridge,
+                    now_ist=current,
+                    completed_slots=completed_slots,
+                    poll_timeout=poll_timeout,
+                )
+                tick_summaries.append(tick_result)
+
+                if max_iterations is not None and iteration >= max_iterations:
+                    break
+                if not active_bridge.is_enabled and idle_sleep_seconds > 0:
+                    sleep_fn(idle_sleep_seconds)
+        except KeyboardInterrupt:
+            logger.info("IST Governance daemon interrupted; shutting down cleanly.")
+
+        return tick_summaries
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint for `python -m scripts.run_ist_daemon`."""
+    parser = argparse.ArgumentParser(
+        description="Run Aurelia IST Governance Loop (Seat #7) & Telegram Board Liaison.",
+    )
+    mode_group = parser.add_mutually_exclusive_group(required=True)
+    mode_group.add_argument(
+        "--once",
+        choices=("reset", "scrum", "eod", "poll"),
+        help="Run a single IST governance routine or Telegram poll iteration and exit.",
+    )
+    mode_group.add_argument(
+        "--daemon",
+        action="store_true",
+        help="Run continuous Asia/Kolkata schedule loop + Telegram getUpdates long-polling loop.",
+    )
+    parser.add_argument(
+        "--poll-timeout",
+        type=int,
+        default=25,
+        help="Telegram getUpdates long-polling timeout in seconds (default: 25).",
+    )
+    parser.add_argument(
+        "--idle-sleep",
+        type=float,
+        default=5.0,
+        help="Sleep seconds between loop ticks when Telegram polling is disabled.",
+    )
+    parser.add_argument(
+        "--max-iterations",
+        type=int,
+        default=None,
+        help="Optional iteration cap for bounded daemon runs.",
+    )
+
+    args = parser.parse_args(list(argv) if argv is not None else None)
+
+    if args.once:
+        result = run_once(args.once, poll_timeout=args.poll_timeout)
+        print(json.dumps(result, indent=2, default=str))
+        return 0
+
+    run_daemon(
+        poll_timeout=args.poll_timeout,
+        idle_sleep_seconds=args.idle_sleep,
+        max_iterations=args.max_iterations,
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,5 +1,7 @@
 """Deterministic spend math, governance gates, and ledger persistence."""
 
+import json
+import logging
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime
@@ -11,7 +13,9 @@ import psycopg
 from psycopg.types.json import Jsonb
 from psycopg_pool import ConnectionPool
 
-from aurelia.config import LOCKED_ROSTER, SeatSpec
+from aurelia.config import LOCKED_ROSTER, SeatSpec, Settings, get_settings
+
+logger = logging.getLogger(__name__)
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
 CACHED_TOKEN_RATE_MULTIPLIER = 0.1
@@ -25,6 +29,107 @@ POOL_KEEPALIVE_KWARGS: dict[str, int] = {
 }
 _DEFAULT_POOL_CHECK = ConnectionPool.check_connection
 _T = TypeVar("_T")
+
+SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS spend_ledger (
+        id BIGSERIAL PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        seat_id TEXT NOT NULL,
+        role_name TEXT NOT NULL,
+        model_name TEXT NOT NULL,
+        run_id TEXT NOT NULL,
+        input_tokens INTEGER NOT NULL CHECK (input_tokens >= 0),
+        output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
+        cached_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0),
+        cost_usd NUMERIC(12, 6) NOT NULL CHECK (cost_usd >= 0),
+        is_batch BOOLEAN NOT NULL DEFAULT FALSE
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_spend_ledger_ist_date
+        ON spend_ledger (((created_at AT TIME ZONE 'Asia/Kolkata')::date))
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_spend_ledger_seat_id
+        ON spend_ledger (seat_id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS board_packets (
+        id BIGSERIAL PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        run_id TEXT NOT NULL UNIQUE,
+        origin_seat TEXT NOT NULL,
+        title TEXT NOT NULL,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        qa_status TEXT NOT NULL DEFAULT 'PENDING',
+        ceo_status TEXT NOT NULL DEFAULT 'PENDING',
+        founder_verdict TEXT NOT NULL DEFAULT 'PENDING',
+        founder_feedback TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS scrum_rollups (
+        id BIGSERIAL PRIMARY KEY,
+        scrum_date DATE NOT NULL UNIQUE,
+        seat_updates JSONB NOT NULL DEFAULT '{}'::jsonb,
+        blockers JSONB NOT NULL DEFAULT '[]'::jsonb,
+        eod_ceo_brief TEXT NOT NULL DEFAULT '',
+        escalated BOOLEAN NOT NULL DEFAULT FALSE
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS system_state (
+        key VARCHAR(64) PRIMARY KEY,
+        value JSONB NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    INSERT INTO system_state (key, value)
+    VALUES ('system_frozen', 'false'::jsonb)
+    ON CONFLICT (key) DO NOTHING
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS institutional_charters (
+        id BIGSERIAL PRIMARY KEY,
+        version INTEGER NOT NULL,
+        run_id UUID NOT NULL UNIQUE,
+        charter_json JSONB NOT NULL,
+        status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
+        approved_at TIMESTAMPTZ
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS telegram_alerts_sent (
+        ist_date TEXT NOT NULL,
+        alert_level TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (ist_date, alert_level)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS luna_telegram_sessions (
+        chat_id TEXT PRIMARY KEY,
+        active_run_id TEXT NULL,
+        history JSONB NOT NULL DEFAULT '[]'::jsonb,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS governance_rollups (
+        id BIGSERIAL PRIMARY KEY,
+        ist_date TEXT NOT NULL,
+        rollup_type TEXT NOT NULL,
+        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_governance_rollups_ist_date_type
+        ON governance_rollups (ist_date, rollup_type)
+    """,
+)
 
 
 def build_pool_options(
@@ -190,16 +295,59 @@ class CharterRecord:
     approved_at: datetime | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class LunaTelegramSession:
+    """Persisted Telegram session tracking active run under review and Luna history."""
+
+    chat_id: str
+    active_run_id: str | None = None
+    history: list[dict[str, Any]] = field(default_factory=list)
+    updated_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+
+@dataclass(frozen=True, slots=True)
+class GovernanceRollupRecord:
+    """Persisted IST governance rollup (midnight reset, daily scrum, or EOD rollup)."""
+
+    ist_date: str
+    rollup_type: str
+    payload: dict[str, Any]
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    id: int | None = None
+
+
+class SpendAlertSender(Protocol):
+    """Callback interface for dispatching zero-spend Telegram spend-cap alerts."""
+
+    def send_spend_alert(
+        self,
+        level: str,
+        daily_spend_usd: float,
+        ist_date: str,
+        details: str = "",
+    ) -> Any: ...
+
+
 class LedgerRepository(Protocol):
     """Storage interface for spend telemetry, board packets, and governance state."""
+
+    def ensure_schema(self) -> None: ...
+
+    def set_telegram_bridge(self, bridge: SpendAlertSender | None) -> None: ...
 
     def record_spend(self, entry: SpendEntry) -> None: ...
 
     def get_daily_spend_ist(self, target_date: date | None = None) -> float: ...
 
+    def get_daily_spend_breakdown_ist(
+        self, target_date: date | None = None
+    ) -> dict[str, float]: ...
+
     def upsert_board_packet(self, packet: BoardPacketRecord) -> None: ...
 
     def get_board_packet(self, run_id: str) -> BoardPacketRecord | None: ...
+
+    def list_pending_board_packets(self, limit: int = 10) -> list[BoardPacketRecord]: ...
 
     def get_founder_escape_stats(self) -> tuple[int, int]:
         """Return (total_reviewed_packets, rejected_packets)."""
@@ -213,35 +361,178 @@ class LedgerRepository(Protocol):
 
     def save_charter(self, run_id: UUID, charter_json: dict[str, Any], status: str) -> None: ...
 
+    def claim_telegram_alert(self, ist_date: str, alert_level: str) -> bool: ...
+
+    def get_luna_session(self, chat_id: str) -> LunaTelegramSession | None: ...
+
+    def upsert_luna_session(self, session: LunaTelegramSession) -> None: ...
+
+    def save_governance_rollup(self, rollup: GovernanceRollupRecord) -> None: ...
+
+    def list_governance_rollups(
+        self,
+        ist_date: str | None = None,
+        rollup_type: str | None = None,
+        limit: int = 20,
+    ) -> list[GovernanceRollupRecord]: ...
+
+    def get_latest_governance_rollup(
+        self,
+        rollup_type: str | None = None,
+        ist_date: str | None = None,
+    ) -> GovernanceRollupRecord | None: ...
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
+
+
+def _coerce_json_list(value: Any) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return []
+    if isinstance(value, list):
+        return [
+            dict(item) if isinstance(item, Mapping) else {"content": str(item)}
+            for item in value
+        ]
+    return []
+
+
+def _coerce_json_dict(value: Any) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+    if isinstance(value, Mapping):
+        return dict(value)
+    return {}
+
 
 class InMemoryLedgerRepository:
     """Deterministic in-memory ledger repository for offline tests."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        settings: Settings | None = None,
+        telegram_bridge: SpendAlertSender | None = None,
+    ) -> None:
+        self._settings = settings
+        self._telegram_bridge = telegram_bridge
         self.spend_entries: list[SpendEntry] = []
         self.board_packets: dict[str, BoardPacketRecord] = {}
         self.scrum_rollups: dict[date, ScrumRollupRecord] = {}
         self.system_state: dict[str, Any] = {"system_frozen": False}
         self.freeze_reason: str = ""
         self.charters: dict[UUID, CharterRecord] = {}
+        self.telegram_alerts_sent: dict[tuple[str, str], datetime] = {}
+        self.luna_sessions: dict[str, LunaTelegramSession] = {}
+        self.governance_rollups: list[GovernanceRollupRecord] = []
+
+    def ensure_schema(self) -> None:
+        return None
+
+    def set_telegram_bridge(self, bridge: SpendAlertSender | None) -> None:
+        self._telegram_bridge = bridge
+
+    def _ist_tz(self) -> ZoneInfo:
+        if self._settings is not None:
+            return ZoneInfo(self._settings.ist_timezone)
+        return IST_TZ
 
     def record_spend(self, entry: SpendEntry) -> None:
         self.spend_entries.append(entry)
+        ist_tz = self._ist_tz()
+        ist_date_obj = _ensure_utc(entry.created_at).astimezone(ist_tz).date()
+        ist_date_str = ist_date_obj.isoformat()
+        daily_spend = self.get_daily_spend_ist(ist_date_obj)
+
+        soft_cap = self._settings.daily_soft_cap_usd if self._settings is not None else 2.50
+        hard_cap = self._settings.daily_hard_cap_usd if self._settings is not None else 4.00
+
+        alert_to_send: tuple[str, float, str] | None = None
+        if daily_spend >= hard_cap:
+            if self.claim_telegram_alert(ist_date_str, "HARD_CAP"):
+                alert_to_send = (
+                    "HARD_CAP",
+                    daily_spend,
+                    f"Daily IST spend ${daily_spend:.4f} reached ${hard_cap:.2f} hard cap.",
+                )
+            if ist_date_obj == datetime.now(ist_tz).date():
+                self.set_system_frozen(
+                    True,
+                    reason=(
+                        f"Daily IST spend ${daily_spend:.4f} reached "
+                        f"${hard_cap:.2f} hard cap."
+                    ),
+                )
+        elif daily_spend >= soft_cap:
+            if self.claim_telegram_alert(ist_date_str, "SOFT_CAP"):
+                alert_to_send = (
+                    "SOFT_CAP",
+                    daily_spend,
+                    f"Daily IST spend ${daily_spend:.4f} reached ${soft_cap:.2f} soft cap.",
+                )
+
+        if alert_to_send is not None:
+            bridge = self._telegram_bridge
+            if bridge is None and self._settings is not None:
+                from aurelia.telegram_bridge import TelegramBridge
+
+                bridge = TelegramBridge(settings=self._settings, ledger=self)
+            if bridge is not None:
+                level, total_spend, details = alert_to_send
+                try:
+                    bridge.send_spend_alert(level, total_spend, ist_date_str, details)
+                except Exception:
+                    logger.warning(
+                        "Failed to dispatch Telegram spend alert level=%s date=%s",
+                        level,
+                        ist_date_str,
+                        exc_info=True,
+                    )
 
     def get_daily_spend_ist(self, target_date: date | None = None) -> float:
-        day = target_date or datetime.now(IST_TZ).date()
+        ist_tz = self._ist_tz()
+        day = target_date or datetime.now(ist_tz).date()
         total = sum(
             entry.cost_usd
             for entry in self.spend_entries
-            if entry.created_at.astimezone(IST_TZ).date() == day
+            if _ensure_utc(entry.created_at).astimezone(ist_tz).date() == day
         )
         return round(total, 8)
+
+    def get_daily_spend_breakdown_ist(self, target_date: date | None = None) -> dict[str, float]:
+        ist_tz = self._ist_tz()
+        day = target_date or datetime.now(ist_tz).date()
+        totals: dict[str, float] = {}
+        for entry in self.spend_entries:
+            if _ensure_utc(entry.created_at).astimezone(ist_tz).date() == day:
+                totals[entry.seat_id] = round(totals.get(entry.seat_id, 0.0) + entry.cost_usd, 8)
+        return totals
 
     def upsert_board_packet(self, packet: BoardPacketRecord) -> None:
         self.board_packets[packet.run_id] = packet
 
     def get_board_packet(self, run_id: str) -> BoardPacketRecord | None:
         return self.board_packets.get(run_id)
+
+    def list_pending_board_packets(self, limit: int = 10) -> list[BoardPacketRecord]:
+        pending = [
+            packet
+            for packet in reversed(list(self.board_packets.values()))
+            if packet.founder_verdict == "PENDING"
+        ]
+        pending.sort(key=lambda p: _ensure_utc(p.created_at), reverse=True)
+        return pending[:limit]
 
     def get_founder_escape_stats(self) -> tuple[int, int]:
         reviewed = [
@@ -292,15 +583,87 @@ class InMemoryLedgerRepository:
         run_uuid = run_id if isinstance(run_id, UUID) else UUID(str(run_id))
         return self.charters.get(run_uuid)
 
+    def claim_telegram_alert(self, ist_date: str, alert_level: str) -> bool:
+        key = (str(ist_date), str(alert_level).upper())
+        if key in self.telegram_alerts_sent:
+            return False
+        self.telegram_alerts_sent[key] = datetime.now(UTC)
+        return True
+
+    def get_luna_session(self, chat_id: str) -> LunaTelegramSession | None:
+        return self.luna_sessions.get(str(chat_id))
+
+    def upsert_luna_session(self, session: LunaTelegramSession) -> None:
+        self.luna_sessions[str(session.chat_id)] = LunaTelegramSession(
+            chat_id=str(session.chat_id),
+            active_run_id=session.active_run_id,
+            history=list(session.history),
+            updated_at=session.updated_at,
+        )
+
+    def save_governance_rollup(self, rollup: GovernanceRollupRecord) -> None:
+        next_id = len(self.governance_rollups) + 1
+        self.governance_rollups.append(
+            GovernanceRollupRecord(
+                id=rollup.id if rollup.id is not None else next_id,
+                ist_date=rollup.ist_date,
+                rollup_type=rollup.rollup_type,
+                payload=dict(rollup.payload),
+                created_at=rollup.created_at,
+            )
+        )
+
+    def list_governance_rollups(
+        self,
+        ist_date: str | None = None,
+        rollup_type: str | None = None,
+        limit: int = 20,
+    ) -> list[GovernanceRollupRecord]:
+        items = [
+            r
+            for r in reversed(self.governance_rollups)
+            if (ist_date is None or r.ist_date == ist_date)
+            and (rollup_type is None or r.rollup_type == rollup_type)
+        ]
+        return items[:limit]
+
+    def get_latest_governance_rollup(
+        self,
+        rollup_type: str | None = None,
+        ist_date: str | None = None,
+    ) -> GovernanceRollupRecord | None:
+        matches = self.list_governance_rollups(
+            ist_date=ist_date,
+            rollup_type=rollup_type,
+            limit=1,
+        )
+        return matches[0] if matches else None
+
 
 class PostgresLedgerRepository:
     """PostgreSQL-backed ledger repository using psycopg v3 ConnectionPool."""
 
-    def __init__(self, pool: ConnectionPool) -> None:
+    def __init__(
+        self,
+        pool: ConnectionPool,
+        *,
+        settings: Settings | None = None,
+        telegram_bridge: SpendAlertSender | None = None,
+    ) -> None:
         self._pool = pool
+        self._settings = settings
+        self._telegram_bridge = telegram_bridge
 
     @classmethod
-    def from_dsn(cls, dsn: str, min_size: int = 1, max_size: int = 5) -> "PostgresLedgerRepository":
+    def from_dsn(
+        cls,
+        dsn: str,
+        min_size: int = 1,
+        max_size: int = 5,
+        *,
+        settings: Settings | None = None,
+        telegram_bridge: SpendAlertSender | None = None,
+    ) -> "PostgresLedgerRepository":
         pool = ConnectionPool(
             conninfo=dsn,
             min_size=min_size,
@@ -308,10 +671,18 @@ class PostgresLedgerRepository:
             open=True,
             **build_pool_options(check=getattr(ConnectionPool, "check_connection", None)),
         )
-        return cls(pool=pool)
+        return cls(pool=pool, settings=settings, telegram_bridge=telegram_bridge)
 
     def close(self) -> None:
         self._pool.close()
+
+    def set_telegram_bridge(self, bridge: SpendAlertSender | None) -> None:
+        self._telegram_bridge = bridge
+
+    def _ist_tz(self) -> ZoneInfo:
+        if self._settings is not None:
+            return ZoneInfo(self._settings.ist_timezone)
+        return IST_TZ
 
     def _run_with_retry(self, operation: Callable[[Any], _T]) -> _T:
         """Execute a database operation, retrying once on a fresh pooled connection."""
@@ -324,15 +695,50 @@ class PostgresLedgerRepository:
                     raise
         raise AssertionError("Unreachable retry termination")
 
+    def ensure_schema(self) -> None:
+        """Create all required Aurelia tables and indexes idempotently."""
+
+        def _op(conn: Any) -> None:
+            for statement in SCHEMA_STATEMENTS:
+                conn.execute(statement)
+
+        self._run_with_retry(_op)
+
     def record_spend(self, entry: SpendEntry) -> None:
-        sql = """
+        insert_sql = """
             INSERT INTO spend_ledger (
                 created_at, seat_id, role_name, model_name, run_id,
                 input_tokens, output_tokens, cached_tokens, cost_usd, is_batch
             ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """
+        daily_sql = """
+            SELECT COALESCE(SUM(cost_usd), 0)::double precision
+            FROM spend_ledger
+            WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date = %s
+        """
+        claim_alert_sql = """
+            INSERT INTO telegram_alerts_sent (ist_date, alert_level)
+            VALUES (%s, %s)
+            ON CONFLICT (ist_date, alert_level) DO NOTHING
+            RETURNING ist_date
+        """
+        freeze_sql = """
+            INSERT INTO system_state (key, value, updated_at)
+            VALUES (%s, %s, NOW())
+            ON CONFLICT (key) DO UPDATE SET
+                value = EXCLUDED.value,
+                updated_at = NOW()
+        """
+
+        created_at = _ensure_utc(entry.created_at)
+        ist_tz = self._ist_tz()
+        ist_date_obj = created_at.astimezone(ist_tz).date()
+        ist_date_str = ist_date_obj.isoformat()
+        soft_cap = self._settings.daily_soft_cap_usd if self._settings is not None else 2.50
+        hard_cap = self._settings.daily_hard_cap_usd if self._settings is not None else 4.00
+
         params = (
-            entry.created_at,
+            created_at,
             entry.seat_id,
             entry.role_name,
             entry.model_name,
@@ -343,10 +749,68 @@ class PostgresLedgerRepository:
             entry.cost_usd,
             entry.is_batch,
         )
-        self._run_with_retry(lambda conn: conn.execute(sql, params))
+
+        def _op(conn: Any) -> tuple[str, float, str] | None:
+            conn.execute(insert_sql, params)
+            row = conn.execute(daily_sql, (ist_date_obj,)).fetchone()
+            daily_spend = float(row[0]) if row and row[0] is not None else 0.0
+
+            if daily_spend >= hard_cap:
+                if ist_date_obj == datetime.now(ist_tz).date():
+                    conn.execute(freeze_sql, ("system_frozen", Jsonb(True)))
+                    conn.execute(
+                        freeze_sql,
+                        (
+                            "system_frozen_reason",
+                            Jsonb(
+                                {
+                                    "frozen": True,
+                                    "reason": (
+                                        f"Daily IST spend ${daily_spend:.4f} reached "
+                                        f"${hard_cap:.2f} hard cap."
+                                    ),
+                                }
+                            ),
+                        ),
+                    )
+                claimed = conn.execute(claim_alert_sql, (ist_date_str, "HARD_CAP")).fetchone()
+                if claimed is not None:
+                    return (
+                        "HARD_CAP",
+                        daily_spend,
+                        f"Daily IST spend ${daily_spend:.4f} reached ${hard_cap:.2f} hard cap.",
+                    )
+            elif daily_spend >= soft_cap:
+                claimed = conn.execute(claim_alert_sql, (ist_date_str, "SOFT_CAP")).fetchone()
+                if claimed is not None:
+                    return (
+                        "SOFT_CAP",
+                        daily_spend,
+                        f"Daily IST spend ${daily_spend:.4f} reached ${soft_cap:.2f} soft cap.",
+                    )
+            return None
+
+        alert_to_send = self._run_with_retry(_op)
+        if alert_to_send is not None:
+            bridge = self._telegram_bridge
+            if bridge is None:
+                from aurelia.telegram_bridge import TelegramBridge
+
+                active_settings = self._settings or get_settings()
+                bridge = TelegramBridge(settings=active_settings, ledger=self)
+            level, total_spend, details = alert_to_send
+            try:
+                bridge.send_spend_alert(level, total_spend, ist_date_str, details)
+            except Exception:
+                logger.warning(
+                    "Failed to dispatch Telegram spend alert level=%s date=%s",
+                    level,
+                    ist_date_str,
+                    exc_info=True,
+                )
 
     def get_daily_spend_ist(self, target_date: date | None = None) -> float:
-        day = target_date or datetime.now(IST_TZ).date()
+        day = target_date or datetime.now(self._ist_tz()).date()
         sql = """
             SELECT COALESCE(SUM(cost_usd), 0)::double precision
             FROM spend_ledger
@@ -354,6 +818,18 @@ class PostgresLedgerRepository:
         """
         row = self._run_with_retry(lambda conn: conn.execute(sql, (day,)).fetchone())
         return float(row[0]) if row else 0.0
+
+    def get_daily_spend_breakdown_ist(self, target_date: date | None = None) -> dict[str, float]:
+        day = target_date or datetime.now(self._ist_tz()).date()
+        sql = """
+            SELECT seat_id, COALESCE(SUM(cost_usd), 0)::double precision
+            FROM spend_ledger
+            WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date = %s
+            GROUP BY seat_id
+            ORDER BY seat_id
+        """
+        rows = self._run_with_retry(lambda conn: conn.execute(sql, (day,)).fetchall())
+        return {str(row[0]): round(float(row[1]), 8) for row in (rows or [])}
 
     def upsert_board_packet(self, packet: BoardPacketRecord) -> None:
         sql = """
@@ -399,12 +875,38 @@ class PostgresLedgerRepository:
             run_id=row[1],
             origin_seat=row[2],
             title=row[3],
-            payload=dict(row[4]) if row[4] is not None else {},
+            payload=_coerce_json_dict(row[4]),
             qa_status=row[5],
             ceo_status=row[6],
             founder_verdict=row[7],
             founder_feedback=row[8],
         )
+
+    def list_pending_board_packets(self, limit: int = 10) -> list[BoardPacketRecord]:
+        sql = """
+            SELECT
+                created_at, run_id, origin_seat, title, payload,
+                qa_status, ceo_status, founder_verdict, founder_feedback
+            FROM board_packets
+            WHERE founder_verdict = 'PENDING'
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s
+        """
+        rows = self._run_with_retry(lambda conn: conn.execute(sql, (limit,)).fetchall())
+        return [
+            BoardPacketRecord(
+                created_at=row[0],
+                run_id=row[1],
+                origin_seat=row[2],
+                title=row[3],
+                payload=_coerce_json_dict(row[4]),
+                qa_status=row[5],
+                ceo_status=row[6],
+                founder_verdict=row[7],
+                founder_feedback=row[8],
+            )
+            for row in (rows or [])
+        ]
 
     def get_founder_escape_stats(self) -> tuple[int, int]:
         sql = """
@@ -514,3 +1016,108 @@ class PostgresLedgerRepository:
             status=str(row[3]),
             approved_at=row[4],
         )
+
+    def claim_telegram_alert(self, ist_date: str, alert_level: str) -> bool:
+        sql = """
+            INSERT INTO telegram_alerts_sent (ist_date, alert_level)
+            VALUES (%s, %s)
+            ON CONFLICT (ist_date, alert_level) DO NOTHING
+            RETURNING ist_date
+        """
+        row = self._run_with_retry(
+            lambda conn: conn.execute(sql, (str(ist_date), str(alert_level).upper())).fetchone()
+        )
+        return row is not None
+
+    def get_luna_session(self, chat_id: str) -> LunaTelegramSession | None:
+        sql = """
+            SELECT chat_id, active_run_id, history, updated_at
+            FROM luna_telegram_sessions
+            WHERE chat_id = %s
+        """
+        row = self._run_with_retry(lambda conn: conn.execute(sql, (str(chat_id),)).fetchone())
+        if not row:
+            return None
+        return LunaTelegramSession(
+            chat_id=str(row[0]),
+            active_run_id=str(row[1]) if row[1] is not None else None,
+            history=_coerce_json_list(row[2]),
+            updated_at=row[3] or datetime.now(UTC),
+        )
+
+    def upsert_luna_session(self, session: LunaTelegramSession) -> None:
+        sql = """
+            INSERT INTO luna_telegram_sessions (chat_id, active_run_id, history, updated_at)
+            VALUES (%s, %s, %s, %s)
+            ON CONFLICT (chat_id) DO UPDATE SET
+                active_run_id = EXCLUDED.active_run_id,
+                history = EXCLUDED.history,
+                updated_at = EXCLUDED.updated_at
+        """
+        params = (
+            str(session.chat_id),
+            session.active_run_id,
+            Jsonb(list(session.history)),
+            _ensure_utc(session.updated_at),
+        )
+        self._run_with_retry(lambda conn: conn.execute(sql, params))
+
+    def save_governance_rollup(self, rollup: GovernanceRollupRecord) -> None:
+        sql = """
+            INSERT INTO governance_rollups (ist_date, rollup_type, payload, created_at)
+            VALUES (%s, %s, %s, %s)
+        """
+        params = (
+            rollup.ist_date,
+            rollup.rollup_type,
+            Jsonb(dict(rollup.payload)),
+            _ensure_utc(rollup.created_at),
+        )
+        self._run_with_retry(lambda conn: conn.execute(sql, params))
+
+    def list_governance_rollups(
+        self,
+        ist_date: str | None = None,
+        rollup_type: str | None = None,
+        limit: int = 20,
+    ) -> list[GovernanceRollupRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if ist_date is not None:
+            clauses.append("ist_date = %s")
+            params.append(ist_date)
+        if rollup_type is not None:
+            clauses.append("rollup_type = %s")
+            params.append(rollup_type)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"""
+            SELECT id, ist_date, rollup_type, payload, created_at
+            FROM governance_rollups
+            {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s
+        """
+        params.append(limit)
+        rows = self._run_with_retry(lambda conn: conn.execute(sql, tuple(params)).fetchall())
+        return [
+            GovernanceRollupRecord(
+                id=int(row[0]),
+                ist_date=str(row[1]),
+                rollup_type=str(row[2]),
+                payload=_coerce_json_dict(row[3]),
+                created_at=row[4] or datetime.now(UTC),
+            )
+            for row in (rows or [])
+        ]
+
+    def get_latest_governance_rollup(
+        self,
+        rollup_type: str | None = None,
+        ist_date: str | None = None,
+    ) -> GovernanceRollupRecord | None:
+        matches = self.list_governance_rollups(
+            ist_date=ist_date,
+            rollup_type=rollup_type,
+            limit=1,
+        )
+        return matches[0] if matches else None

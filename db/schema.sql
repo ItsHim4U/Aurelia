@@ -61,3 +61,28 @@ CREATE TABLE IF NOT EXISTS institutional_charters (
     status VARCHAR(16) NOT NULL DEFAULT 'DRAFT',
     approved_at TIMESTAMPTZ
 );
+
+CREATE TABLE IF NOT EXISTS telegram_alerts_sent (
+    ist_date TEXT NOT NULL,
+    alert_level TEXT NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (ist_date, alert_level)
+);
+
+CREATE TABLE IF NOT EXISTS luna_telegram_sessions (
+    chat_id TEXT PRIMARY KEY,
+    active_run_id TEXT NULL,
+    history JSONB NOT NULL DEFAULT '[]'::jsonb,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS governance_rollups (
+    id BIGSERIAL PRIMARY KEY,
+    ist_date TEXT NOT NULL,
+    rollup_type TEXT NOT NULL,
+    payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_governance_rollups_ist_date_type
+    ON governance_rollups (ist_date, rollup_type);

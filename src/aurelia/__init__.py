@@ -26,8 +26,10 @@ from aurelia.graph import AureliaState, compile_founding_core
 from aurelia.ledger import (
     BoardPacketRecord,
     CharterRecord,
+    GovernanceRollupRecord,
     InMemoryLedgerRepository,
     LedgerRepository,
+    LunaTelegramSession,
     PostgresLedgerRepository,
     ScrumRollupRecord,
     SpendEntry,
@@ -43,7 +45,20 @@ from aurelia.models import (
     build_seat_fallback_model,
     invoke_with_seat_fallback,
 )
+from aurelia.scheduler import (
+    ISTGovernanceScheduler,
+    run_daily_scrum,
+    run_eod_rollup,
+    run_midnight_reset,
+)
 from aurelia.schemas import BlindAuditPacket, CitationItem, ResearchBrief
+from aurelia.telegram_bridge import TelegramBridge
+from aurelia.verdicts import (
+    FounderVerdictOutcome,
+    RunNotAwaitingVerdictError,
+    RunNotFoundError,
+    apply_founder_verdict,
+)
 
 __all__ = [
     "AureliaState",
@@ -52,15 +67,21 @@ __all__ = [
     "BoardPacketRecord",
     "CharterRecord",
     "CitationItem",
+    "FounderVerdictOutcome",
     "GOAT_M1_ROSTER",
+    "GovernanceRollupRecord",
+    "ISTGovernanceScheduler",
     "InMemoryLedgerRepository",
     "InstitutionalCharter",
     "LOCKED_ROSTER",
     "LedgerRepository",
+    "LunaTelegramSession",
     "NEUTRAL_QA_PROMPT",
     "PostgresLedgerRepository",
     "REQUIRED_CHARTER_SEATS",
     "ResearchBrief",
+    "RunNotAwaitingVerdictError",
+    "RunNotFoundError",
     "ScrumRollupRecord",
     "SeatModelRouter",
     "SeatSOP",
@@ -69,6 +90,8 @@ __all__ = [
     "SpendEntry",
     "SpendGateBlockedError",
     "Task001Result",
+    "TelegramBridge",
+    "apply_founder_verdict",
     "build_blind_audit_packet",
     "build_seat_fallback_model",
     "build_task_001_request",
@@ -80,6 +103,9 @@ __all__ = [
     "get_settings",
     "has_distinct_qa_ceo_families",
     "invoke_with_seat_fallback",
+    "run_daily_scrum",
+    "run_eod_rollup",
+    "run_midnight_reset",
     "run_task_001",
     "should_auto_freeze",
     "validate_charter_rules",

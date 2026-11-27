@@ -314,6 +314,12 @@ class Settings(BaseSettings):
     system_frozen: bool = False
     langgraph_strict_msgpack: bool = True
 
+    telegram_bot_token: str | None = None
+    telegram_founder_chat_id: str | None = None
+    telegram_enabled: bool = False
+    ist_timezone: str = "Asia/Kolkata"
+    luna_max_history_turns: int = Field(default=8, ge=1)
+
 
 _ROSTER_PROFILES: dict[RosterProfile, dict[str, SeatSpec]] = {
     "canonical": LOCKED_ROSTER,

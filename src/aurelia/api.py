@@ -10,7 +10,6 @@ from fastapi import Depends, FastAPI, HTTPException, Request, status
 from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres import PostgresSaver
 from langgraph.graph.state import CompiledStateGraph
-from langgraph.types import Command
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 from pydantic import BaseModel, Field, field_validator
@@ -30,9 +29,15 @@ from aurelia.ledger import (
     build_pool_options,
     check_spend_gate,
     compute_founder_escape_rate,
-    should_auto_freeze,
 )
 from aurelia.models import SeatModelRouter, SpendGateBlockedError
+from aurelia.scheduler import ISTGovernanceScheduler
+from aurelia.telegram_bridge import TelegramBridge
+from aurelia.verdicts import (
+    RunNotAwaitingVerdictError,
+    RunNotFoundError,
+    apply_founder_verdict,
+)
 
 
 class HealthResponse(BaseModel):
@@ -137,9 +142,27 @@ def get_founding_graph(request: Request) -> CompiledStateGraph[Any]:
     return graph
 
 
+def get_telegram_bridge(request: Request) -> TelegramBridge:
+    """Resolve active TelegramBridge from app state."""
+    bridge = getattr(request.app.state, "telegram_bridge", None)
+    if bridge is None:
+        raise RuntimeError("TelegramBridge is not initialized on application state.")
+    return bridge
+
+
+def get_scheduler(request: Request) -> ISTGovernanceScheduler:
+    """Resolve active ISTGovernanceScheduler from app state."""
+    scheduler = getattr(request.app.state, "scheduler", None)
+    if scheduler is None:
+        raise RuntimeError("ISTGovernanceScheduler is not initialized on application state.")
+    return scheduler
+
+
 SettingsDep = Annotated[Settings, Depends(get_app_settings)]
 LedgerDep = Annotated[LedgerRepository, Depends(get_ledger)]
 GraphDep = Annotated[CompiledStateGraph[Any], Depends(get_founding_graph)]
+TelegramDep = Annotated[TelegramBridge, Depends(get_telegram_bridge)]
+SchedulerDep = Annotated[ISTGovernanceScheduler, Depends(get_scheduler)]
 
 
 def _extract_interrupt_payload(result: dict[str, Any]) -> dict[str, Any] | None:
@@ -159,6 +182,8 @@ def create_app(
     ledger: LedgerRepository | None = None,
     router: SeatModelRouter | None = None,
     checkpointer: BaseCheckpointSaver[Any] | None = None,
+    telegram_bridge: TelegramBridge | None = None,
+    scheduler: ISTGovernanceScheduler | None = None,
 ) -> FastAPI:
     """Create the Aurelia FastAPI control plane application with optional test dependencies."""
     active_settings = settings or get_settings()
@@ -167,10 +192,14 @@ def create_app(
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         pg_ledger: PostgresLedgerRepository | None = None
         pg_pool: ConnectionPool[Any] | None = None
+        owned_bridge: TelegramBridge | None = None
 
         try:
             if app.state.ledger is None:
                 pg_ledger = PostgresLedgerRepository.from_dsn(active_settings.database_url)
+                if isinstance(pg_ledger, PostgresLedgerRepository):
+                    pg_ledger._settings = active_settings
+                pg_ledger.ensure_schema()
                 app.state.ledger = pg_ledger
 
             if app.state.router is None:
@@ -211,8 +240,30 @@ def create_app(
                     settings=active_settings,
                 )
 
+            if app.state.telegram_bridge is None:
+                owned_bridge = TelegramBridge(
+                    settings=active_settings,
+                    ledger=app.state.ledger,
+                    router=app.state.router,
+                    graph=app.state.graph,
+                )
+                app.state.telegram_bridge = owned_bridge
+
+            if hasattr(app.state.ledger, "set_telegram_bridge"):
+                app.state.ledger.set_telegram_bridge(app.state.telegram_bridge)
+
+            if app.state.scheduler is None:
+                app.state.scheduler = ISTGovernanceScheduler(
+                    ledger=app.state.ledger,
+                    router=app.state.router,
+                    telegram_bridge=app.state.telegram_bridge,
+                    settings=active_settings,
+                )
+
             yield
         finally:
+            if owned_bridge is not None:
+                owned_bridge.close()
             if pg_pool is not None:
                 pg_pool.close()
             if pg_ledger is not None:
@@ -233,6 +284,30 @@ def create_app(
             settings=active_settings,
         )
         if checkpointer is not None and app.state.router is not None
+        else None
+    )
+    app.state.telegram_bridge = telegram_bridge or (
+        TelegramBridge(
+            settings=active_settings,
+            ledger=ledger,
+            router=app.state.router,
+            graph=app.state.graph,
+        )
+        if ledger is not None and app.state.router is not None
+        else None
+    )
+    if ledger is not None and app.state.telegram_bridge is not None and hasattr(
+        ledger, "set_telegram_bridge"
+    ):
+        ledger.set_telegram_bridge(app.state.telegram_bridge)
+    app.state.scheduler = scheduler or (
+        ISTGovernanceScheduler(
+            ledger=ledger,
+            router=app.state.router,
+            telegram_bridge=app.state.telegram_bridge,
+            settings=active_settings,
+        )
+        if ledger is not None and app.state.router is not None
         else None
     )
 
@@ -290,6 +365,7 @@ def create_app(
         app_settings: SettingsDep,
         repo: LedgerDep,
         graph: GraphDep,
+        bridge: TelegramDep,
     ) -> RunStartResponse:
         run_id = payload.run_id or str(uuid4())
         config = {"configurable": {"thread_id": run_id}}
@@ -364,6 +440,7 @@ def create_app(
                     run_uuid = None
                 if run_uuid is not None:
                     repo.save_charter(run_uuid, charter.model_dump(), status="DRAFT")
+            bridge.send_luna_briefing(run_id, payload.task_title, luna_briefing)
             return RunStartResponse(
                 run_id=run_id,
                 thread_id=run_id,
@@ -396,104 +473,55 @@ def create_app(
         repo: LedgerDep,
         graph: GraphDep,
     ) -> FounderVerdictResponse:
-        config = {"configurable": {"thread_id": run_id}}
-        snapshot = graph.get_state(config)
-        existing_packet = repo.get_board_packet(run_id)
-
-        if existing_packet is None and (snapshot is None or not snapshot.values):
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Run {run_id!r} not found.",
-            )
-
-        has_pending_interrupt = bool(
-            snapshot
-            and snapshot.tasks
-            and any(getattr(task, "interrupts", None) for task in snapshot.tasks)
-        )
-        if not has_pending_interrupt:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"Run {run_id!r} is not awaiting a Board interrupt verdict.",
-            )
-
-        values = dict(snapshot.values)
-        if existing_packet is not None:
-            updated_packet = BoardPacketRecord(
-                run_id=existing_packet.run_id,
-                origin_seat=existing_packet.origin_seat,
-                title=existing_packet.title,
-                payload=existing_packet.payload,
-                qa_status=existing_packet.qa_status,
-                ceo_status=existing_packet.ceo_status,
-                founder_verdict=payload.verdict,
-                founder_feedback=payload.feedback,
-                created_at=existing_packet.created_at,
-            )
-        else:
-            updated_packet = BoardPacketRecord(
+        try:
+            outcome = apply_founder_verdict(
                 run_id=run_id,
-                origin_seat=str(values.get("origin_seat") or "7"),
-                title=str(values.get("task_title") or run_id),
-                payload={
-                    "task_brief": values.get("task_brief") or "",
-                    "draft_payload": values.get("draft_payload") or {},
-                    "qa_notes": values.get("qa_notes") or "",
-                    "ceo_notes": values.get("ceo_notes") or "",
-                    "luna_briefing": values.get("luna_briefing") or "",
-                    "revision_count": int(values.get("revision_count") or 0),
-                },
-                qa_status=str(values.get("qa_status") or "PASSED"),
-                ceo_status=str(values.get("ceo_status") or "APPROVED"),
-                founder_verdict=payload.verdict,
-                founder_feedback=payload.feedback,
+                verdict=payload.verdict,
+                feedback=payload.feedback,
+                settings=app_settings,
+                ledger=repo,
+                graph=graph,
+                allow_ledger_only_when_untracked=False,
             )
-        repo.upsert_board_packet(updated_packet)
-
-        total_reviewed, rejected = repo.get_founder_escape_stats()
-        escape_rate = compute_founder_escape_rate(total_reviewed, rejected)
-        auto_frozen = should_auto_freeze(
-            escape_rate_pct=escape_rate,
-            ceiling_pct=app_settings.founder_error_ceiling_pct,
-            sample_size=total_reviewed,
-        )
-        if auto_frozen:
-            app_settings.system_frozen = True
-            repo.set_system_frozen(
-                True,
-                reason=(
-                    f"Auto-frozen: Founder escape rate {escape_rate:.2f}% "
-                    f"> {app_settings.founder_error_ceiling_pct:.2f}% "
-                    f"(samples={total_reviewed})"
-                ),
-            )
-
-        resumed_state = graph.invoke(
-            Command(resume={"verdict": payload.verdict, "feedback": payload.feedback}),
-            config=config,
-        )
-
-        charter = extract_charter_from_payload(values)
-        if charter is not None:
-            try:
-                run_uuid = UUID(run_id)
-            except ValueError:
-                run_uuid = None
-            if run_uuid is not None:
-                charter_status = "APPROVED" if payload.verdict == "ACCEPTED" else "REJECTED"
-                repo.save_charter(run_uuid, charter.model_dump(), status=charter_status)
-
-        system_frozen = bool(repo.is_system_frozen() or app_settings.system_frozen)
+        except RunNotFoundError as exc:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+        except RunNotAwaitingVerdictError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
 
         return FounderVerdictResponse(
-            run_id=run_id,
-            verdict=payload.verdict,
-            feedback=payload.feedback,
-            status=str(resumed_state.get("status") or payload.verdict),
-            founder_escape_rate=escape_rate,
-            auto_frozen=auto_frozen,
-            system_frozen=system_frozen,
+            run_id=outcome.run_id,
+            verdict=outcome.verdict,
+            feedback=outcome.feedback,
+            status=outcome.status,
+            founder_escape_rate=outcome.founder_escape_rate,
+            auto_frozen=outcome.auto_frozen,
+            system_frozen=outcome.system_frozen,
         )
+
+    @app.post("/governance/reset")
+    def governance_reset(scheduler_svc: SchedulerDep) -> dict[str, Any]:
+        return scheduler_svc.run_midnight_reset()
+
+    @app.post("/governance/scrum")
+    def governance_scrum(scheduler_svc: SchedulerDep) -> dict[str, Any]:
+        return scheduler_svc.run_daily_scrum()
+
+    @app.post("/governance/eod")
+    def governance_eod(scheduler_svc: SchedulerDep) -> dict[str, Any]:
+        return scheduler_svc.run_eod_rollup()
+
+    @app.post("/telegram/webhook")
+    async def telegram_webhook(
+        request: Request,
+        bridge: TelegramDep,
+    ) -> dict[str, Any]:
+        update = await request.json()
+        if not isinstance(update, dict):
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Telegram webhook payload must be a JSON object.",
+            )
+        return bridge.handle_update(update)
 
     return app
 
