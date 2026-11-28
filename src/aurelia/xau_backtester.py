@@ -37,6 +37,15 @@ DEFAULT_SEED: int = 42
 DEFAULT_NUM_BARS: int = 500
 DEFAULT_ACCOUNT_EQUITY: float = 10000.0
 DEFAULT_RISK_PCT: float = 1.0
+DEFAULT_TIMEFRAME: str = "15m"
+
+TIMEFRAME_PROFILES: dict[str, dict[str, float]] = {
+    "1m": {"volatility_scale": math.sqrt(1.0 / 15.0), "bar_scale": 15.0, "signal_scale": 0.25},
+    "5m": {"volatility_scale": math.sqrt(5.0 / 15.0), "bar_scale": 3.0, "signal_scale": 0.5},
+    "15m": {"volatility_scale": 1.0, "bar_scale": 1.0, "signal_scale": 1.0},
+    "30m": {"volatility_scale": math.sqrt(2.0), "bar_scale": 0.5, "signal_scale": 1.4},
+    "1h": {"volatility_scale": 2.0, "bar_scale": 0.25, "signal_scale": 2.0},
+}
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
 
@@ -83,6 +92,7 @@ class BacktestMetrics:
     account_equity: float
     risk_pct: float
     trade_log: list[dict[str, Any]]
+    timeframe: str = DEFAULT_TIMEFRAME
 
 
 @dataclass(frozen=True, slots=True)
@@ -128,6 +138,16 @@ def _validate_params(
         raise ValueError(f"slippage_points must be non-negative, got {slippage_points}.")
 
 
+def _normalize_timeframe(timeframe: str) -> str:
+    """Validate and normalize requested bar timeframe against supported profiles."""
+    tf = (timeframe or DEFAULT_TIMEFRAME).strip().lower()
+    if tf not in TIMEFRAME_PROFILES:
+        raise ValueError(
+            f"Unsupported timeframe={timeframe!r}; expected one of {sorted(TIMEFRAME_PROFILES)}."
+        )
+    return tf
+
+
 def simulate_xau_rr_strategy(
     *,
     seed: int,
@@ -139,25 +159,35 @@ def simulate_xau_rr_strategy(
     risk_pct: float = DEFAULT_RISK_PCT,
     max_spread_points: float = MAX_SPREAD_POINTS,
     params: dict[str, Any] | None = None,
+    timeframe: str = DEFAULT_TIMEFRAME,
+    max_trades: int | None = None,
 ) -> BacktestMetrics:
     """Run a deterministic seeded XAU bar simulation for a single R:R tier.
 
-    Identical (seed, rr_target, spread_points, slippage_points, params) produce
-    bit-for-bit identical results across all platforms.
+    Identical (seed, rr_target, spread_points, slippage_points, timeframe, max_trades, params)
+    produce bit-for-bit identical results across all platforms.
     """
     _validate_params(
         rr_target=rr_target,
         spread_points=spread_points,
         slippage_points=slippage_points,
     )
+    normalized_tf = _normalize_timeframe(timeframe)
+    if max_trades is not None and max_trades < 1:
+        raise ValueError(f"max_trades must be >= 1 when specified, got {max_trades}.")
+
+    profile = TIMEFRAME_PROFILES[normalized_tf]
+    effective_num_bars = max(1, int(round(num_bars * profile["bar_scale"])))
 
     rng = random.Random(seed)
     extra = params or {}
 
     # Deterministic bar generation parameters (XAU/USD around 3500.00, 1.00 USD = 100 points)
     base_price = float(extra.get("base_price", 3500.0))
-    volatility = float(extra.get("volatility", 0.008))
-    signal_probability = float(extra.get("signal_probability", 0.15))
+    volatility = float(extra.get("volatility", 0.008)) * profile["volatility_scale"]
+    signal_probability = min(
+        0.95, float(extra.get("signal_probability", 0.15)) * profile["signal_scale"]
+    )
     base_win_rate = float(extra.get("base_win_rate", 0.42))
 
     # Risk/sizing: $100 max risk (1% of $10,000), round down to 0.01 lots
@@ -193,8 +223,9 @@ def simulate_xau_rr_strategy(
     current_equity = account_equity
     total_signals = 0
     spread_rejected = 0
+    executed_count = 0
 
-    for bar_idx in range(num_bars):
+    for bar_idx in range(effective_num_bars):
         # Generate bar
         bar_return = rng.gauss(0.0, volatility)
         bar_price = base_price * (1 + bar_return)
@@ -270,6 +301,9 @@ def simulate_xau_rr_strategy(
             lot_size=lot_size,
             pnl_usd=pnl_usd,
         ))
+        executed_count += 1
+        if max_trades is not None and executed_count >= max_trades:
+            break
 
     # Aggregate metrics
     executed = [t for t in trades if t.outcome in {"WIN", "LOSS"}]
@@ -324,6 +358,7 @@ def simulate_xau_rr_strategy(
         account_equity=account_equity,
         risk_pct=risk_pct,
         trade_log=trade_log,
+        timeframe=normalized_tf,
     )
 
 
@@ -454,6 +489,7 @@ def _seat6_blind_qa(
             "max_drawdown_pct": m.max_drawdown_pct,
             "executed_trades": m.executed_trades,
             "spread_rejected_signals": m.spread_rejected_signals,
+            "timeframe": m.timeframe,
         }
 
     proposal: dict[str, Any] = {
@@ -691,6 +727,7 @@ def run_xau_backtest_batch(
             "net_pnl_usd": m.net_pnl_usd,
             "executed_trades": m.executed_trades,
             "spread_rejected_signals": m.spread_rejected_signals,
+            "timeframe": m.timeframe,
         }
         for k, m in rr_results.items()
     }

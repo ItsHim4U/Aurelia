@@ -27,6 +27,17 @@ from core.seat_router import SeatResponse, SeatRouter
 logger = logging.getLogger(__name__)
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_ALLOWED_TIMEFRAMES: tuple[str, ...] = ("1m", "5m", "15m", "30m", "1h")
+_TIMEFRAME_RE = re.compile(r"\b(1m|5m|15m|30m|1h)\b", re.IGNORECASE)
+_TRADE_RANGE_RE = re.compile(r"\b(\d+)\s*(?:-|to)\s*(\d+)\s*trades?\b", re.IGNORECASE)
+_MIN_TRADES_RE = re.compile(
+    r"(?:>=|min(?:_trades)?\s*[:=]?\s*|at\s+least\s+)(\d+)\s*trades?",
+    re.IGNORECASE,
+)
+_MAX_TRADES_RE = re.compile(
+    r"(?:<=|max(?:_trades)?\s*[:=]?\s*|at\s+most\s+|cap(?:ped\s+at)?\s+)(\d+)\s*trades?",
+    re.IGNORECASE,
+)
 
 QUANT_SEAT_ID = "4"
 ENGINE5_SEAT_ID = "5"
@@ -34,22 +45,29 @@ SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
 
 QUANT_SYSTEM_PROMPT = """You are Seat #4 (Quant, XAU/USD Strategist) for Aurelia.
 Compile the approved specification into deterministic XAU/USD strategy parameters.
+Extract the exact bar timeframe (`1m`, `5m`, `15m`, `30m`, or `1h`) and any trade floor/cap
+(`min_trades`, optional `max_trades`) from the specification—do NOT default to 15m when
+another timeframe is requested.
 Respond ONLY with a single valid JSON object matching this exact schema (no markdown, no prose):
 {
   "symbol": "XAU/USD",
-  "timeframe": "15m",
+  "timeframe": "1m | 5m | 15m | 30m | 1h",
   "session_utc": "00:00-06:00",
   "entry_rule": "Concise deterministic entry rule",
   "exit_rule": "Concise deterministic exit rule",
   "min_trades": 100,
+  "max_trades": null,
   "rr_target": 2.0,
   "spread_points": 18.0,
   "slippage_points": 3.0
 }
-Ensure min_trades >= 100 and rr_target is one of [2.0, 3.0, 4.0, 5.0]."""
+Ensure min_trades >= 100, max_trades is null or >= min_trades,
+and rr_target is in [2.0, 3.0, 4.0, 5.0]."""
 
 ENGINE5_SYSTEM_PROMPT = """You are Seat #5 (Engine-5, XAU Batch Backtester) for Aurelia.
 Format the deterministic Python backtest results and OOS split into a crisp executive report.
+Start the executive summary header with `XAU/USD <timeframe>` using the exact tested timeframe
+from the payload (e.g., `XAU/USD 1m`).
 Include trade count, win rate, profit factor, max drawdown, expectancy, and OOS split.
 Keep the summary under 800 characters."""
 
@@ -112,6 +130,57 @@ def _snap_rr_target(raw_rr: Any) -> float:
     if val in ALLOWED_RR_TARGETS:
         return val
     return min(ALLOWED_RR_TARGETS, key=lambda target: abs(target - val))
+
+
+def _extract_timeframe(effective_spec: str, raw_timeframe: Any) -> str:
+    """Resolve requested timeframe, falling back to regex on effective_spec if omitted/defaulted."""
+    spec_match = _TIMEFRAME_RE.search(effective_spec or "")
+    spec_tf = spec_match.group(1).lower() if spec_match else None
+    raw_tf = str(raw_timeframe or "").strip().lower()
+    if raw_tf not in _ALLOWED_TIMEFRAMES:
+        return spec_tf or "15m"
+    if spec_tf is not None and raw_tf != spec_tf:
+        return spec_tf
+    return raw_tf
+
+
+def _extract_trade_bounds(
+    effective_spec: str,
+    raw_min_trades: Any,
+    raw_max_trades: Any,
+) -> tuple[int, int | None]:
+    """Resolve min_trades floor and optional max_trades cap from Quant output or effective_spec."""
+    spec_text = effective_spec or ""
+    range_match = _TRADE_RANGE_RE.search(spec_text)
+    min_match = _MIN_TRADES_RE.search(spec_text)
+    max_match = _MAX_TRADES_RE.search(spec_text)
+
+    try:
+        parsed_min = int(raw_min_trades) if raw_min_trades is not None else None
+    except (TypeError, ValueError):
+        parsed_min = None
+
+    if parsed_min is None or parsed_min < 100:
+        if range_match:
+            parsed_min = int(range_match.group(1))
+        elif min_match:
+            parsed_min = int(min_match.group(1))
+    min_trades = max(100, parsed_min or 100)
+
+    parsed_max: int | None = None
+    if raw_max_trades is not None:
+        try:
+            parsed_max = int(raw_max_trades)
+        except (TypeError, ValueError):
+            parsed_max = None
+    if parsed_max is None:
+        if range_match:
+            parsed_max = int(range_match.group(2))
+        elif max_match:
+            parsed_max = int(max_match.group(1))
+
+    max_trades = max(min_trades, parsed_max) if parsed_max is not None else None
+    return min_trades, max_trades
 
 
 def _compute_split_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
@@ -283,7 +352,12 @@ async def _execute_quant_pipeline(
     except ValueError:
         raw_spec = {}
 
-    min_trades = max(100, int(raw_spec.get("min_trades") or 100))
+    timeframe = _extract_timeframe(effective_spec, raw_spec.get("timeframe"))
+    min_trades, max_trades = _extract_trade_bounds(
+        effective_spec,
+        raw_spec.get("min_trades"),
+        raw_spec.get("max_trades"),
+    )
     rr_target = _snap_rr_target(raw_spec.get("rr_target", 2.0))
     spread_points = min(
         MAX_SPREAD_POINTS,
@@ -293,11 +367,12 @@ async def _execute_quant_pipeline(
 
     strategy_spec = {
         "symbol": str(raw_spec.get("symbol") or "XAU/USD"),
-        "timeframe": str(raw_spec.get("timeframe") or "15m"),
+        "timeframe": timeframe,
         "session_utc": str(raw_spec.get("session_utc") or "00:00-06:00"),
         "entry_rule": str(raw_spec.get("entry_rule") or "EMA/ATR breakout in active session"),
         "exit_rule": str(raw_spec.get("exit_rule") or f"Fixed SL/TP at 1:{int(rr_target)} R:R"),
         "min_trades": min_trades,
+        "max_trades": max_trades,
         "rr_target": rr_target,
         "spread_points": spread_points,
         "slippage_points": slippage_points,
@@ -312,6 +387,8 @@ async def _execute_quant_pipeline(
         spread_points=spread_points,
         slippage_points=slippage_points,
         num_bars=num_bars,
+        timeframe=timeframe,
+        max_trades=max_trades,
         params={"signal_probability": 0.22},
     )
     bt_latency_ms = max(1, int((time.perf_counter() - bt_start) * 1000))
@@ -324,8 +401,10 @@ async def _execute_quant_pipeline(
     }
 
     backtest_summary_payload = {
+        "timeframe": metrics.timeframe,
         "strategy_spec": strategy_spec,
         "backtest_metrics": {
+            "timeframe": metrics.timeframe,
             "trade_count": metrics.executed_trades,
             "wins": metrics.wins,
             "losses": metrics.losses,
@@ -354,7 +433,7 @@ async def _execute_quant_pipeline(
     )
 
     summary_text = (seat5_resp.text or "").strip() or (
-        f"XAU {strategy_spec['timeframe']} ({strategy_spec['session_utc']}): "
+        f"XAU/USD {metrics.timeframe} ({strategy_spec['session_utc']}): "
         f"{metrics.executed_trades} trades, WR {metrics.win_rate:.1%}, "
         f"PF {backtest_summary_payload['backtest_metrics']['profit_factor']:.2f}, "
         f"MaxDD ${metrics.max_drawdown_usd:.2f}, Exp ${metrics.expectancy_per_trade_usd:.2f}."

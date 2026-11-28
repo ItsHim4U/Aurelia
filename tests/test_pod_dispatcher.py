@@ -491,3 +491,117 @@ async def test_single_shot_seats_and_overridden_task_use_exact_models() -> None:
     assert result.effective_spec == original_prompt
     assert result.summary_text == "Implemented bounded exponential backoff helper."
     assert len(db.pod_executions) == 1
+
+
+@pytest.mark.anyio
+async def test_seat4_1m_spec_honors_timeframe_and_trade_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.pod_dispatcher as pod_dispatcher_mod
+
+    db = _FakeDbPool()
+    now = datetime.now(UTC)
+    task_id = str(uuid4())
+    spec_1m = "XAU/USD 1m, UTC 00:00-06:00, 100-130 trades, fixed 1:2 R:R"
+
+    db.luna_tasks[task_id] = {
+        "task_id": task_id,
+        "user_prompt": spec_1m,
+        "intent_lane": "task_intake",
+        "target_seat": "#4",
+        "status": "approved",
+        "metadata": {},
+        "created_at": now,
+    }
+
+    claimed = claim_next_approved_task(db)
+    assert claimed is not None
+
+    sim_calls: list[dict[str, Any]] = []
+    real_sim = pod_dispatcher_mod.simulate_xau_rr_strategy
+
+    def _spy_sim(**kwargs: Any) -> Any:
+        sim_calls.append(kwargs)
+        return real_sim(**kwargs)
+
+    monkeypatch.setattr(pod_dispatcher_mod, "simulate_xau_rr_strategy", _spy_sim)
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_calls.append(body)
+        model = body["model"]
+
+        if model == "deepseek/deepseek-v4-pro":
+            # Simulate Quant mis-defaulting timeframe to "15m" and omitting max_trades
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "symbol": "XAU/USD",
+                                        "timeframe": "15m",
+                                        "session_utc": "00:00-06:00",
+                                        "entry_rule": "1m breakout",
+                                        "exit_rule": "1:2 R:R fixed TP/SL",
+                                        "min_trades": 100,
+                                        "rr_target": 2.0,
+                                        "spread_points": 18.0,
+                                        "slippage_points": 3.0,
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 180, "completion_tokens": 80},
+                },
+            )
+
+        if model == "deepseek/deepseek-v4-flash":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "XAU/USD 1m (00:00-06:00 UTC) completed 100-130 trades "
+                                    "with deterministic spread/slippage and OOS split."
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 220, "completion_tokens": 45},
+                },
+            )
+
+        raise AssertionError(f"Unexpected model invoked: {model}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            settings=_offline_settings(),
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        result = await execute_claimed_task(claimed, db, router)
+
+    assert len(sim_calls) == 1
+    assert sim_calls[0]["timeframe"] == "1m"
+    assert sim_calls[0]["max_trades"] == 130
+
+    assert result.artifact_json["timeframe"] == "1m"
+    assert result.artifact_json["strategy_spec"]["timeframe"] == "1m"
+    assert result.artifact_json["strategy_spec"]["max_trades"] == 130
+    assert result.artifact_json["backtest_metrics"]["timeframe"] == "1m"
+    assert 100 <= result.artifact_json["backtest_metrics"]["trade_count"] <= 130
+
+    engine5_payload = json.loads(seen_calls[1]["messages"][-1]["content"])
+    assert engine5_payload["timeframe"] == "1m"
+    assert engine5_payload["backtest_metrics"]["timeframe"] == "1m"
+    assert "XAU/USD 1m" in result.summary_text
