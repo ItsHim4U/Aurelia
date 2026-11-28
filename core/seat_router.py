@@ -82,23 +82,6 @@ def _estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int) -> 
     )
 
 
-def _default_seats_fallback() -> dict[str, SeatConfig]:
-    return {
-        "+1": SeatConfig(
-            seat_id="+1",
-            role="Chief of Staff",
-            pod="front_office",
-            primary_name="Luna",
-            primary_model="gpt-5.6-luna",
-            standby_name="Pixie",
-            standby_model="deepseek-v4-flash",
-            standby_badge="[Standby: Pixie]",
-            daily_cap_usd=0.25,
-            is_active=True,
-        )
-    }
-
-
 class SeatRouter:
     """Async True Identity router with 60s `seats_registry` TTL cache & Pixie fallback."""
 
@@ -184,7 +167,10 @@ class SeatRouter:
             if configs:
                 return configs
 
-        return _default_seats_fallback()
+        raise RuntimeError(
+            "seats_registry is unavailable or empty; "
+            "configure db_pool or seat_loader as the single source of truth."
+        )
 
     async def get_seat_config(self, seat_id: str) -> SeatConfig:
         now = time.monotonic()
