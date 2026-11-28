@@ -339,7 +339,7 @@ async def run_blind_qa(
 
     try:
         passed, defects = _parse_veritas_json(veritas_resp.text)
-    except ValueError as exc:
+    except (ValueError, json.JSONDecodeError) as exc:
         passed = False
         defects = [
             {

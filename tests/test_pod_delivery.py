@@ -522,3 +522,83 @@ def test_telegram_dispatch_pending_and_help() -> None:
     assert recorded_http[-1][0] == "sendMessage"
     assert recorded_http[-1][1]["parse_mode"] == "HTML"
     assert "<b>🌙 Luna → 📦 Pod Delivery" in recorded_http[-1][1]["text"]
+
+
+def test_run_pod_cycle_engine5_max_tokens_chat_id_fallback_and_back_to_back_loops(
+    monkeypatch: Any,
+) -> None:
+    db = _FakeDbPool()
+    settings = _offline_settings()
+    captured_models: list[tuple[str, int]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        model = str(payload.get("model") or "")
+        max_tokens = int(payload.get("max_tokens") or 0)
+        captured_models.append((model, max_tokens))
+        return _make_pod_llm_transport().handle_request(request)
+
+    # Own-client SeatRouter (no pre-built http_client) run back-to-back across 2 cycles
+    # must not raise RuntimeError: Event loop is closed.
+    orig_get_client = SeatRouter._get_client
+
+    def _patched_get_client(self: SeatRouter) -> httpx.AsyncClient:
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        return orig_get_client(self)
+
+    monkeypatch.setattr(SeatRouter, "_get_client", _patched_get_client)
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "999888777")
+
+    router = SeatRouter(
+        db_pool=db,
+        settings=settings,
+        spend_loader=lambda _sid: 0.0,
+    )
+
+    t1 = str(uuid4())
+    db.luna_tasks[t1] = {
+        "task_id": t1,
+        "user_prompt": "Run XAU 1:2 backtest 1",
+        "intent_lane": "task_intake",
+        "target_seat": "#4",
+        "status": "approved",
+        "metadata": {},
+        "counter_proposal": None,
+        "created_at": datetime.now(UTC),
+    }
+    t2 = str(uuid4())
+    db.luna_tasks[t2] = {
+        "task_id": t2,
+        "user_prompt": "Run XAU 1:2 backtest 2",
+        "intent_lane": "task_intake",
+        "target_seat": "#4",
+        "status": "approved",
+        "telegram_chat_id": "111222333",
+        "metadata": {"chat_id": "555000111"},
+        "counter_proposal": None,
+        "created_at": datetime.now(UTC),
+    }
+
+    sent: list[tuple[str, str | None]] = []
+
+    def _send(text: str, *, chat_id: str | None = None, parse_mode: str | None = None) -> None:
+        sent.append((text, chat_id))
+
+    r1 = run_pod_cycle(db, router, send_telegram_fn=_send)
+    r2 = run_pod_cycle(db, router, send_telegram_fn=_send)
+
+    assert r1 is not None and r1["status"] == "done"
+    assert r2 is not None and r2["status"] == "done"
+    assert router._http_client is None  # closed cleanly after each cycle
+    assert ("deepseek/deepseek-v4-flash", 700) in captured_models
+    assert {c for _, c in sent} == {"999888777", "555000111"}
+
+    from core.pod_dispatcher import _extract_telegram_chat_id
+
+    assert (
+        _extract_telegram_chat_id(
+            {"telegram_chat_id": "111222333", "metadata": {"chat_id": "555000111"}}
+        )
+        == "111222333"
+    )

@@ -378,6 +378,38 @@ def _mark_task_blocked(
                 break
 
 
+def _claim_task_for_audit(
+    *,
+    task_id: str,
+    db_pool: Any | None,
+    ledger: Any | None,
+) -> bool:
+    """Atomically claim a `queued` task into `auditing` so it is audited at most once."""
+    if not task_id:
+        return True
+    if db_pool is not None:
+        with db_pool.connection() as conn:
+            row = conn.execute(
+                """
+                UPDATE luna_tasks
+                SET status = 'auditing', updated_at = NOW()
+                WHERE task_id = %s AND status = 'queued'
+                RETURNING task_id
+                """,
+                (task_id,),
+            ).fetchone()
+        return row is not None
+    if ledger is not None and hasattr(ledger, "luna_tasks") and isinstance(ledger.luna_tasks, list):
+        for task in ledger.luna_tasks:
+            if str(task.get("task_id") or "") == task_id:
+                if str(task.get("status") or "").lower() != "queued":
+                    return False
+                task["status"] = "auditing"
+                return True
+        return False
+    return True
+
+
 async def process_queued_luna_tasks(
     *,
     db_pool: Any | None = None,
@@ -389,36 +421,54 @@ async def process_queued_luna_tasks(
     queued_rows: list[dict[str, Any]] = []
     if db_pool is not None:
         with db_pool.connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT task_id, user_prompt, target_seat
-                FROM luna_tasks
-                WHERE status = 'queued'
-                ORDER BY created_at ASC
-                LIMIT %s
-                """,
-                (max(1, int(limit)),),
-            ).fetchall()
-        for row in rows or []:
-            if isinstance(row, Mapping):
-                queued_rows.append(
-                    {
-                        "task_id": str(row.get("task_id") or ""),
-                        "user_prompt": str(row.get("user_prompt") or ""),
-                        "target_seat": str(row.get("target_seat") or ""),
-                    }
-                )
-            else:
-                queued_rows.append(
-                    {
-                        "task_id": str(row[0]),
-                        "user_prompt": str(row[1]),
-                        "target_seat": str(row[2]),
-                    }
-                )
+            tx_ctx = conn.transaction() if hasattr(conn, "transaction") else None
+            if tx_ctx is not None:
+                tx_ctx.__enter__()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT task_id, user_prompt, target_seat
+                    FROM luna_tasks
+                    WHERE status = 'queued'
+                    ORDER BY created_at ASC
+                    LIMIT %s
+                    FOR UPDATE SKIP LOCKED
+                    """,
+                    (max(1, int(limit)),),
+                ).fetchall()
+                for row in rows or []:
+                    if isinstance(row, Mapping):
+                        row_dict = {
+                            "task_id": str(row.get("task_id") or ""),
+                            "user_prompt": str(row.get("user_prompt") or ""),
+                            "target_seat": str(row.get("target_seat") or ""),
+                        }
+                    else:
+                        row_dict = {
+                            "task_id": str(row[0]),
+                            "user_prompt": str(row[1]),
+                            "target_seat": str(row[2]),
+                        }
+                    if row_dict["task_id"]:
+                        conn.execute(
+                            """
+                            UPDATE luna_tasks
+                            SET status = 'auditing', updated_at = NOW()
+                            WHERE task_id = %s AND status = 'queued'
+                            """,
+                            (row_dict["task_id"],),
+                        )
+                    queued_rows.append(row_dict)
+                if tx_ctx is not None:
+                    tx_ctx.__exit__(None, None, None)
+            except BaseException as exc:
+                if tx_ctx is not None:
+                    tx_ctx.__exit__(type(exc), exc, exc.__traceback__)
+                raise
     elif ledger is not None and hasattr(ledger, "luna_tasks"):
         for task in ledger.luna_tasks:
             if str(task.get("status") or "").lower() == "queued":
+                task["status"] = "auditing"
                 queued_rows.append(dict(task))
                 if len(queued_rows) >= limit:
                     break
@@ -452,17 +502,29 @@ def dispatch_nova_background(
     ledger: Any | None = None,
     seat_router: SeatRouter | None = None,
     on_verdict: Callable[[NovaVerdict], Any] | None = None,
-) -> asyncio.Task[NovaVerdict] | threading.Thread:
+) -> asyncio.Task[NovaVerdict | None] | threading.Thread:
     """Non-blocking background dispatch for a newly queued `task_intake` row."""
 
-    async def _run() -> NovaVerdict:
-        brief = build_nova_brief(task_row, db_pool)
-        verdict = await evaluate_with_nova(
-            brief,
-            seat_router=seat_router,
-            db_pool=db_pool,
-            ledger=ledger,
-        )
+    async def _run() -> NovaVerdict | None:
+        task_id = str(task_row.get("task_id") or "")
+        if not _claim_task_for_audit(task_id=task_id, db_pool=db_pool, ledger=ledger):
+            return None
+        try:
+            brief = build_nova_brief(task_row, db_pool)
+            verdict = await evaluate_with_nova(
+                brief,
+                seat_router=seat_router,
+                db_pool=db_pool,
+                ledger=ledger,
+            )
+        except Exception as exc:
+            logger.exception(
+                "Background Nova audit failed for task %s (%s); marking task blocked.",
+                task_id,
+                exc,
+            )
+            _mark_task_blocked(task_id=task_id, db_pool=db_pool, ledger=ledger)
+            return None
         if on_verdict is not None:
             try:
                 outcome = on_verdict(verdict)

@@ -262,14 +262,18 @@ def run_daemon(
 
             pod_seat_router = SeatRouter(db_pool=db_pool, settings=active_settings)
 
-            def _run_nova_sweep() -> Any:
-                verdicts = _run_awaitable_sync(
-                    process_queued_luna_tasks(
+            async def _nova_sweep_async() -> Any:
+                try:
+                    return await process_queued_luna_tasks(
                         db_pool=db_pool,
                         seat_router=pod_seat_router,
                         limit=10,
                     )
-                )
+                finally:
+                    await pod_seat_router.aclose()
+
+            def _run_nova_sweep() -> Any:
+                verdicts = _run_awaitable_sync(_nova_sweep_async())
                 for verdict in verdicts:
                     active_bridge.send_nova_verdict_card(verdict)
                 return verdicts

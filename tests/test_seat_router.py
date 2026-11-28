@@ -305,7 +305,7 @@ async def test_seat_router_uses_45s_read_timeout_for_reasoning_and_12s_for_fast(
     assert luna_resp.is_standby is False
     assert seen_timeouts["gpt-6-luna"] == {
         "connect": 5.0,
-        "read": 12.0,
+        "read": 25.0,
         "write": 10.0,
         "pool": 5.0,
     }

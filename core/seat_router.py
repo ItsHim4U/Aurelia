@@ -46,7 +46,7 @@ def _build_request_timeout(model_id: str) -> httpx.Timeout:
     """Return an httpx.Timeout tailored to fast vs. heavy reasoning models."""
     lowered = model_id.lower()
     is_fast = any(token in lowered for token in _FAST_MODEL_TOKENS)
-    read_timeout = 12.0 if is_fast else 45.0
+    read_timeout = 25.0 if is_fast else 45.0
     return httpx.Timeout(connect=5.0, read=read_timeout, write=10.0, pool=5.0)
 
 

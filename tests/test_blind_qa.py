@@ -14,7 +14,7 @@ import pytest
 from aurelia.config import Settings
 from core.blind_qa import run_blind_qa
 from core.pod_dispatcher import PodExecutionResult
-from core.seat_router import SeatConfig, SeatRouter
+from core.seat_router import SeatConfig, SeatRouter, _build_request_timeout
 
 MIGRATION_005_PATH = (
     Path(__file__).resolve().parents[1] / "migrations" / "005_phase3_blind_qa.sql"
@@ -444,3 +444,52 @@ async def test_red_team_skipped_when_pf_at_or_below_1_15_or_non_quant_seat() -> 
     assert verdict_low_pf.red_team_notes is None
     assert verdict_eng.passed is True
     assert verdict_eng.red_team_notes is None
+
+
+@pytest.mark.anyio
+async def test_blind_qa_flash_timeout_25s_and_unparseable_output_records_defect() -> None:
+    timeout = _build_request_timeout("google/gemini-3.8-flash")
+    assert timeout.read == 25.0
+
+    db = _FakeDbPool()
+    task_id = str(uuid4())
+    db.luna_tasks[task_id] = {"task_id": task_id, "status": "running"}
+
+    execution = PodExecutionResult(
+        execution_id=str(uuid4()),
+        task_id=task_id,
+        seat_id="3",
+        persona_used="Koda",
+        model_used="moonshotai/Kimi-K3",
+        is_standby=False,
+        effective_spec="Implement health check endpoint.",
+        artifact_json={"summary": "Added /healthz", "deliverable": {"route": "/healthz"}},
+        summary_text="Added /healthz",
+        latency_ms=200,
+        cost_usd=0.001,
+    )
+
+    def _bad_handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "NOT VALID JSON AT ALL"}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10, "cost_usd": 0.0001},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_bad_handler)) as client:
+        router = SeatRouter(
+            settings=_offline_settings(),
+            http_client=client,
+            seat_loader=_qa_seat_configs,
+            spend_loader=lambda _sid: 0.0,
+        )
+        verdict = await run_blind_qa(execution, db, router)
+
+    assert verdict.passed is False
+    assert verdict.task_status == "blocked"
+    assert verdict.defects[0]["code"] == "invalid_qa_response"
+    assert db.luna_tasks[task_id]["status"] == "blocked"
+    assert len(db.qa_verdicts) == 1
+    assert db.qa_verdicts[0]["passed"] is False

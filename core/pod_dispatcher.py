@@ -5,6 +5,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+import os
 import re
 import time
 from collections.abc import Mapping
@@ -349,7 +350,7 @@ async def _execute_quant_pipeline(
     seat5_resp: SeatResponse = await router.invoke_seat(
         ENGINE5_SEAT_ID,
         engine5_messages,
-        max_tokens=500,
+        max_tokens=700,
     )
 
     summary_text = (seat5_resp.text or "").strip() or (
@@ -559,8 +560,10 @@ def _extract_telegram_chat_id(task_row: Mapping[str, Any]) -> str | None:
     meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
     raw_chat = (
         task_row.get("telegram_chat_id")
-        or meta.get("telegram_chat_id")
         or meta.get("chat_id")
+        or meta.get("telegram_chat_id")
+        or os.environ.get("TELEGRAM_CHAT_ID")
+        or os.environ.get("ALLOWED_TELEGRAM_CHAT_ID")
     )
     chat_str = str(raw_chat).strip() if raw_chat is not None else ""
     return chat_str or None
@@ -594,6 +597,22 @@ def _invoke_telegram_sender(
     return result
 
 
+async def _execute_and_qa_async(
+    task_row: dict[str, Any],
+    db_pool: Any | None,
+    router: SeatRouter,
+) -> tuple[PodExecutionResult, Any]:
+    """Run pod execution and blind QA in one event loop and close owned HTTP clients."""
+    from core.blind_qa import run_blind_qa
+
+    try:
+        execution = await execute_claimed_task(task_row, db_pool, router)
+        qa_verdict = await run_blind_qa(execution, db_pool, router)
+        return execution, qa_verdict
+    finally:
+        await router.aclose()
+
+
 def run_pod_cycle(
     db_pool: Any,
     router: SeatRouter,
@@ -608,10 +627,10 @@ def run_pod_cycle(
     try:
         from bot.luna_fast_lane import _run_awaitable_sync
         from bot.telegram_cards import format_pod_delivery_card
-        from core.blind_qa import run_blind_qa
 
-        execution = _run_awaitable_sync(execute_claimed_task(task_row, db_pool, router))
-        qa_verdict = _run_awaitable_sync(run_blind_qa(execution, db_pool, router))
+        execution, qa_verdict = _run_awaitable_sync(
+            _execute_and_qa_async(task_row, db_pool, router)
+        )
         card_html = format_pod_delivery_card(task_row, execution, qa_verdict)
     except Exception as exc:
         logger.exception("Pod cycle failed for task %s: %s", task_id, exc)

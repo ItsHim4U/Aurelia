@@ -101,6 +101,13 @@ class _FakeConn:
                 }
             )
             return _FakeResult(one=(audit_id,))
+        if "UPDATE luna_tasks SET status = 'auditing'" in normalized:
+            task_id = str(params[0])
+            task = self.db.luna_tasks.get(task_id)
+            if task is not None and task.get("status") == "queued":
+                task["status"] = "auditing"
+                return _FakeResult(one=(task_id,))
+            return _FakeResult(one=None)
         if "UPDATE luna_tasks SET status = %s" in normalized:
             new_status, task_id = params[0], str(params[1])
             if task_id in self.db.luna_tasks:
@@ -529,3 +536,70 @@ async def test_nova_gate_parses_fenced_json_and_requests_high_max_tokens() -> No
     assert verdict.blunt_reason == "150 sequential trades fit 2 GiB RAM cleanly."
     assert verdict.counter_proposal is None
     assert verdict.action_plan == ["Run backtest.", "Log metrics."]
+
+
+@pytest.mark.anyio
+async def test_atomic_auditing_claim_prevents_duplicate_nova_cards() -> None:
+    from core.nova_gate import dispatch_nova_background
+
+    db = _FakeDbPool(today_nova_spend=0.0)
+    task_id = str(uuid4())
+    task_row = {
+        "task_id": task_id,
+        "user_prompt": "Run single sequential XAU backtest",
+        "target_seat": "#4",
+        "status": "queued",
+    }
+    db.luna_tasks[task_id] = task_row
+
+    call_count = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "greenlit",
+                                    "risk_flags": [],
+                                    "blunt_reason": "Looks good.",
+                                    "counter_proposal": None,
+                                    "action_plan": ["Run."],
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30, "cost_usd": 0.0002},
+            },
+        )
+
+    delivered: list[NovaVerdict] = []
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        task = dispatch_nova_background(
+            task_row,
+            db_pool=db,
+            seat_router=router,
+            on_verdict=lambda v: delivered.append(v),
+        )
+        # Immediately run daemon sweep in the same loop — task is claimed once only.
+        sweep_verdicts = await process_queued_luna_tasks(db_pool=db, seat_router=router)
+        bg_verdict = await task  # type: ignore[misc]
+
+    total_emitted = len(delivered) + len(sweep_verdicts)
+    assert total_emitted == 1
+    assert call_count == 1
+    assert len(db.nova_audits) == 1
+    assert (bg_verdict is not None) or (len(sweep_verdicts) == 1)
+    assert db.luna_tasks[task_id]["status"] == "awaiting_approval"
