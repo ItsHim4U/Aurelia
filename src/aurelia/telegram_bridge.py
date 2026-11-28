@@ -1092,12 +1092,16 @@ class TelegramBridge:
         if cmd == "/dispatch_pending":
             return self._handle_dispatch_pending(chat_id)
 
+        if cmd == "/daily_report":
+            return self._handle_daily_report(chat_id)
+
         reply = (
             "Available commands:\n"
             "/status — IST time, spend, caps, freeze & active run\n"
             "/pending — List pending Board packets & activate latest\n"
             "/audit_pending — Flush queued luna_tasks through Nova & send verdict cards\n"
             "/dispatch_pending — Execute next approved/overridden task via Pod & Blind QA\n"
+            "/daily_report — Generate & send Ledger-7 daily IST governance scorecard\n"
             "/approve [run_id] [feedback] — Approve active or specified run\n"
             "/reject [run_id] <feedback> — Reject active or specified run\n"
             "/drill [topic] — Generate a Seat #2 DS/AI active-recall drill\n"
@@ -1473,6 +1477,54 @@ class TelegramBridge:
             "passed": result.get("passed"),
             "reply": result.get("card_html", ""),
             "llm_invoked": True,
+        }
+
+    def _handle_daily_report(self, chat_id: str) -> dict[str, Any]:
+        db_pool = getattr(self.ledger, "_pool", None)
+        if db_pool is None:
+            reply = "<b>🌙 Luna</b>\n• No database pool configured for daily governance report."
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/daily_report",
+                "delivered": False,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        from core.daily_ledger_report import run_scheduled_daily_report
+
+        def _send_card(
+            text: str,
+            *,
+            chat_id: str | None = chat_id,
+            parse_mode: str = "HTML",
+        ) -> dict[str, Any] | None:
+            return self.send_message(
+                text,
+                chat_id=chat_id,
+                parse_mode=parse_mode,
+            )
+
+        result = run_scheduled_daily_report(
+            db_pool,
+            send_telegram_fn=_send_card,
+            now_ist=self._now_ist(),
+            force=True,
+        )
+        card_html = result.get("summary_card", "") if result else ""
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": "command:/daily_report",
+            "delivered": bool(result and result.get("delivered")),
+            "ist_date": result.get("ist_date") if result else None,
+            "report_id": result.get("report_id") if result else None,
+            "reply": card_html,
+            "llm_invoked": False,
         }
 
     def _handle_free_text(

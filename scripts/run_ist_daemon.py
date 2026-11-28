@@ -171,6 +171,7 @@ def run_daemon_tick(
     poll_timeout: int = 25,
     nova_worker_hook: Callable[[], Any] | None = None,
     pod_worker_hook: Callable[[], Any] | None = None,
+    daily_report_hook: Callable[[datetime], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one IST schedule evaluation + Telegram poll tick."""
     ist_date_str = now_ist.date().isoformat()
@@ -211,11 +212,18 @@ def run_daemon_tick(
             pod_cycle_result = pod_worker_hook()
         except Exception as exc:  # pragma: no cover - defensive background sweep
             logger.warning("Pod background worker hook failed: %s", exc)
+    daily_report_result: Any = None
+    if daily_report_hook is not None:
+        try:
+            daily_report_result = daily_report_hook(now_ist)
+        except Exception as exc:  # pragma: no cover - defensive background sweep
+            logger.warning("Daily Ledger-7 report hook failed: %s", exc)
     return {
         "ist_date": ist_date_str,
         "executed_jobs": executed_jobs,
         "polled_updates": len(poll_results),
         "pod_cycle": pod_cycle_result,
+        "daily_report": daily_report_result,
     }
 
 
@@ -254,8 +262,10 @@ def run_daemon(
         db_pool = getattr(active_ledger, "_pool", None)
         nova_worker_hook: Callable[[], Any] | None = None
         pod_worker_hook: Callable[[], Any] | None = None
+        daily_report_hook: Callable[[datetime], Any] | None = None
         if db_pool is not None:
             from bot.luna_fast_lane import _run_awaitable_sync
+            from core.daily_ledger_report import run_scheduled_daily_report
             from core.nova_gate import process_queued_luna_tasks
             from core.pod_dispatcher import run_pod_cycle
             from core.seat_router import SeatRouter
@@ -285,8 +295,17 @@ def run_daemon(
                     send_telegram_fn=active_bridge.send_message,
                 )
 
+            def _run_daily_report(current_ist: datetime) -> Any:
+                return run_scheduled_daily_report(
+                    db_pool,
+                    send_telegram_fn=active_bridge.send_message,
+                    now_ist=current_ist,
+                    force=False,
+                )
+
             nova_worker_hook = _run_nova_sweep
             pod_worker_hook = _run_pod_sweep
+            daily_report_hook = _run_daily_report
 
         try:
             while max_iterations is None or iteration < max_iterations:
@@ -306,6 +325,7 @@ def run_daemon(
                     poll_timeout=poll_timeout,
                     nova_worker_hook=nova_worker_hook,
                     pod_worker_hook=pod_worker_hook,
+                    daily_report_hook=daily_report_hook,
                 )
                 tick_summaries.append(tick_result)
 

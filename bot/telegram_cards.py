@@ -227,3 +227,32 @@ def format_pod_delivery_card(
     )
     lines.append(footer)
     return "\n".join(lines)
+
+
+def format_daily_governance_card(metrics: dict[str, Any]) -> str:
+    """Format a compact 6-line HTML Ledger-7 Daily Scorecard for Telegram."""
+    ist_date = html.escape(str(metrics.get("ist_date") or "unknown"), quote=False)
+    total_spend = float(metrics.get("total_spend_usd") or 0.0)
+    budget_pct = (
+        float(metrics["budget_pct"])
+        if metrics.get("budget_pct") is not None
+        else (total_spend / 4.0) * 100.0
+    )
+    tasks_completed = int(metrics.get("tasks_completed") or 0)
+    tasks_blocked = int(metrics.get("tasks_blocked") or 0)
+    nova_vetoes = int(metrics.get("nova_vetoes") or 0)
+    nova_counters = int(metrics.get("nova_counters") or 0)
+    qa_passed = int(metrics.get("qa_passed") or 0)
+    qa_flagged = int(metrics.get("qa_flagged") or 0)
+    overrides_validated = int(metrics.get("overrides_validated") or 0)
+    overrides_regressed = int(metrics.get("overrides_regressed") or 0)
+
+    lines = [
+        f"<b>🌙 Luna → 📊 Ledger-7 Daily Scorecard ({ist_date} IST)</b>",
+        f"💰 <b>Spend:</b> ${total_spend:.4f} / $4.00 ({budget_pct:.1f}%)",
+        f"📦 <b>Tasks:</b> {tasks_completed} done | {tasks_blocked} blocked",
+        f"🛠️ <b>Nova Gate:</b> {nova_vetoes} vetoes | {nova_counters} counters",
+        f"🔍 <b>Blind QA:</b> {qa_passed} passed | {qa_flagged} flagged",
+        f"⚡ <b>Overrides:</b> {overrides_validated} validated | {overrides_regressed} regressed",
+    ]
+    return "\n".join(lines)
