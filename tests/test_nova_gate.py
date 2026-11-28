@@ -470,3 +470,62 @@ async def test_process_queued_luna_tasks_marks_failed_task_blocked_without_crash
     assert ledger.luna_tasks[0]["status"] == "blocked"
     assert ledger.luna_tasks[1]["status"] == "awaiting_approval"
     assert "task-bad" in caplog.text
+
+
+@pytest.mark.anyio
+async def test_nova_gate_parses_fenced_json_and_requests_high_max_tokens() -> None:
+    db = _FakeDbPool(today_nova_spend=0.0)
+    task_id = str(uuid4())
+    task_row = {
+        "task_id": task_id,
+        "user_prompt": "Run a single sequential XAU/USD backtest with 150 trades",
+        "target_seat": "#4",
+        "status": "queued",
+    }
+    db.luna_tasks[task_id] = task_row
+
+    captured_requests: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append(body)
+        fenced_json = (
+            "```json\n"
+            + json.dumps(
+                {
+                    "verdict": "greenlit",
+                    "risk_flags": ["single_worker_ok"],
+                    "blunt_reason": "150 sequential trades fit 2 GiB RAM cleanly.",
+                    "counter_proposal": None,
+                    "action_plan": ["Run backtest.", "Log metrics."],
+                }
+            )
+            + "\n```"
+        )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": fenced_json}}],
+                "usage": {"prompt_tokens": 350, "completion_tokens": 75, "cost_usd": 0.0008},
+            },
+        )
+
+    brief = build_nova_brief(task_row, db)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        verdict = await evaluate_with_nova(brief, seat_router=router, db_pool=db)
+
+    assert len(captured_requests) == 1
+    assert captured_requests[0]["max_tokens"] >= 800
+    assert captured_requests[0]["max_tokens"] == 900
+    assert verdict.verdict == "greenlit"
+    assert verdict.task_status == "awaiting_approval"
+    assert verdict.risk_flags == ["single_worker_ok"]
+    assert verdict.blunt_reason == "150 sequential trades fit 2 GiB RAM cleanly."
+    assert verdict.counter_proposal is None
+    assert verdict.action_plan == ["Run backtest.", "Log metrics."]

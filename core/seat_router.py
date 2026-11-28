@@ -237,6 +237,7 @@ class SeatRouter:
         model_id: str,
         messages: list[dict[str, Any]],
         timeout_seconds: float | None = None,
+        max_tokens: int | None = None,
     ) -> tuple[str, float]:
         del timeout_seconds  # Per-model httpx.Timeout is used below.
         client = self._get_client()
@@ -246,10 +247,11 @@ class SeatRouter:
         if self.settings.goat_enforce_zdr:
             headers["x-cmd-zdr"] = "1"
 
+        effective_max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else int(max_tokens)
         payload = {
             "model": model_id,
             "messages": messages,
-            "max_tokens": DEFAULT_MAX_TOKENS,
+            "max_tokens": effective_max_tokens,
             "temperature": 0.2,
         }
         response = await client.post(
@@ -289,6 +291,8 @@ class SeatRouter:
         seat_id: str,
         messages: list[dict[str, Any]],
         force_standby: bool = False,
+        *,
+        max_tokens: int | None = None,
     ) -> SeatResponse:
         """Invoke a seat with True Identity enforcement and automatic standby failover."""
         seat = await self.get_seat_config(seat_id)
@@ -314,6 +318,7 @@ class SeatRouter:
                     model_id=primary_model,
                     messages=list(messages),
                     timeout_seconds=self._primary_timeout_seconds,
+                    max_tokens=max_tokens,
                 )
                 latency_ms = max(1, int((time.perf_counter() - start) * 1000))
                 return SeatResponse(
@@ -378,6 +383,7 @@ class SeatRouter:
             model_id=standby_model,
             messages=standby_messages,
             timeout_seconds=self._standby_timeout_seconds,
+            max_tokens=max_tokens,
         )
         latency_ms = max(1, int((time.perf_counter() - standby_start) * 1000))
         return SeatResponse(

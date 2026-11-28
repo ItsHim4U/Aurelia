@@ -46,13 +46,16 @@ Enforce these THREE RUTHLESS WALLS:
 3. Scope Creep:
    - Return `counter` with a lean, single-step MVP when scope is bloated or over-engineered.
 
+Keep `blunt_reason` and `counter_proposal` crisp (1-2 sentences each, under 180 characters)
+and limit `action_plan` to max 3 short bullets so output stays compact and fast.
+
 Respond ONLY with a single valid JSON object matching this exact schema (no prose, no markdown):
 {
   "verdict": "greenlit" | "counter" | "veto" | "clarify",
   "risk_flags": ["short_snake_case_or_concise_flag"],
-  "blunt_reason": "Concise, ruthless principal-engineer justification.",
-  "counter_proposal": "Lean MVP or fix if verdict is counter/veto, else null.",
-  "action_plan": ["Concrete step 1", "Concrete step 2"]
+  "blunt_reason": "Concise, ruthless principal-engineer justification (1-2 sentences, <180 chars).",
+  "counter_proposal": "Lean MVP/fix if counter/veto (1-2 sentences, <180 chars), else null.",
+  "action_plan": ["Max 3 short bullets"]
 }"""
 
 
@@ -284,6 +287,7 @@ async def evaluate_with_nova(
             NOVA_SEAT_ID,
             messages,
             force_standby=force_standby,
+            max_tokens=900,
         )
     finally:
         if owns_router and active_router is not None:
