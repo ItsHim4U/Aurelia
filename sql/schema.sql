@@ -147,3 +147,37 @@ CREATE INDEX IF NOT EXISTS idx_xau_backtest_runs_run_id
 
 CREATE INDEX IF NOT EXISTS idx_xau_backtest_runs_ist_date
     ON xau_backtest_runs (ist_date);
+
+CREATE TABLE IF NOT EXISTS luna_tasks (
+    task_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    user_prompt TEXT NOT NULL,
+    intent_lane TEXT NOT NULL,
+    target_seat TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'blocked', 'done')),
+    metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS luna_chat_log (
+    id BIGSERIAL PRIMARY KEY,
+    chat_id BIGINT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    persona_used TEXT NOT NULL,
+    is_standby BOOLEAN NOT NULL DEFAULT FALSE,
+    content TEXT NOT NULL,
+    latency_ms INT NOT NULL DEFAULT 0,
+    cost_usd NUMERIC(10, 6) NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_luna_chat_log_chat_id_created_at
+    ON luna_chat_log (chat_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS luna_memory (
+    id SERIAL PRIMARY KEY,
+    category TEXT NOT NULL CHECK (category IN ('preference', 'hardware', 'constraint', 'focus')),
+    key TEXT UNIQUE NOT NULL,
+    value TEXT NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

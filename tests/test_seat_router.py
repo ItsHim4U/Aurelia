@@ -1,0 +1,152 @@
+"""Unit tests for core.seat_router True Identity LLM Router & Pixie standby."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+import httpx
+import pytest
+
+from core.seat_router import SeatConfig, SeatResponse, SeatRouter
+
+
+def _luna_seat_config() -> SeatConfig:
+    return SeatConfig(
+        seat_id="+1",
+        role="Chief of Staff",
+        pod="front_office",
+        primary_name="Luna",
+        primary_model="gpt-5.6-luna",
+        standby_name="Pixie",
+        standby_model="deepseek-v4-flash",
+        standby_badge="[Standby: Pixie]",
+        daily_cap_usd=0.25,
+        is_active=True,
+    )
+
+
+@pytest.mark.anyio
+async def test_seat_router_primary_execution_and_ttl_cache() -> None:
+    seat_loads = 0
+
+    def _load_seats() -> list[SeatConfig]:
+        nonlocal seat_loads
+        seat_loads += 1
+        return [_luna_seat_config()]
+
+    captured_requests: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Board packet ready for review."}}],
+                "usage": {"prompt_tokens": 1000, "completion_tokens": 200},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        router = SeatRouter(
+            http_client=client,
+            seat_loader=_load_seats,
+            spend_loader=lambda _sid: 0.05,
+            cache_ttl_seconds=60.0,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+
+        resp1 = await router.invoke_seat("+1", [{"role": "user", "content": "Hello Luna"}])
+        resp2 = await router.invoke_seat("+1", [{"role": "user", "content": "Any updates?"}])
+
+    assert isinstance(resp1, SeatResponse)
+    assert resp1.is_standby is False
+    assert resp1.badge == ""
+    assert resp1.persona_name == "Luna"
+    assert resp1.model_id == "gpt-5.6-luna"
+    assert resp1.text == "Board packet ready for review."
+    assert resp1.cost_usd > 0.0
+    assert resp1.latency_ms >= 1
+
+    # 60s TTL cache avoids repeated seats_registry queries
+    assert seat_loads == 1
+    assert resp2.persona_name == "Luna"
+    assert len(captured_requests) == 2
+    assert captured_requests[0]["model"] == "gpt-5.6-luna"
+    assert "IDENTITY GUARD" not in json.dumps(captured_requests[0])
+
+
+@pytest.mark.anyio
+async def test_seat_router_timeout_triggers_pixie_standby_with_identity_guard() -> None:
+    captured_requests: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append(body)
+        if body["model"] == "gpt-5.6-luna":
+            raise httpx.ReadTimeout("Primary exceeded 1.2s fast-lane timeout")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Pixie here. Queue is clear."}}],
+                "usage": {"prompt_tokens": 500, "completion_tokens": 100},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        router = SeatRouter(
+            http_client=client,
+            seat_loader=lambda: [_luna_seat_config()],
+            spend_loader=lambda _sid: 0.02,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        resp = await router.invoke_seat("+1", [{"role": "user", "content": "Quick check"}])
+
+    assert resp.is_standby is True
+    assert resp.persona_name == "Pixie"
+    assert resp.model_id == "deepseek-v4-flash"
+    assert resp.badge == "[Standby: Pixie]"
+    assert resp.text == "Pixie here. Queue is clear."
+
+    assert len(captured_requests) == 2
+    standby_req = captured_requests[1]
+    assert standby_req["model"] == "deepseek-v4-flash"
+    assert standby_req["messages"][0]["role"] == "system"
+    assert "You are Pixie" in standby_req["messages"][0]["content"]
+    assert "never claim to be Luna" in standby_req["messages"][0]["content"]
+
+
+@pytest.mark.anyio
+async def test_seat_router_quota_exhaustion_routes_directly_to_pixie() -> None:
+    captured_requests: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured_requests.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "Pixie standing in under cap."}}],
+                "usage": {"prompt_tokens": 400, "completion_tokens": 80},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        router = SeatRouter(
+            http_client=client,
+            seat_loader=lambda: [_luna_seat_config()],
+            spend_loader=lambda _sid: 0.25,  # >= $0.25 daily_cap_usd
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        resp = await router.invoke_seat("+1", [{"role": "user", "content": "Status?"}])
+
+    # Primary must not be called when daily cap is exhausted
+    assert len(captured_requests) == 1
+    assert captured_requests[0]["model"] == "deepseek-v4-flash"
+    assert resp.is_standby is True
+    assert resp.persona_name == "Pixie"
+    assert resp.badge == "[Standby: Pixie]"

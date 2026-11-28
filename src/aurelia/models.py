@@ -571,3 +571,6 @@ class SeatModelRouter:
             is_batch=is_batch,
         )
         return response
+
+
+SeatRouter = SeatModelRouter

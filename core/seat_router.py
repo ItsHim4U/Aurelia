@@ -1,0 +1,358 @@
+"""True Identity async LLM Router with 60s seats_registry TTL cache & Pixie standby."""
+
+from __future__ import annotations
+
+import logging
+import time
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import httpx
+
+from aurelia.config import Settings, get_settings
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CACHE_TTL_SECONDS = 60.0
+DEFAULT_PRIMARY_TIMEOUT_SECONDS = 1.2
+DEFAULT_STANDBY_TIMEOUT_SECONDS = 1.2
+DEFAULT_MAX_TOKENS = 256
+
+# Approximate per-1M token rates for fast-lane cost estimation when provider omits cost.
+_MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
+    "gpt-5.6-luna": (0.10, 0.50),
+    "gpt-6-luna": (0.10, 0.50),
+    "deepseek-v4-flash": (0.15, 0.50),
+    "z-ai/glm-5.3-flash": (0.15, 0.50),
+    "glm-5.3-flash": (0.15, 0.50),
+}
+
+
+@dataclass(frozen=True, slots=True)
+class SeatConfig:
+    """Seat configuration loaded from `seats_registry`."""
+
+    seat_id: str
+    role: str
+    pod: str
+    primary_name: str
+    primary_model: str
+    standby_name: str | None = None
+    standby_model: str | None = None
+    standby_badge: str | None = None
+    daily_cap_usd: float = 0.25
+    is_active: bool = True
+
+
+@dataclass(frozen=True, slots=True)
+class SeatResponse:
+    """Normalized True Identity response returned by `SeatRouter.invoke_seat`."""
+
+    text: str
+    seat_id: str
+    persona_name: str
+    model_id: str
+    is_standby: bool
+    badge: str
+    latency_ms: int
+    cost_usd: float
+
+
+def build_standby_system_guard(
+    *,
+    standby_name: str,
+    primary_name: str,
+    role: str,
+) -> str:
+    """Strict system-prompt guard enforcing True Identity on standby models."""
+    return (
+        f"IDENTITY GUARD: You are {standby_name} (standby {role}), NOT {primary_name}. "
+        f"Respond concisely as {standby_name}, never claim to be {primary_name}, "
+        f"and never sign off as {primary_name}."
+    )
+
+
+def _estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int) -> float:
+    in_rate, out_rate = _MODEL_RATES_PER_1M.get(model_id, (0.15, 0.50))
+    return round(
+        (max(0, input_tokens) / 1_000_000.0) * in_rate
+        + (max(0, output_tokens) / 1_000_000.0) * out_rate,
+        6,
+    )
+
+
+def _default_seats_fallback() -> dict[str, SeatConfig]:
+    return {
+        "+1": SeatConfig(
+            seat_id="+1",
+            role="Chief of Staff",
+            pod="front_office",
+            primary_name="Luna",
+            primary_model="gpt-5.6-luna",
+            standby_name="Pixie",
+            standby_model="deepseek-v4-flash",
+            standby_badge="[Standby: Pixie]",
+            daily_cap_usd=0.25,
+            is_active=True,
+        )
+    }
+
+
+class SeatRouter:
+    """Async True Identity router with 60s `seats_registry` TTL cache & Pixie fallback."""
+
+    def __init__(
+        self,
+        *,
+        db_pool: Any | None = None,
+        settings: Settings | None = None,
+        http_client: httpx.AsyncClient | None = None,
+        seat_loader: Callable[[], Sequence[SeatConfig] | Awaitable[Sequence[SeatConfig]]]
+        | None = None,
+        spend_loader: Callable[[str], float | Awaitable[float]] | None = None,
+        cache_ttl_seconds: float = DEFAULT_CACHE_TTL_SECONDS,
+        primary_timeout_seconds: float = DEFAULT_PRIMARY_TIMEOUT_SECONDS,
+        standby_timeout_seconds: float = DEFAULT_STANDBY_TIMEOUT_SECONDS,
+        api_base_url: str | None = None,
+        api_key: str | None = None,
+    ) -> None:
+        self.db_pool = db_pool
+        self.settings = settings or get_settings()
+        self._http_client = http_client
+        self._owns_client = http_client is None
+        self._seat_loader = seat_loader
+        self._spend_loader = spend_loader
+        self._cache_ttl_seconds = float(cache_ttl_seconds)
+        self._primary_timeout_seconds = float(primary_timeout_seconds)
+        self._standby_timeout_seconds = float(standby_timeout_seconds)
+        self._api_base_url = (api_base_url or self.settings.goat_base_url).rstrip("/")
+        if api_key is not None:
+            self._api_key = api_key.strip()
+        elif self.settings.goat_api_key is not None:
+            self._api_key = self.settings.goat_api_key.get_secret_value().strip()
+        else:
+            self._api_key = self.settings.openai_api_key.strip()
+
+        self._seat_cache: dict[str, SeatConfig] = {}
+        self._cache_loaded_at: float | None = None
+
+    async def aclose(self) -> None:
+        if self._owns_client and self._http_client is not None:
+            await self._http_client.aclose()
+            self._http_client = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._http_client is None:
+            self._http_client = httpx.AsyncClient(
+                timeout=max(self._primary_timeout_seconds, self._standby_timeout_seconds)
+            )
+        return self._http_client
+
+    async def _load_seats_from_source(self) -> dict[str, SeatConfig]:
+        if self._seat_loader is not None:
+            loaded = self._seat_loader()
+            if hasattr(loaded, "__await__"):
+                loaded = await loaded  # type: ignore[misc]
+            return {cfg.seat_id: cfg for cfg in loaded if cfg.is_active}
+
+        if self.db_pool is not None:
+            sql = """
+                SELECT seat_id, role, pod, primary_name, primary_model,
+                       standby_name, standby_model, standby_badge,
+                       daily_cap_usd, is_active
+                FROM seats_registry
+                WHERE is_active = TRUE
+            """
+            with self.db_pool.connection() as conn:
+                rows = conn.execute(sql).fetchall()
+            configs: dict[str, SeatConfig] = {}
+            for row in rows or []:
+                cfg = SeatConfig(
+                    seat_id=str(row[0]),
+                    role=str(row[1]),
+                    pod=str(row[2]),
+                    primary_name=str(row[3]),
+                    primary_model=str(row[4]),
+                    standby_name=str(row[5]) if row[5] is not None else None,
+                    standby_model=str(row[6]) if row[6] is not None else None,
+                    standby_badge=str(row[7]) if row[7] is not None else None,
+                    daily_cap_usd=float(row[8] or 0.0),
+                    is_active=bool(row[9]),
+                )
+                configs[cfg.seat_id] = cfg
+            if configs:
+                return configs
+
+        return _default_seats_fallback()
+
+    async def get_seat_config(self, seat_id: str) -> SeatConfig:
+        now = time.monotonic()
+        if (
+            self._cache_loaded_at is None
+            or (now - self._cache_loaded_at) >= self._cache_ttl_seconds
+            or not self._seat_cache
+        ):
+            self._seat_cache = await self._load_seats_from_source()
+            self._cache_loaded_at = now
+
+        if seat_id not in self._seat_cache:
+            raise KeyError(f"Seat {seat_id!r} not found or inactive in seats_registry.")
+        return self._seat_cache[seat_id]
+
+    async def get_today_seat_spend(self, seat_id: str) -> float:
+        if self._spend_loader is not None:
+            val = self._spend_loader(seat_id)
+            if hasattr(val, "__await__"):
+                val = await val  # type: ignore[misc]
+            return float(val or 0.0)
+
+        if self.db_pool is not None and seat_id == "+1":
+            sql = """
+                SELECT COALESCE(SUM(cost_usd), 0)
+                FROM luna_chat_log
+                WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
+                    = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+            """
+            with self.db_pool.connection() as conn:
+                row = conn.execute(sql).fetchone()
+            return float(row[0] or 0.0) if row else 0.0
+
+        return 0.0
+
+    async def _call_chat_completions(
+        self,
+        *,
+        model_id: str,
+        messages: list[dict[str, Any]],
+        timeout_seconds: float,
+    ) -> tuple[str, float]:
+        client = self._get_client()
+        headers = {"Content-Type": "application/json"}
+        if self._api_key:
+            headers["Authorization"] = f"Bearer {self._api_key}"
+        if self.settings.goat_enforce_zdr:
+            headers["x-cmd-zdr"] = "1"
+
+        payload = {
+            "model": model_id,
+            "messages": messages,
+            "max_tokens": DEFAULT_MAX_TOKENS,
+            "temperature": 0.2,
+        }
+        response = await client.post(
+            f"{self._api_base_url}/chat/completions",
+            json=payload,
+            headers=headers,
+            timeout=timeout_seconds,
+        )
+        response.raise_for_status()
+        data = response.json()
+        choices = data.get("choices") or []
+        content = ""
+        if choices and isinstance(choices[0], Mapping):
+            msg = choices[0].get("message") or {}
+            if isinstance(msg, Mapping):
+                content = str(msg.get("content") or "").strip()
+
+        usage = data.get("usage") if isinstance(data, Mapping) else None
+        if isinstance(usage, Mapping):
+            prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+            completion_tokens = int(
+                usage.get("completion_tokens") or usage.get("output_tokens") or 0
+            )
+            explicit_cost = usage.get("cost_usd")
+            cost_usd = (
+                float(explicit_cost)
+                if explicit_cost is not None
+                else _estimate_cost_usd(model_id, prompt_tokens, completion_tokens)
+            )
+        else:
+            cost_usd = 0.0
+
+        return content, cost_usd
+
+    async def invoke_seat(
+        self,
+        seat_id: str,
+        messages: list[dict[str, Any]],
+        force_standby: bool = False,
+    ) -> SeatResponse:
+        """Invoke a seat with True Identity enforcement and automatic standby failover."""
+        seat = await self.get_seat_config(seat_id)
+        use_standby = bool(force_standby)
+
+        if not use_standby and seat_id == "+1":
+            daily_spend = await self.get_today_seat_spend(seat_id)
+            if daily_spend >= seat.daily_cap_usd:
+                logger.info(
+                    "Seat +1 daily cap reached ($%.4f >= $%.4f); routing to standby %s.",
+                    daily_spend,
+                    seat.daily_cap_usd,
+                    seat.standby_name,
+                )
+                use_standby = True
+
+        start = time.perf_counter()
+        if not use_standby:
+            try:
+                text, cost_usd = await self._call_chat_completions(
+                    model_id=seat.primary_model,
+                    messages=list(messages),
+                    timeout_seconds=self._primary_timeout_seconds,
+                )
+                latency_ms = max(1, int((time.perf_counter() - start) * 1000))
+                return SeatResponse(
+                    text=text,
+                    seat_id=seat.seat_id,
+                    persona_name=seat.primary_name,
+                    model_id=seat.primary_model,
+                    is_standby=False,
+                    badge="",
+                    latency_ms=latency_ms,
+                    cost_usd=cost_usd,
+                )
+            except (httpx.TimeoutException, httpx.HTTPError, TimeoutError) as exc:
+                if not seat.standby_model:
+                    raise
+                logger.warning(
+                    "Primary seat %s (%s) failed (%s); failing over to standby %s (%s).",
+                    seat.seat_id,
+                    seat.primary_model,
+                    exc,
+                    seat.standby_name,
+                    seat.standby_model,
+                )
+
+        if not seat.standby_model:
+            raise RuntimeError(f"Seat {seat.seat_id!r} has no standby_model configured.")
+
+        standby_name = seat.standby_name or "Pixie"
+        badge = seat.standby_badge or f"[Standby: {standby_name}]"
+        guard_msg = {
+            "role": "system",
+            "content": build_standby_system_guard(
+                standby_name=standby_name,
+                primary_name=seat.primary_name,
+                role=seat.role,
+            ),
+        }
+        standby_messages = [guard_msg, *messages]
+
+        standby_start = time.perf_counter()
+        text, cost_usd = await self._call_chat_completions(
+            model_id=seat.standby_model,
+            messages=standby_messages,
+            timeout_seconds=self._standby_timeout_seconds,
+        )
+        latency_ms = max(1, int((time.perf_counter() - standby_start) * 1000))
+        return SeatResponse(
+            text=text,
+            seat_id=seat.seat_id,
+            persona_name=standby_name,
+            model_id=seat.standby_model,
+            is_standby=True,
+            badge=badge,
+            latency_ms=latency_ms,
+            cost_usd=cost_usd,
+        )

@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from typing import Any, Literal, Protocol, TypeVar
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import psycopg
@@ -197,6 +197,46 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_xau_backtest_runs_ist_date
         ON xau_backtest_runs (ist_date)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS luna_tasks (
+        task_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        user_prompt TEXT NOT NULL,
+        intent_lane TEXT NOT NULL,
+        target_seat TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'queued'
+            CHECK (status IN ('queued', 'running', 'blocked', 'done')),
+        metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS luna_chat_log (
+        id BIGSERIAL PRIMARY KEY,
+        chat_id BIGINT NOT NULL,
+        role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+        persona_used TEXT NOT NULL,
+        is_standby BOOLEAN NOT NULL DEFAULT FALSE,
+        content TEXT NOT NULL,
+        latency_ms INT NOT NULL DEFAULT 0,
+        cost_usd NUMERIC(10, 6) NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_luna_chat_log_chat_id_created_at
+        ON luna_chat_log (chat_id, created_at DESC)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS luna_memory (
+        id SERIAL PRIMARY KEY,
+        category TEXT NOT NULL
+            CHECK (category IN ('preference', 'hardware', 'constraint', 'focus')),
+        key TEXT UNIQUE NOT NULL,
+        value TEXT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
     """,
 )
 
@@ -577,6 +617,50 @@ class LedgerRepository(Protocol):
         promoted: bool,
     ) -> BacktestRunRecord | None: ...
 
+    def insert_luna_task(
+        self,
+        user_prompt: str,
+        intent_lane: str,
+        target_seat: str,
+        *,
+        status: str = "queued",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]: ...
+
+    def get_luna_task_counts(self) -> dict[str, int]: ...
+
+    def append_luna_chat_log(
+        self,
+        chat_id: int | str,
+        role: str,
+        content: str,
+        *,
+        persona_used: str = "Luna",
+        is_standby: bool = False,
+        latency_ms: int = 0,
+        cost_usd: float = 0.0,
+    ) -> None: ...
+
+    def get_recent_luna_chat_log(
+        self,
+        chat_id: int | str,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]: ...
+
+    def get_luna_memories(
+        self,
+        limit: int = 10,
+        *,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]: ...
+
+    def upsert_luna_memory(
+        self,
+        category: str,
+        key: str,
+        value: str,
+    ) -> None: ...
+
 
 def _ensure_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
@@ -637,6 +721,10 @@ class InMemoryLedgerRepository:
         self._next_job_target_id: int = 1
         self.backtest_runs: dict[int, BacktestRunRecord] = {}
         self._next_backtest_id: int = 1
+        self.luna_tasks: list[dict[str, Any]] = []
+        self.luna_chat_logs: list[dict[str, Any]] = []
+        self.luna_memories: dict[str, dict[str, Any]] = {}
+        self._next_luna_memory_id: int = 1
 
     def ensure_schema(self) -> None:
         return None
@@ -1098,6 +1186,117 @@ class InMemoryLedgerRepository:
         )
         self.backtest_runs[int(backtest_id)] = updated
         return updated
+
+    def insert_luna_task(
+        self,
+        user_prompt: str,
+        intent_lane: str,
+        target_seat: str,
+        *,
+        status: str = "queued",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        task_id = str(uuid4())
+        now = datetime.now(UTC)
+        row: dict[str, Any] = {
+            "task_id": task_id,
+            "user_prompt": user_prompt,
+            "intent_lane": intent_lane,
+            "target_seat": target_seat,
+            "status": status,
+            "metadata": dict(metadata) if metadata else {},
+            "created_at": now,
+            "updated_at": now,
+        }
+        self.luna_tasks.append(row)
+        return dict(row)
+
+    def get_luna_task_counts(self) -> dict[str, int]:
+        counts: dict[str, int] = {
+            "queued": 0,
+            "running": 0,
+            "blocked": 0,
+            "done": 0,
+            "total": 0,
+        }
+        for task in self.luna_tasks:
+            st = str(task.get("status") or "queued").lower()
+            counts[st] = counts.get(st, 0) + 1
+            counts["total"] += 1
+        return counts
+
+    def append_luna_chat_log(
+        self,
+        chat_id: int | str,
+        role: str,
+        content: str,
+        *,
+        persona_used: str = "Luna",
+        is_standby: bool = False,
+        latency_ms: int = 0,
+        cost_usd: float = 0.0,
+    ) -> None:
+        normalized_chat_id = (
+            int(chat_id) if str(chat_id).lstrip("-").isdigit() else str(chat_id)
+        )
+        self.luna_chat_logs.append(
+            {
+                "id": len(self.luna_chat_logs) + 1,
+                "chat_id": normalized_chat_id,
+                "role": role,
+                "persona_used": persona_used,
+                "is_standby": bool(is_standby),
+                "content": content,
+                "latency_ms": int(latency_ms),
+                "cost_usd": float(cost_usd),
+                "created_at": datetime.now(UTC),
+            }
+        )
+
+    def get_recent_luna_chat_log(
+        self,
+        chat_id: int | str,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        target = str(chat_id)
+        filtered = [row for row in self.luna_chat_logs if str(row["chat_id"]) == target]
+        return [dict(row) for row in filtered[-max(1, limit) :]]
+
+    def get_luna_memories(
+        self,
+        limit: int = 10,
+        *,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]:
+        rows = [
+            dict(row)
+            for row in self.luna_memories.values()
+            if category is None or row.get("category") == category
+        ]
+        rows.sort(
+            key=lambda r: r.get("updated_at") or datetime.min.replace(tzinfo=UTC),
+            reverse=True,
+        )
+        return rows[: max(1, limit)]
+
+    def upsert_luna_memory(
+        self,
+        category: str,
+        key: str,
+        value: str,
+    ) -> None:
+        now = datetime.now(UTC)
+        existing = self.luna_memories.get(key)
+        mem_id = existing["id"] if existing else self._next_luna_memory_id
+        if not existing:
+            self._next_luna_memory_id += 1
+        self.luna_memories[key] = {
+            "id": mem_id,
+            "category": category,
+            "key": key,
+            "value": value,
+            "updated_at": now,
+        }
 
 
 class PostgresLedgerRepository:
@@ -1989,3 +2188,185 @@ class PostgresLedgerRepository:
         params = (qa_status, qa_notes, bool(promoted), int(backtest_id))
         row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
         return self._row_to_backtest_run(row) if row else None
+
+    def insert_luna_task(
+        self,
+        user_prompt: str,
+        intent_lane: str,
+        target_seat: str,
+        *,
+        status: str = "queued",
+        metadata: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        sql = """
+            INSERT INTO luna_tasks (user_prompt, intent_lane, target_seat, status, metadata)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING task_id, user_prompt, intent_lane, target_seat,
+                      status, metadata, created_at, updated_at
+        """
+        params = (
+            user_prompt,
+            intent_lane,
+            target_seat,
+            status,
+            Jsonb(dict(metadata) if metadata else {}),
+        )
+        row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
+        if not row:
+            return {
+                "task_id": "",
+                "user_prompt": user_prompt,
+                "intent_lane": intent_lane,
+                "target_seat": target_seat,
+                "status": status,
+                "metadata": dict(metadata) if metadata else {},
+            }
+        return {
+            "task_id": str(row[0]),
+            "user_prompt": str(row[1]),
+            "intent_lane": str(row[2]),
+            "target_seat": str(row[3]),
+            "status": str(row[4]),
+            "metadata": _coerce_json_dict(row[5]),
+            "created_at": row[6],
+            "updated_at": row[7],
+        }
+
+    def get_luna_task_counts(self) -> dict[str, int]:
+        sql = """
+            SELECT status, COUNT(*)
+            FROM luna_tasks
+            GROUP BY status
+        """
+        rows = self._run_with_retry(lambda conn: conn.execute(sql).fetchall())
+        counts: dict[str, int] = {
+            "queued": 0,
+            "running": 0,
+            "blocked": 0,
+            "done": 0,
+            "total": 0,
+        }
+        for row in rows or []:
+            st = str(row[0] or "queued").lower()
+            cnt = int(row[1] or 0)
+            counts[st] = counts.get(st, 0) + cnt
+            counts["total"] += cnt
+        return counts
+
+    def append_luna_chat_log(
+        self,
+        chat_id: int | str,
+        role: str,
+        content: str,
+        *,
+        persona_used: str = "Luna",
+        is_standby: bool = False,
+        latency_ms: int = 0,
+        cost_usd: float = 0.0,
+    ) -> None:
+        sql = """
+            INSERT INTO luna_chat_log (
+                chat_id, role, persona_used, is_standby, content, latency_ms, cost_usd
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+        """
+        normalized_chat_id = (
+            int(chat_id) if str(chat_id).lstrip("-").isdigit() else str(chat_id)
+        )
+        params = (
+            normalized_chat_id,
+            role,
+            persona_used,
+            bool(is_standby),
+            content,
+            int(latency_ms),
+            float(cost_usd),
+        )
+        self._run_with_retry(lambda conn: conn.execute(sql, params))
+
+    def get_recent_luna_chat_log(
+        self,
+        chat_id: int | str,
+        limit: int = 12,
+    ) -> list[dict[str, Any]]:
+        sql = """
+            SELECT id, chat_id, role, persona_used, is_standby, content,
+                   latency_ms, cost_usd, created_at
+            FROM luna_chat_log
+            WHERE chat_id = %s
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s
+        """
+        normalized_chat_id = (
+            int(chat_id) if str(chat_id).lstrip("-").isdigit() else str(chat_id)
+        )
+        rows = self._run_with_retry(
+            lambda conn: conn.execute(sql, (normalized_chat_id, max(1, int(limit)))).fetchall()
+        )
+        results = [
+            {
+                "id": int(row[0]),
+                "chat_id": int(row[1]) if str(row[1]).lstrip("-").isdigit() else str(row[1]),
+                "role": str(row[2]),
+                "persona_used": str(row[3]),
+                "is_standby": bool(row[4]),
+                "content": str(row[5]),
+                "latency_ms": int(row[6] or 0),
+                "cost_usd": float(row[7] or 0.0),
+                "created_at": row[8],
+            }
+            for row in (rows or [])
+        ]
+        results.reverse()
+        return results
+
+    def get_luna_memories(
+        self,
+        limit: int = 10,
+        *,
+        category: str | None = None,
+    ) -> list[dict[str, Any]]:
+        if category is not None:
+            sql = """
+                SELECT id, category, key, value, updated_at
+                FROM luna_memory
+                WHERE category = %s
+                ORDER BY updated_at DESC, id DESC
+                LIMIT %s
+            """
+            params: tuple[Any, ...] = (category, max(1, int(limit)))
+        else:
+            sql = """
+                SELECT id, category, key, value, updated_at
+                FROM luna_memory
+                ORDER BY updated_at DESC, id DESC
+                LIMIT %s
+            """
+            params = (max(1, int(limit)),)
+        rows = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchall())
+        return [
+            {
+                "id": int(row[0]),
+                "category": str(row[1]),
+                "key": str(row[2]),
+                "value": str(row[3]),
+                "updated_at": row[4],
+            }
+            for row in (rows or [])
+        ]
+
+    def upsert_luna_memory(
+        self,
+        category: str,
+        key: str,
+        value: str,
+    ) -> None:
+        sql = """
+            INSERT INTO luna_memory (category, key, value, updated_at)
+            VALUES (%s, %s, %s, NOW())
+            ON CONFLICT (key) DO UPDATE SET
+                category = EXCLUDED.category,
+                value = EXCLUDED.value,
+                updated_at = NOW()
+        """
+        self._run_with_retry(lambda conn: conn.execute(sql, (category, key, value)))

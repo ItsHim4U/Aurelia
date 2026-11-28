@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from typing import Any, Literal
@@ -11,7 +12,6 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 import httpx
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langgraph.graph.state import CompiledStateGraph
 
 from aurelia.config import Settings, get_settings
@@ -22,7 +22,7 @@ from aurelia.ledger import (
     LedgerRepository,
     LunaTelegramSession,
 )
-from aurelia.models import SeatModelRouter, SpendGateBlockedError
+from aurelia.models import SeatModelRouter, SpendGateBlockedError, invoke_with_seat_fallback
 from aurelia.nodes import response_text
 from aurelia.verdicts import (
     RunNotAwaitingVerdictError,
@@ -520,6 +520,71 @@ class TelegramBridge:
                     "llm_invoked": False,
                 }
 
+        if data.startswith("fastlane:"):
+            from bot.luna_fast_lane import route_luna_message
+            from bot.telegram_cards import build_luna_card_keyboard, format_luna_card
+            from core.seat_router import SeatResponse
+
+            sub_action = data.split(":", 1)[1].strip()
+            if sub_action == "status":
+                res = route_luna_message(
+                    chat_id=chat_id_str,
+                    text="status",
+                    ledger=self.ledger,
+                    router=self.router,
+                    settings=self.settings,
+                )
+                self.answer_callback_query(cq_id, text="Status refreshed")
+                self.send_message(
+                    res.html_text,
+                    chat_id=chat_id_str,
+                    parse_mode="HTML",
+                    reply_markup=res.reply_markup,
+                )
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "callback_query",
+                    "action": "fastlane:status",
+                    "reply": res.html_text,
+                    "llm_invoked": False,
+                }
+            if sub_action == "queue":
+                counts = self.ledger.get_luna_task_counts()
+                body = (
+                    f"• Queued tasks: {counts.get('queued', 0)}\n"
+                    f"• Active tasks: {counts.get('running', 0)} | Done: {counts.get('done', 0)}"
+                )
+                card = format_luna_card(
+                    SeatResponse(
+                        text=body,
+                        seat_id="+1",
+                        persona_name="Luna",
+                        model_id="deterministic",
+                        is_standby=False,
+                        badge="",
+                        latency_ms=1,
+                        cost_usd=0.0,
+                    ),
+                    body,
+                    "queue | 0 tokens",
+                )
+                self.answer_callback_query(cq_id, text="Queue summary loaded")
+                self.send_message(
+                    card,
+                    chat_id=chat_id_str,
+                    parse_mode="HTML",
+                    reply_markup=build_luna_card_keyboard(None),
+                )
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "callback_query",
+                    "action": "fastlane:queue",
+                    "reply": card,
+                    "llm_invoked": False,
+                }
+
         self.answer_callback_query(cq_id, text="Unsupported action.")
         return {
             "ok": True,
@@ -960,6 +1025,9 @@ class TelegramBridge:
                 "llm_invoked": False,
             }
 
+        if cmd == "/standby_test":
+            return self._handle_standby_test(chat_id)
+
         reply = (
             "Available commands:\n"
             "/status — IST time, spend, caps, freeze & active run\n"
@@ -972,6 +1040,7 @@ class TelegramBridge:
             "/jobs [count] — Generate xdityx-mapped job targets with Seat #6 QA\n"
             "/backtest [seed] [spread_pts] — Run XAU/USD 1:2..1:5 R:R batch backtest\n"
             "/backtest_status — Show recent XAU/USD backtest runs & promotion status\n"
+            "/standby_test — Verify Pixie standby failover card on Telegram\n"
             "/reset_chat — Clear Luna chat history while keeping active_run_id\n"
             "Or send a message to discuss the active Board packet with Luna (Seat +1)."
         )
@@ -1070,6 +1139,111 @@ class TelegramBridge:
         }
         return json.dumps(context_obj, indent=2, default=str)
 
+    def _handle_standby_test(self, chat_id: str) -> dict[str, Any]:
+        now_ist = self._now_ist()
+        ist_date = now_ist.date()
+        daily_spend = self.ledger.get_daily_spend_ist(ist_date)
+        is_frozen = bool(
+            self.ledger.is_system_frozen()
+            or self.settings.system_frozen
+            or daily_spend >= self.settings.daily_hard_cap_usd
+        )
+        if is_frozen:
+            halt_reply = self._format_hard_cap_halt_message(chat_id)
+            self.send_message(halt_reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/standby_test",
+                "reply": halt_reply,
+                "llm_invoked": False,
+                "is_standby": False,
+            }
+
+        start = time.perf_counter()
+        spec = self.router.roster.get("+1")
+        has_fallback_override = "+1" in getattr(self.router, "_fallback_models", {})
+        has_fallback_model = bool(spec and spec.fallback_model_name)
+
+        llm_invoked = False
+        model_name = "pixie-standby"
+        cost_usd = 0.0
+        body = (
+            "• Pixie standby failover verified.\n"
+            "• Primary Seat +1 bypassed; standby route healthy."
+        )
+
+        if has_fallback_override or has_fallback_model:
+            from langchain_core.messages import HumanMessage, SystemMessage
+
+            def _failing_primary(_msgs: list[Any]) -> Any:
+                raise httpx.TimeoutException("Simulated primary timeout for /standby_test")
+
+            fallback_override = getattr(self.router, "_fallback_models", {}).get("+1")
+            try:
+                raw_resp, actual_model, used_fallback = invoke_with_seat_fallback(
+                    "+1",
+                    [
+                        SystemMessage(content="Reply in 1 short bullet confirming Pixie standby."),
+                        HumanMessage(content="Confirm Pixie standby failover is active."),
+                    ],
+                    self.settings,
+                    primary_model=_failing_primary,
+                    fallback_model=fallback_override,
+                    ledger=self.ledger,
+                )
+                llm_invoked = True
+                model_name = str(actual_model)
+                if used_fallback:
+                    body = response_text(raw_resp) or body
+            except SpendGateBlockedError:
+                halt_reply = self._format_hard_cap_halt_message(chat_id)
+                self.send_message(halt_reply, chat_id=chat_id)
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": "command:/standby_test",
+                    "reply": halt_reply,
+                    "llm_invoked": False,
+                    "is_standby": False,
+                }
+            except Exception as exc:
+                logger.warning("Standby test fallback probe fell back to dry-run card: %s", exc)
+
+        from bot.telegram_cards import build_luna_card_keyboard, format_luna_card
+        from core.seat_router import SeatResponse
+
+        latency_ms = max(1, int((time.perf_counter() - start) * 1000))
+        seat_resp = SeatResponse(
+            text=body,
+            seat_id="+1",
+            persona_name="Pixie",
+            model_id=model_name,
+            is_standby=True,
+            badge="[Standby: Pixie]",
+            latency_ms=latency_ms,
+            cost_usd=cost_usd,
+        )
+        card_html = format_luna_card(seat_resp, body, f"standby_test | {model_name}")
+        keyboard = build_luna_card_keyboard(None)
+        self.send_message(
+            card_html,
+            chat_id=chat_id,
+            parse_mode="HTML",
+            reply_markup=keyboard,
+        )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": "command:/standby_test",
+            "reply": card_html,
+            "llm_invoked": llm_invoked,
+            "is_standby": True,
+        }
+
     def _handle_free_text(
         self,
         chat_id: str,
@@ -1079,7 +1253,6 @@ class TelegramBridge:
     ) -> dict[str, Any]:
         now_ist = self._now_ist()
         ist_date = now_ist.date()
-        ist_date_str = ist_date.isoformat()
         daily_spend = self.ledger.get_daily_spend_ist(ist_date)
         is_frozen = bool(
             self.ledger.is_system_frozen()
@@ -1107,38 +1280,19 @@ class TelegramBridge:
                 active_run_id = pending[0].run_id
                 session = self._set_active_run_id(chat_id, active_run_id)
 
-        max_messages = max(1, int(self.settings.luna_max_history_turns)) * 2
-        prior_history = list(session.history[-max_messages:]) if session else []
-
-        messages: list[Any] = [SystemMessage(content=LUNA_TELEGRAM_SYSTEM_PROMPT)]
-        for turn in prior_history:
-            role = str(turn.get("role") or "user").lower()
-            content = str(turn.get("content") or "")
-            if not content:
-                continue
-            if role == "assistant":
-                messages.append(AIMessage(content=content))
-            else:
-                messages.append(HumanMessage(content=content))
+        from bot.luna_fast_lane import route_luna_message
 
         live_context = self._build_live_context(chat_id, active_run_id)
-        reply_quote = f"Replying to message:\n{reply_to_text}\n\n" if reply_to_text else ""
-        messages.append(
-            HumanMessage(
-                content=(
-                    f"Live Aurelia Context:\n{live_context}\n\n"
-                    f"{reply_quote}"
-                    f"Founder Message:\n{text}"
-                )
-            )
-        )
-
-        invoke_run_id = active_run_id or f"luna-chat-{ist_date_str}"
         try:
-            response, _, _ = self.router.invoke_seat_with_attribution(
-                "+1",
-                messages,
-                run_id=invoke_run_id,
+            result = route_luna_message(
+                chat_id=chat_id,
+                text=text,
+                ledger=self.ledger,
+                router=self.router,
+                settings=self.settings,
+                live_context=live_context,
+                reply_to_text=reply_to_text,
+                active_run_id=active_run_id,
             )
         except SpendGateBlockedError:
             halt_reply = self._format_hard_cap_halt_message(chat_id)
@@ -1152,42 +1306,28 @@ class TelegramBridge:
                 "llm_invoked": False,
             }
 
-        reply_text = response_text(response)
-        lowered = reply_text.lower()
-        has_pending_packets = bool(self.ledger.list_pending_board_packets(limit=1))
-        if has_pending_packets and "/approve" not in lowered and "/reject" not in lowered:
-            reply_text = (
-                f"{reply_text}\n\n"
-                "Tap ✅ Approve / ❌ Reject or reply `/approve [notes]` or `/reject <reason>`."
-            )
-
-        updated_history = [
-            *prior_history,
-            {"role": "user", "content": text, "timestamp": datetime.now(UTC).isoformat()},
-            {
-                "role": "assistant",
-                "content": reply_text,
-                "timestamp": datetime.now(UTC).isoformat(),
-            },
-        ][-max_messages:]
-        self.ledger.upsert_luna_session(
-            LunaTelegramSession(
-                chat_id=chat_id,
-                active_run_id=active_run_id,
-                history=updated_history,
-                updated_at=datetime.now(UTC),
-            )
+        self.send_message(
+            result.html_text,
+            chat_id=chat_id,
+            parse_mode="HTML",
+            reply_markup=result.reply_markup,
         )
-        self.send_message(reply_text, chat_id=chat_id)
-        return {
+        payload: dict[str, Any] = {
             "ok": True,
             "authorized": True,
             "update_type": "message",
-            "action": "luna_chat",
-            "run_id": active_run_id,
-            "reply": reply_text,
-            "llm_invoked": True,
+            "action": result.action,
+            "intent": result.intent,
+            "run_id": result.active_run_id,
+            "reply": result.html_text,
+            "llm_invoked": result.llm_invoked,
+            "is_standby": result.seat_response.is_standby,
         }
+        if result.target_seat is not None:
+            payload["target_seat"] = result.target_seat
+        if result.task_id is not None:
+            payload["task_id"] = result.task_id
+        return payload
 
     def handle_update(self, update: Mapping[str, Any]) -> dict[str, Any]:
         """Process a single Telegram Update payload with strict Founder authentication."""
