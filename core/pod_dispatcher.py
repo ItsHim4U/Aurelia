@@ -1,0 +1,539 @@
+"""Phase 3A Single-Worker Pod Dispatcher for approved & overridden luna_tasks."""
+
+from __future__ import annotations
+
+import json
+import logging
+import re
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+from uuid import uuid4
+
+from psycopg.types.json import Jsonb
+
+from aurelia.xau_backtester import (
+    ALLOWED_RR_TARGETS,
+    DEFAULT_SLIPPAGE_POINTS,
+    DEFAULT_SPREAD_POINTS,
+    MAX_SPREAD_POINTS,
+    simulate_xau_rr_strategy,
+)
+from core.seat_router import SeatResponse, SeatRouter
+
+logger = logging.getLogger(__name__)
+
+_JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+
+QUANT_SEAT_ID = "4"
+ENGINE5_SEAT_ID = "5"
+SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
+
+QUANT_SYSTEM_PROMPT = """You are Seat #4 (Quant, XAU/USD Strategist) for Aurelia.
+Compile the approved specification into deterministic XAU/USD strategy parameters.
+Respond ONLY with a single valid JSON object matching this exact schema (no markdown, no prose):
+{
+  "symbol": "XAU/USD",
+  "timeframe": "15m",
+  "session_utc": "00:00-06:00",
+  "entry_rule": "Concise deterministic entry rule",
+  "exit_rule": "Concise deterministic exit rule",
+  "min_trades": 100,
+  "rr_target": 2.0,
+  "spread_points": 18.0,
+  "slippage_points": 3.0
+}
+Ensure min_trades >= 100 and rr_target is one of [2.0, 3.0, 4.0, 5.0]."""
+
+ENGINE5_SYSTEM_PROMPT = """You are Seat #5 (Engine-5, XAU Batch Backtester) for Aurelia.
+Format the deterministic Python backtest results and OOS split into a crisp executive report.
+Include trade count, win rate, profit factor, max drawdown, expectancy, and OOS split.
+Keep the summary under 800 characters."""
+
+POD_SINGLE_SHOT_SYSTEM_PROMPT = """You are an Aurelia Pod Specialist executing an approved task.
+Respond ONLY with a single valid JSON object containing your structured deliverable:
+{
+  "summary": "Concise 1-3 sentence executive summary of the deliverable",
+  "deliverable": {},
+  "key_points": ["bullet 1", "bullet 2"]
+}"""
+
+
+@dataclass(frozen=True, slots=True)
+class PodExecutionResult:
+    """Result persisted to `pod_executions` and handed to Blind QA before marking `done`."""
+
+    execution_id: str | None
+    task_id: str
+    seat_id: str
+    persona_used: str
+    model_used: str
+    is_standby: bool
+    effective_spec: str
+    artifact_json: dict[str, Any]
+    summary_text: str
+    latency_ms: int
+    cost_usd: float
+    ready_for_blind_qa: bool = True
+
+
+def _first_col(row: Any) -> Any:
+    if isinstance(row, Mapping):
+        return next(iter(row.values()))
+    return row[0]
+
+
+def _normalize_seat_id(raw_seat: Any) -> str:
+    return str(raw_seat or "").strip().lstrip("#")
+
+
+def _parse_json_object(raw_text: str) -> dict[str, Any]:
+    cleaned = _JSON_FENCE_RE.sub("", (raw_text or "").strip()).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+        if not match:
+            raise ValueError(f"Response is not valid JSON: {raw_text!r}") from None
+        parsed = json.loads(match.group(0))
+    if not isinstance(parsed, Mapping):
+        raise ValueError("JSON payload must be an object.")
+    return dict(parsed)
+
+
+def _snap_rr_target(raw_rr: Any) -> float:
+    try:
+        val = float(raw_rr)
+    except (TypeError, ValueError):
+        return 2.0
+    if val in ALLOWED_RR_TARGETS:
+        return val
+    return min(ALLOWED_RR_TARGETS, key=lambda target: abs(target - val))
+
+
+def _compute_split_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
+    executed = [t for t in trades if t.get("outcome") in {"WIN", "LOSS"}]
+    if not executed:
+        return {
+            "trade_count": 0,
+            "wins": 0,
+            "losses": 0,
+            "win_rate": 0.0,
+            "profit_factor": 0.0,
+            "net_pnl_usd": 0.0,
+            "expectancy_usd": 0.0,
+        }
+    wins = sum(1 for t in executed if t.get("outcome") == "WIN")
+    losses = len(executed) - wins
+    gross_wins = sum(float(t.get("pnl_usd", 0.0)) for t in executed if t.get("outcome") == "WIN")
+    gross_losses = abs(
+        sum(float(t.get("pnl_usd", 0.0)) for t in executed if t.get("outcome") == "LOSS")
+    )
+    net_pnl = sum(float(t.get("pnl_usd", 0.0)) for t in executed)
+    pf = round(gross_wins / gross_losses, 4) if gross_losses > 0 else 999.0
+    return {
+        "trade_count": len(executed),
+        "wins": wins,
+        "losses": losses,
+        "win_rate": round(wins / len(executed), 4),
+        "profit_factor": pf,
+        "net_pnl_usd": round(net_pnl, 2),
+        "expectancy_usd": round(net_pnl / len(executed), 2),
+    }
+
+
+def claim_next_approved_task(db_pool: Any) -> dict[str, Any] | None:
+    """Atomically claim the oldest approved/overridden task if zero tasks are currently running.
+
+    Enforces the t3.small single-heavy-worker lock via:
+      1) COUNT(*) FROM luna_tasks WHERE status = 'running' == 0
+      2) SELECT ... FOR UPDATE SKIP LOCKED
+      3) UPDATE luna_tasks SET status = 'running'
+    """
+    if db_pool is None:
+        raise ValueError("db_pool is required to claim tasks.")
+
+    with db_pool.connection() as conn:
+        tx_ctx = conn.transaction() if hasattr(conn, "transaction") else None
+        if tx_ctx is not None:
+            tx_ctx.__enter__()
+        try:
+            running_row = conn.execute(
+                "SELECT COUNT(*) FROM luna_tasks WHERE status = 'running'"
+            ).fetchone()
+            running_count = int(_first_col(running_row) or 0) if running_row is not None else 0
+            if running_count > 0:
+                if tx_ctx is not None:
+                    tx_ctx.__exit__(None, None, None)
+                return None
+
+            claim_row = conn.execute(
+                """
+                SELECT task_id, user_prompt, intent_lane, target_seat,
+                       status, metadata, counter_proposal, created_at
+                FROM luna_tasks
+                WHERE status IN ('approved', 'overridden')
+                ORDER BY created_at ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+                """
+            ).fetchone()
+            if claim_row is None:
+                if tx_ctx is not None:
+                    tx_ctx.__exit__(None, None, None)
+                return None
+
+            if isinstance(claim_row, Mapping):
+                task = dict(claim_row)
+            else:
+                task = {
+                    "task_id": str(claim_row[0]),
+                    "user_prompt": claim_row[1],
+                    "intent_lane": claim_row[2],
+                    "target_seat": claim_row[3],
+                    "status": claim_row[4],
+                    "metadata": claim_row[5] if len(claim_row) > 5 else {},
+                    "counter_proposal": claim_row[6] if len(claim_row) > 6 else None,
+                    "created_at": claim_row[7] if len(claim_row) > 7 else None,
+                }
+
+            task["claimed_from_status"] = str(task.get("status") or "")
+            task["status"] = "running"
+
+            conn.execute(
+                """
+                UPDATE luna_tasks
+                SET status = 'running', updated_at = NOW()
+                WHERE task_id = %s
+                """,
+                (str(task["task_id"]),),
+            )
+            if tx_ctx is not None:
+                tx_ctx.__exit__(None, None, None)
+            return task
+        except BaseException as exc:
+            if tx_ctx is not None:
+                tx_ctx.__exit__(type(exc), exc, exc.__traceback__)
+            raise
+
+
+def resolve_effective_spec(task_row: Mapping[str, Any], db_pool: Any | None) -> str:
+    """Use Nova's counter_proposal if task was counter-approved; otherwise use user_prompt."""
+    task_id = str(task_row.get("task_id") or "")
+    user_prompt = str(task_row.get("user_prompt") or "").strip()
+    claimed_from = str(task_row.get("claimed_from_status") or task_row.get("status") or "").lower()
+    raw_meta = task_row.get("metadata")
+    metadata = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    approved_via = str(metadata.get("approved_via") or "").lower()
+
+    if claimed_from == "overridden" or approved_via == "override":
+        return user_prompt
+
+    if db_pool is not None and task_id:
+        with db_pool.connection() as conn:
+            audit_row = conn.execute(
+                """
+                SELECT verdict, counter_proposal
+                FROM nova_audits
+                WHERE task_id = %s
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (task_id,),
+            ).fetchone()
+        if audit_row is not None:
+            if isinstance(audit_row, Mapping):
+                verdict = str(audit_row.get("verdict") or "").lower()
+                counter_text = audit_row.get("counter_proposal")
+            else:
+                verdict = str(audit_row[0] or "").lower()
+                counter_text = audit_row[1]
+            if verdict == "counter" and counter_text and str(counter_text).strip():
+                return str(counter_text).strip()
+
+    if approved_via == "nova_counter":
+        counter_prop = task_row.get("counter_proposal") or metadata.get("counter_proposal")
+        if counter_prop and str(counter_prop).strip():
+            return str(counter_prop).strip()
+
+    return user_prompt
+
+
+async def _execute_quant_pipeline(
+    *,
+    effective_spec: str,
+    router: SeatRouter,
+) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
+    # Step 1: Seat #4 (Quant) compiles approved spec into deterministic strategy params
+    quant_messages = [
+        {"role": "system", "content": QUANT_SYSTEM_PROMPT},
+        {"role": "user", "content": effective_spec},
+    ]
+    seat4_resp: SeatResponse = await router.invoke_seat(
+        QUANT_SEAT_ID,
+        quant_messages,
+        max_tokens=600,
+    )
+
+    try:
+        raw_spec = _parse_json_object(seat4_resp.text)
+    except ValueError:
+        raw_spec = {}
+
+    min_trades = max(100, int(raw_spec.get("min_trades") or 100))
+    rr_target = _snap_rr_target(raw_spec.get("rr_target", 2.0))
+    spread_points = min(
+        MAX_SPREAD_POINTS,
+        max(0.0, float(raw_spec.get("spread_points") or DEFAULT_SPREAD_POINTS)),
+    )
+    slippage_points = max(0.0, float(raw_spec.get("slippage_points") or DEFAULT_SLIPPAGE_POINTS))
+
+    strategy_spec = {
+        "symbol": str(raw_spec.get("symbol") or "XAU/USD"),
+        "timeframe": str(raw_spec.get("timeframe") or "15m"),
+        "session_utc": str(raw_spec.get("session_utc") or "00:00-06:00"),
+        "entry_rule": str(raw_spec.get("entry_rule") or "EMA/ATR breakout in active session"),
+        "exit_rule": str(raw_spec.get("exit_rule") or f"Fixed SL/TP at 1:{int(rr_target)} R:R"),
+        "min_trades": min_trades,
+        "rr_target": rr_target,
+        "spread_points": spread_points,
+        "slippage_points": slippage_points,
+    }
+
+    # Step 2: Seat #5 Engine-5 deterministic Python backtest runner
+    bt_start = time.perf_counter()
+    num_bars = max(1500, min_trades * 12)
+    metrics = simulate_xau_rr_strategy(
+        seed=42,
+        rr_target=rr_target,
+        spread_points=spread_points,
+        slippage_points=slippage_points,
+        num_bars=num_bars,
+        params={"signal_probability": 0.22},
+    )
+    bt_latency_ms = max(1, int((time.perf_counter() - bt_start) * 1000))
+
+    executed_trades = [t for t in metrics.trade_log if t.get("outcome") in {"WIN", "LOSS"}]
+    split_idx = max(1, int(len(executed_trades) * 0.7))
+    oos_split = {
+        "in_sample": _compute_split_metrics(executed_trades[:split_idx]),
+        "out_of_sample": _compute_split_metrics(executed_trades[split_idx:]),
+    }
+
+    backtest_summary_payload = {
+        "strategy_spec": strategy_spec,
+        "backtest_metrics": {
+            "trade_count": metrics.executed_trades,
+            "wins": metrics.wins,
+            "losses": metrics.losses,
+            "win_rate": round(metrics.win_rate, 4),
+            "profit_factor": round(metrics.profit_factor, 4)
+            if metrics.profit_factor != float("inf")
+            else 999.0,
+            "max_drawdown_usd": round(metrics.max_drawdown_usd, 2),
+            "max_drawdown_pct": round(metrics.max_drawdown_pct, 2),
+            "expectancy_usd": round(metrics.expectancy_per_trade_usd, 2),
+            "net_pnl_usd": round(metrics.net_pnl_usd, 2),
+            "net_rr_after_costs": round(metrics.net_rr_after_costs, 4),
+        },
+        "oos_split": oos_split,
+    }
+
+    # Step 3: Seat #5 Engine-5 LLM formatter (deepseek/deepseek-v4-flash)
+    engine5_messages = [
+        {"role": "system", "content": ENGINE5_SYSTEM_PROMPT},
+        {"role": "user", "content": json.dumps(backtest_summary_payload, default=str)},
+    ]
+    seat5_resp: SeatResponse = await router.invoke_seat(
+        ENGINE5_SEAT_ID,
+        engine5_messages,
+        max_tokens=500,
+    )
+
+    summary_text = (seat5_resp.text or "").strip() or (
+        f"XAU {strategy_spec['timeframe']} ({strategy_spec['session_utc']}): "
+        f"{metrics.executed_trades} trades, WR {metrics.win_rate:.1%}, "
+        f"PF {backtest_summary_payload['backtest_metrics']['profit_factor']:.2f}, "
+        f"MaxDD ${metrics.max_drawdown_usd:.2f}, Exp ${metrics.expectancy_per_trade_usd:.2f}."
+    )
+
+    artifact_json = {
+        **backtest_summary_payload,
+        "pipeline": {
+            "quant_seat": seat4_resp.seat_id,
+            "quant_persona": seat4_resp.persona_name,
+            "quant_model": seat4_resp.model_id,
+            "quant_standby": seat4_resp.is_standby,
+            "engine_seat": seat5_resp.seat_id,
+            "engine_persona": seat5_resp.persona_name,
+            "engine_model": seat5_resp.model_id,
+            "engine_standby": seat5_resp.is_standby,
+        },
+    }
+
+    persona_used = f"{seat4_resp.persona_name} -> {seat5_resp.persona_name}"
+    model_used = f"{seat4_resp.model_id} -> {seat5_resp.model_id}"
+    is_standby = bool(seat4_resp.is_standby or seat5_resp.is_standby)
+    total_latency_ms = int(seat4_resp.latency_ms + bt_latency_ms + seat5_resp.latency_ms)
+    total_cost_usd = round(float(seat4_resp.cost_usd + seat5_resp.cost_usd), 6)
+
+    return (
+        persona_used,
+        model_used,
+        is_standby,
+        artifact_json,
+        summary_text,
+        total_latency_ms,
+        total_cost_usd,
+    )
+
+
+async def _execute_single_shot_seat(
+    *,
+    seat_id: str,
+    effective_spec: str,
+    router: SeatRouter,
+) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
+    messages = [
+        {"role": "system", "content": POD_SINGLE_SHOT_SYSTEM_PROMPT},
+        {"role": "user", "content": effective_spec},
+    ]
+    resp: SeatResponse = await router.invoke_seat(seat_id, messages, max_tokens=1000)
+
+    try:
+        artifact = _parse_json_object(resp.text)
+    except ValueError:
+        artifact = {
+            "summary": (resp.text or "").strip()[:300],
+            "deliverable": resp.text,
+            "key_points": [],
+        }
+
+    summary_text = str(artifact.get("summary") or "").strip() or (resp.text or "").strip()[:300]
+    return (
+        resp.persona_name,
+        resp.model_id,
+        bool(resp.is_standby),
+        artifact,
+        summary_text,
+        int(resp.latency_ms),
+        round(float(resp.cost_usd), 6),
+    )
+
+
+def _persist_pod_execution(
+    *,
+    db_pool: Any | None,
+    result: PodExecutionResult,
+) -> str | None:
+    execution_id = result.execution_id
+    if db_pool is None:
+        return execution_id or str(uuid4())
+
+    insert_sql = """
+        INSERT INTO pod_executions (
+            task_id, seat_id, persona_used, model_used, is_standby,
+            effective_spec, artifact_json, summary_text, latency_ms, cost_usd
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        RETURNING execution_id
+    """
+    update_task_sql = """
+        UPDATE luna_tasks
+        SET result_summary = %s, updated_at = NOW()
+        WHERE task_id = %s
+    """
+    with db_pool.connection() as conn:
+        row = conn.execute(
+            insert_sql,
+            (
+                result.task_id or None,
+                result.seat_id,
+                result.persona_used,
+                result.model_used,
+                bool(result.is_standby),
+                result.effective_spec,
+                Jsonb(result.artifact_json),
+                result.summary_text,
+                int(result.latency_ms),
+                float(result.cost_usd),
+            ),
+        ).fetchone()
+        if row is not None:
+            execution_id = str(_first_col(row))
+        if result.task_id:
+            conn.execute(update_task_sql, (result.summary_text, result.task_id))
+
+    return execution_id
+
+
+async def execute_claimed_task(
+    task_row: dict[str, Any],
+    db_pool: Any | None,
+    router: SeatRouter,
+) -> PodExecutionResult:
+    """Execute a claimed pod task, persist to `pod_executions`, and return PodExecutionResult."""
+    task_id = str(task_row.get("task_id") or "")
+    seat_id = _normalize_seat_id(task_row.get("target_seat"))
+    effective_spec = resolve_effective_spec(task_row, db_pool)
+
+    if seat_id == QUANT_SEAT_ID:
+        (
+            persona_used,
+            model_used,
+            is_standby,
+            artifact_json,
+            summary_text,
+            latency_ms,
+            cost_usd,
+        ) = await _execute_quant_pipeline(effective_spec=effective_spec, router=router)
+    elif seat_id in SUPPORTED_SINGLE_SHOT_SEATS:
+        (
+            persona_used,
+            model_used,
+            is_standby,
+            artifact_json,
+            summary_text,
+            latency_ms,
+            cost_usd,
+        ) = await _execute_single_shot_seat(
+            seat_id=seat_id,
+            effective_spec=effective_spec,
+            router=router,
+        )
+    else:
+        raise ValueError(
+            f"Unsupported target_seat {task_row.get('target_seat')!r} for pod execution."
+        )
+
+    draft = PodExecutionResult(
+        execution_id=None,
+        task_id=task_id,
+        seat_id=seat_id,
+        persona_used=persona_used,
+        model_used=model_used,
+        is_standby=is_standby,
+        effective_spec=effective_spec,
+        artifact_json=artifact_json,
+        summary_text=summary_text,
+        latency_ms=latency_ms,
+        cost_usd=cost_usd,
+        ready_for_blind_qa=True,
+    )
+    execution_id = _persist_pod_execution(db_pool=db_pool, result=draft)
+
+    return PodExecutionResult(
+        execution_id=execution_id,
+        task_id=draft.task_id,
+        seat_id=draft.seat_id,
+        persona_used=draft.persona_used,
+        model_used=draft.model_used,
+        is_standby=draft.is_standby,
+        effective_spec=draft.effective_spec,
+        artifact_json=draft.artifact_json,
+        summary_text=draft.summary_text,
+        latency_ms=draft.latency_ms,
+        cost_usd=draft.cost_usd,
+        ready_for_blind_qa=True,
+    )

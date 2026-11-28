@@ -1,0 +1,493 @@
+"""Unit tests for Phase 3A migration and core.pod_dispatcher."""
+
+from __future__ import annotations
+
+import json
+from contextlib import contextmanager
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+import httpx
+import pytest
+
+from aurelia.config import Settings
+from core.pod_dispatcher import (
+    PodExecutionResult,
+    claim_next_approved_task,
+    execute_claimed_task,
+)
+from core.seat_router import SeatConfig, SeatRouter
+
+MIGRATION_004_PATH = (
+    Path(__file__).resolve().parents[1] / "migrations" / "004_phase3_pod_execution.sql"
+)
+
+
+def _pod_seat_configs() -> list[SeatConfig]:
+    return [
+        SeatConfig(
+            seat_id="2",
+            role="Career & DS/AI Coach",
+            pod="career",
+            primary_name="Sage",
+            primary_model="deepseek/deepseek-v4-pro",
+            standby_name="Echo",
+            standby_model="Qwen/Qwen3.8-Max",
+            standby_badge="[Standby: Echo]",
+            daily_cap_usd=0.40,
+            is_active=True,
+        ),
+        SeatConfig(
+            seat_id="3",
+            role="Software Engineer",
+            pod="engineering",
+            primary_name="Koda",
+            primary_model="moonshotai/Kimi-K3",
+            standby_name="Forge",
+            standby_model="moonshotai/Kimi-K2.7-Code",
+            standby_badge="[Standby: Forge]",
+            daily_cap_usd=1.30,
+            is_active=True,
+        ),
+        SeatConfig(
+            seat_id="3B",
+            role="DevOps & Pipeline Watcher",
+            pod="engineering",
+            primary_name="Sentinel",
+            primary_model="python+MiniMaxAI/MiniMax-M3",
+            standby_name="Forge",
+            standby_model="z-ai/glm-5.3-flash",
+            standby_badge="[Standby: Forge]",
+            daily_cap_usd=1.30,
+            is_active=True,
+        ),
+        SeatConfig(
+            seat_id="4",
+            role="XAU/USD Strategist",
+            pod="quant",
+            primary_name="Quant",
+            primary_model="deepseek/deepseek-v4-pro",
+            standby_name="Cipher",
+            standby_model="zai-org/GLM-5.3",
+            standby_badge="[Standby: Cipher]",
+            daily_cap_usd=1.30,
+            is_active=True,
+        ),
+        SeatConfig(
+            seat_id="5",
+            role="XAU Batch Backtester",
+            pod="quant",
+            primary_name="Engine-5",
+            primary_model="python+deepseek/deepseek-v4-flash",
+            standby_name="Cipher",
+            standby_model="z-ai/glm-5.3-flash",
+            standby_badge="[Standby: Cipher]",
+            daily_cap_usd=1.30,
+            is_active=True,
+        ),
+    ]
+
+
+class _FakeResult:
+    def __init__(self, *, one: Any = None, all_rows: list[Any] | None = None) -> None:
+        self._one = one
+        self._all = all_rows or []
+
+    def fetchone(self) -> Any:
+        return self._one
+
+    def fetchall(self) -> list[Any]:
+        return list(self._all)
+
+
+class _FakeConn:
+    def __init__(self, db: _FakeDbPool) -> None:
+        self.db = db
+
+    @contextmanager
+    def transaction(self):
+        yield self
+
+    def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakeResult:
+        normalized = " ".join(sql.split())
+        self.db.queries.append((normalized, params))
+
+        if "SELECT seat_id, role, pod, primary_name" in normalized:
+            rows = [
+                (
+                    s.seat_id,
+                    s.role,
+                    s.pod,
+                    s.primary_name,
+                    s.primary_model,
+                    s.standby_name,
+                    s.standby_model,
+                    s.standby_badge,
+                    s.daily_cap_usd,
+                    s.is_active,
+                )
+                for s in _pod_seat_configs()
+            ]
+            return _FakeResult(all_rows=rows)
+
+        if "SELECT COUNT(*) FROM luna_tasks WHERE status = 'running'" in normalized:
+            running = sum(1 for t in self.db.luna_tasks.values() if t["status"] == "running")
+            return _FakeResult(one=(running,))
+
+        if "FROM luna_tasks WHERE status IN ('approved', 'overridden')" in normalized:
+            candidates = [
+                t
+                for t in self.db.luna_tasks.values()
+                if t["status"] in {"approved", "overridden"}
+            ]
+            candidates.sort(key=lambda t: t["created_at"])
+            if not candidates:
+                return _FakeResult(one=None)
+            t = candidates[0]
+            return _FakeResult(
+                one=(
+                    t["task_id"],
+                    t["user_prompt"],
+                    t.get("intent_lane", "task_intake"),
+                    t["target_seat"],
+                    t["status"],
+                    t.get("metadata", {}),
+                    t.get("counter_proposal"),
+                    t["created_at"],
+                )
+            )
+
+        if "UPDATE luna_tasks SET status = 'running'" in normalized:
+            task_id = str(params[0])
+            if task_id in self.db.luna_tasks:
+                self.db.luna_tasks[task_id]["status"] = "running"
+            return _FakeResult()
+
+        if "SELECT verdict, counter_proposal FROM nova_audits" in normalized:
+            task_id = str(params[0])
+            matching = [a for a in self.db.nova_audits if str(a["task_id"]) == task_id]
+            if not matching:
+                return _FakeResult(one=None)
+            latest = matching[-1]
+            return _FakeResult(one=(latest["verdict"], latest["counter_proposal"]))
+
+        if "INSERT INTO pod_executions" in normalized:
+            execution_id = str(uuid4())
+            self.db.pod_executions.append(
+                {
+                    "execution_id": execution_id,
+                    "task_id": params[0],
+                    "seat_id": params[1],
+                    "persona_used": params[2],
+                    "model_used": params[3],
+                    "is_standby": params[4],
+                    "effective_spec": params[5],
+                    "artifact_json": params[6].obj if hasattr(params[6], "obj") else params[6],
+                    "summary_text": params[7],
+                    "latency_ms": params[8],
+                    "cost_usd": params[9],
+                }
+            )
+            return _FakeResult(one=(execution_id,))
+
+        if "UPDATE luna_tasks SET result_summary = %s" in normalized:
+            summary_text, task_id = params[0], str(params[1])
+            if task_id in self.db.luna_tasks:
+                self.db.luna_tasks[task_id]["result_summary"] = summary_text
+            return _FakeResult()
+
+        return _FakeResult()
+
+
+class _FakeDbPool:
+    def __init__(self) -> None:
+        self.luna_tasks: dict[str, dict[str, Any]] = {}
+        self.nova_audits: list[dict[str, Any]] = []
+        self.pod_executions: list[dict[str, Any]] = []
+        self.queries: list[tuple[str, tuple[Any, ...]]] = []
+
+    @contextmanager
+    def connection(self):
+        yield _FakeConn(self)
+
+
+def _offline_settings() -> Settings:
+    return Settings(
+        goat_base_url="https://mock.goat.local/v1",
+        goat_api_key="test-key",
+        goat_enforce_zdr=True,
+    )
+
+
+def test_migration_004_is_additive_and_defines_pod_executions() -> None:
+    sql_text = MIGRATION_004_PATH.read_text(encoding="utf-8")
+    non_comment_sql = "\n".join(
+        line for line in sql_text.splitlines() if not line.lstrip().startswith("--")
+    )
+    upper = " ".join(non_comment_sql.split()).upper()
+    assert "CREATE TABLE IF NOT EXISTS POD_EXECUTIONS" in upper
+    assert "DROP TABLE" not in upper
+    assert "TRUNCATE" not in upper
+    assert "ADD COLUMN IF NOT EXISTS COUNTER_PROPOSAL TEXT NULL" in upper
+    assert "ADD COLUMN IF NOT EXISTS RESULT_SUMMARY TEXT NULL" in upper
+
+
+def test_single_worker_lock_refuses_claim_when_task_already_running() -> None:
+    db = _FakeDbPool()
+    now = datetime.now(UTC)
+
+    running_id = str(uuid4())
+    approved_id = str(uuid4())
+    db.luna_tasks[running_id] = {
+        "task_id": running_id,
+        "user_prompt": "Already running",
+        "target_seat": "#3",
+        "status": "running",
+        "created_at": now - timedelta(minutes=5),
+    }
+    db.luna_tasks[approved_id] = {
+        "task_id": approved_id,
+        "user_prompt": "Waiting approved task",
+        "target_seat": "#4",
+        "status": "approved",
+        "created_at": now,
+    }
+
+    claimed = claim_next_approved_task(db)
+    assert claimed is None
+    assert db.luna_tasks[approved_id]["status"] == "approved"
+
+
+def test_claim_next_approved_task_picks_oldest_and_uses_skip_locked() -> None:
+    db = _FakeDbPool()
+    now = datetime.now(UTC)
+
+    newer_id = str(uuid4())
+    older_id = str(uuid4())
+    db.luna_tasks[newer_id] = {
+        "task_id": newer_id,
+        "user_prompt": "Newer task",
+        "target_seat": "#2",
+        "status": "approved",
+        "created_at": now,
+    }
+    db.luna_tasks[older_id] = {
+        "task_id": older_id,
+        "user_prompt": "Older overridden task",
+        "target_seat": "#3",
+        "status": "overridden",
+        "created_at": now - timedelta(minutes=10),
+    }
+
+    claimed = claim_next_approved_task(db)
+    assert claimed is not None
+    assert claimed["task_id"] == older_id
+    assert claimed["status"] == "running"
+    assert claimed["claimed_from_status"] == "overridden"
+    assert db.luna_tasks[older_id]["status"] == "running"
+    assert db.luna_tasks[newer_id]["status"] == "approved"
+    assert any("FOR UPDATE SKIP LOCKED" in sql for sql, _ in db.queries)
+
+
+@pytest.mark.anyio
+async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5() -> None:
+    db = _FakeDbPool()
+    now = datetime.now(UTC)
+    task_id = str(uuid4())
+    counter_spec = "XAU 15m, UTC 00:00-06:00, >=100 trades, fixed 1:2 R:R"
+
+    db.luna_tasks[task_id] = {
+        "task_id": task_id,
+        "user_prompt": "Run bloated 50-indicator XAU grid search",
+        "intent_lane": "task_intake",
+        "target_seat": "#4",
+        "status": "approved",
+        "metadata": {"approved_via": "nova_counter"},
+        "counter_proposal": counter_spec,
+        "created_at": now,
+    }
+    db.nova_audits.append(
+        {
+            "audit_id": str(uuid4()),
+            "task_id": task_id,
+            "verdict": "counter",
+            "counter_proposal": counter_spec,
+        }
+    )
+
+    claimed = claim_next_approved_task(db)
+    assert claimed is not None
+
+    seen_calls: list[dict[str, Any]] = []
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_calls.append(body)
+        model = body["model"]
+
+        if model == "deepseek/deepseek-v4-pro":
+            # Seat #4 Quant response
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "symbol": "XAU/USD",
+                                        "timeframe": "15m",
+                                        "session_utc": "00:00-06:00",
+                                        "entry_rule": "Asia session range breakout",
+                                        "exit_rule": "1:2 R:R fixed TP/SL",
+                                        "min_trades": 100,
+                                        "rr_target": 2.0,
+                                        "spread_points": 18.0,
+                                        "slippage_points": 3.0,
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 180, "completion_tokens": 80},
+                },
+            )
+
+        if model == "deepseek/deepseek-v4-flash":
+            # Seat #5 Engine-5 report formatter
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    "Engine-5 XAU 15m (00:00-06:00 UTC) completed >=100 trades "
+                                    "with deterministic spread/slippage and OOS split."
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 220, "completion_tokens": 45},
+                },
+            )
+
+        raise AssertionError(f"Unexpected model invoked: {model}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            settings=_offline_settings(),
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        result = await execute_claimed_task(claimed, db, router)
+
+    assert isinstance(result, PodExecutionResult)
+    assert result.execution_id is not None
+    assert result.task_id == task_id
+    assert result.seat_id == "4"
+    assert result.effective_spec == counter_spec
+    assert result.persona_used == "Quant -> Engine-5"
+    assert result.model_used == "deepseek/deepseek-v4-pro -> deepseek/deepseek-v4-flash"
+    assert result.is_standby is False
+    assert result.ready_for_blind_qa is True
+
+    # Verify #4 -> #5 invocation order and that Quant received Nova's counter_proposal
+    assert [c["model"] for c in seen_calls] == [
+        "deepseek/deepseek-v4-pro",
+        "deepseek/deepseek-v4-flash",
+    ]
+    assert seen_calls[0]["messages"][-1]["content"] == counter_spec
+
+    # Verify deterministic Engine-5 backtest metrics & OOS split
+    bt = result.artifact_json["backtest_metrics"]
+    assert bt["trade_count"] >= 100
+    assert "win_rate" in bt
+    assert "profit_factor" in bt
+    assert "max_drawdown_usd" in bt
+    assert "expectancy_usd" in bt
+    assert "in_sample" in result.artifact_json["oos_split"]
+    assert "out_of_sample" in result.artifact_json["oos_split"]
+
+    # Persisted to pod_executions, and luna_tasks stays 'running' for Blind QA
+    assert len(db.pod_executions) == 1
+    assert db.pod_executions[0]["effective_spec"] == counter_spec
+    assert db.luna_tasks[task_id]["status"] == "running"
+    assert db.luna_tasks[task_id]["result_summary"] == result.summary_text
+
+
+@pytest.mark.anyio
+async def test_single_shot_seats_and_overridden_task_use_exact_models() -> None:
+    db = _FakeDbPool()
+    now = datetime.now(UTC)
+    task_id = str(uuid4())
+    original_prompt = "Build Telegram webhook retry helper"
+
+    db.luna_tasks[task_id] = {
+        "task_id": task_id,
+        "user_prompt": original_prompt,
+        "intent_lane": "task_intake",
+        "target_seat": "#3",
+        "status": "overridden",
+        "metadata": {},
+        "created_at": now,
+    }
+    db.nova_audits.append(
+        {
+            "audit_id": str(uuid4()),
+            "task_id": task_id,
+            "verdict": "counter",
+            "counter_proposal": "Do not build retry helper",
+        }
+    )
+
+    claimed = claim_next_approved_task(db)
+    assert claimed is not None
+
+    seen_models: list[str] = []
+
+    def _mock_koda(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_models.append(body["model"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": "Implemented bounded exponential backoff helper.",
+                                    "deliverable": {"module": "bot/retry.py"},
+                                    "key_points": ["Max 3 retries", "Jittered delay"],
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 40},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_koda)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            settings=_offline_settings(),
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        result = await execute_claimed_task(claimed, db, router)
+
+    assert seen_models == ["moonshotai/Kimi-K3"]
+    assert result.seat_id == "3"
+    assert result.persona_used == "Koda"
+    assert result.model_used == "moonshotai/Kimi-K3"
+    # Overridden task must execute the original user_prompt, not Nova's counter_proposal
+    assert result.effective_spec == original_prompt
+    assert result.summary_text == "Implemented bounded exponential backoff helper."
+    assert len(db.pod_executions) == 1
