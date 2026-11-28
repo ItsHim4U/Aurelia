@@ -157,6 +157,49 @@ class TelegramBridge:
             payload["parse_mode"] = parse_mode
         return self._post_bot_api("sendMessage", payload)
 
+    def edit_message_text(
+        self,
+        text: str,
+        *,
+        chat_id: str | int | None = None,
+        message_id: int,
+        reply_markup: dict[str, Any] | None = None,
+        parse_mode: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Edit an existing Telegram message's text/markup (no-op when disabled)."""
+        if not self.is_enabled:
+            return None
+        target_chat_id = str(chat_id or self.founder_chat_id).strip()
+        if not target_chat_id:
+            return None
+        payload: dict[str, Any] = {
+            "chat_id": target_chat_id,
+            "message_id": int(message_id),
+            "text": _truncate_telegram_text(text),
+        }
+        if reply_markup is not None:
+            payload["reply_markup"] = reply_markup
+        if parse_mode is not None:
+            payload["parse_mode"] = parse_mode
+        return self._post_bot_api("editMessageText", payload)
+
+    def send_nova_verdict_card(
+        self,
+        verdict: Any,
+        *,
+        chat_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Format and deliver a Nova/Atlas verdict card to Telegram."""
+        from bot.telegram_cards import format_nova_verdict_card
+
+        html_text, reply_markup = format_nova_verdict_card(verdict)
+        return self.send_message(
+            html_text,
+            chat_id=chat_id,
+            parse_mode="HTML",
+            reply_markup=reply_markup,
+        )
+
     def answer_callback_query(
         self,
         callback_query_id: str,
@@ -463,6 +506,21 @@ class TelegramBridge:
 
         chat_id_str = str(chat_id).strip()
         data = str(cq.get("data") or "").strip()
+
+        if data.startswith("nova:"):
+            from bot.nova_callbacks import handle_nova_callback
+
+            msg_id = message.get("message_id") if isinstance(message, Mapping) else None
+            orig_text = message.get("text") if isinstance(message, Mapping) else None
+            return handle_nova_callback(
+                data,
+                ledger=self.ledger,
+                chat_id=chat_id_str,
+                message_id=int(msg_id) if msg_id is not None else None,
+                original_text=str(orig_text) if orig_text is not None else None,
+                telegram_bridge=self,
+                callback_query_id=cq_id,
+            )
 
         if data.startswith("verdict:"):
             parts = data.split(":", 2)
@@ -1028,10 +1086,14 @@ class TelegramBridge:
         if cmd == "/standby_test":
             return self._handle_standby_test(chat_id)
 
+        if cmd == "/audit_pending":
+            return self._handle_audit_pending(chat_id)
+
         reply = (
             "Available commands:\n"
             "/status — IST time, spend, caps, freeze & active run\n"
             "/pending — List pending Board packets & activate latest\n"
+            "/audit_pending — Flush queued luna_tasks through Nova & send verdict cards\n"
             "/approve [run_id] [feedback] — Approve active or specified run\n"
             "/reject [run_id] <feedback> — Reject active or specified run\n"
             "/drill [topic] — Generate a Seat #2 DS/AI active-recall drill\n"
@@ -1244,6 +1306,67 @@ class TelegramBridge:
             "is_standby": True,
         }
 
+    def _handle_audit_pending(self, chat_id: str) -> dict[str, Any]:
+        now_ist = self._now_ist()
+        ist_date = now_ist.date()
+        daily_spend = self.ledger.get_daily_spend_ist(ist_date)
+        is_frozen = bool(
+            self.ledger.is_system_frozen()
+            or self.settings.system_frozen
+            or daily_spend >= self.settings.daily_hard_cap_usd
+        )
+        if is_frozen:
+            halt_reply = self._format_hard_cap_halt_message(chat_id)
+            self.send_message(halt_reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/audit_pending",
+                "reply": halt_reply,
+                "llm_invoked": False,
+            }
+
+        from bot.luna_fast_lane import _run_awaitable_sync
+        from core.nova_gate import process_queued_luna_tasks
+
+        db_pool = getattr(self.ledger, "_pool", None)
+        seat_router = getattr(self, "seat_router", None)
+        verdicts = _run_awaitable_sync(
+            process_queued_luna_tasks(
+                db_pool=db_pool,
+                ledger=self.ledger if db_pool is None else None,
+                seat_router=seat_router,
+                limit=10,
+            )
+        )
+        if not verdicts:
+            reply = "<b>🌙 Luna</b>\n• No queued tasks in <code>luna_tasks</code> to audit."
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/audit_pending",
+                "audited_count": 0,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        for verdict in verdicts:
+            self.send_nova_verdict_card(verdict, chat_id=chat_id)
+
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": "command:/audit_pending",
+            "audited_count": len(verdicts),
+            "verdicts": [v.audit_id or v.task_id for v in verdicts],
+            "reply": f"Audited {len(verdicts)} queued task(s) via Nova.",
+            "llm_invoked": True,
+        }
+
     def _handle_free_text(
         self,
         chat_id: str,
@@ -1285,7 +1408,13 @@ class TelegramBridge:
 
         db_pool = getattr(self.ledger, "_pool", None)
         nova_hook = (
-            (lambda row: dispatch_nova_background(row, db_pool=db_pool))
+            (
+                lambda row: dispatch_nova_background(
+                    row,
+                    db_pool=db_pool,
+                    on_verdict=lambda v: self.send_nova_verdict_card(v, chat_id=chat_id),
+                )
+            )
             if db_pool is not None
             else None
         )

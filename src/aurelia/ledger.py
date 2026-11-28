@@ -629,6 +629,29 @@ class LedgerRepository(Protocol):
 
     def get_luna_task_counts(self) -> dict[str, int]: ...
 
+    def list_open_luna_tasks(self, limit: int = 5) -> list[dict[str, Any]]: ...
+
+    def get_nova_audit(self, audit_id: str) -> dict[str, Any] | None: ...
+
+    def update_luna_task_status(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        user_prompt: str | None = None,
+        metadata_patch: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None: ...
+
+    def insert_founder_override(
+        self,
+        *,
+        task_id: str,
+        audit_id: str,
+        nova_verdict: str,
+        outcome_status: str = "pending",
+        notes: str | None = None,
+    ) -> dict[str, Any]: ...
+
     def append_luna_chat_log(
         self,
         chat_id: int | str,
@@ -722,6 +745,8 @@ class InMemoryLedgerRepository:
         self.backtest_runs: dict[int, BacktestRunRecord] = {}
         self._next_backtest_id: int = 1
         self.luna_tasks: list[dict[str, Any]] = []
+        self.nova_audits: list[dict[str, Any]] = []
+        self.founder_overrides: list[dict[str, Any]] = []
         self.luna_chat_logs: list[dict[str, Any]] = []
         self.luna_memories: dict[str, dict[str, Any]] = {}
         self._next_luna_memory_id: int = 1
@@ -1224,6 +1249,64 @@ class InMemoryLedgerRepository:
             counts[st] = counts.get(st, 0) + 1
             counts["total"] += 1
         return counts
+
+    def list_open_luna_tasks(self, limit: int = 5) -> list[dict[str, Any]]:
+        open_rows = [
+            dict(task)
+            for task in reversed(self.luna_tasks)
+            if str(task.get("status") or "").lower() not in {"done", "vetoed"}
+        ]
+        return open_rows[: max(1, int(limit))]
+
+    def get_nova_audit(self, audit_id: str) -> dict[str, Any] | None:
+        target = str(audit_id).strip()
+        for audit in self.nova_audits:
+            if str(audit.get("audit_id") or "") == target:
+                return dict(audit)
+        return None
+
+    def update_luna_task_status(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        user_prompt: str | None = None,
+        metadata_patch: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        target = str(task_id).strip()
+        for task in self.luna_tasks:
+            if str(task.get("task_id") or "") == target:
+                task["status"] = status
+                if user_prompt is not None:
+                    task["user_prompt"] = user_prompt
+                if metadata_patch:
+                    meta = dict(task.get("metadata") or {})
+                    meta.update(metadata_patch)
+                    task["metadata"] = meta
+                task["updated_at"] = datetime.now(UTC)
+                return dict(task)
+        return None
+
+    def insert_founder_override(
+        self,
+        *,
+        task_id: str,
+        audit_id: str,
+        nova_verdict: str,
+        outcome_status: str = "pending",
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "override_id": str(uuid4()),
+            "task_id": str(task_id),
+            "audit_id": str(audit_id),
+            "nova_verdict": nova_verdict,
+            "outcome_status": outcome_status,
+            "notes": notes,
+            "created_at": datetime.now(UTC),
+        }
+        self.founder_overrides.append(row)
+        return dict(row)
 
     def append_luna_chat_log(
         self,
@@ -2252,6 +2335,132 @@ class PostgresLedgerRepository:
             counts[st] = counts.get(st, 0) + cnt
             counts["total"] += cnt
         return counts
+
+    def list_open_luna_tasks(self, limit: int = 5) -> list[dict[str, Any]]:
+        sql = """
+            SELECT task_id, user_prompt, intent_lane, target_seat,
+                   status, metadata, created_at, updated_at
+            FROM luna_tasks
+            WHERE status NOT IN ('done', 'vetoed')
+            ORDER BY created_at DESC
+            LIMIT %s
+        """
+        rows = self._run_with_retry(
+            lambda conn: conn.execute(sql, (max(1, int(limit)),)).fetchall()
+        )
+        return [
+            {
+                "task_id": str(row[0]),
+                "user_prompt": str(row[1]),
+                "intent_lane": str(row[2]),
+                "target_seat": str(row[3]),
+                "status": str(row[4]),
+                "metadata": _coerce_json_dict(row[5]),
+                "created_at": row[6],
+                "updated_at": row[7],
+            }
+            for row in (rows or [])
+        ]
+
+    def get_nova_audit(self, audit_id: str) -> dict[str, Any] | None:
+        sql = """
+            SELECT audit_id, task_id, persona_used, model_used, is_standby,
+                   verdict, risk_flags, blunt_reason, counter_proposal,
+                   action_plan, latency_ms, cost_usd, created_at
+            FROM nova_audits
+            WHERE audit_id = %s
+        """
+        row = self._run_with_retry(lambda conn: conn.execute(sql, (audit_id,)).fetchone())
+        if not row:
+            return None
+        return {
+            "audit_id": str(row[0]),
+            "task_id": str(row[1]) if row[1] is not None else "",
+            "persona_used": str(row[2] or "Nova"),
+            "model_used": str(row[3] or ""),
+            "is_standby": bool(row[4]),
+            "verdict": str(row[5] or ""),
+            "risk_flags": list(row[6]) if isinstance(row[6], list) else [],
+            "blunt_reason": str(row[7] or ""),
+            "counter_proposal": str(row[8]) if row[8] is not None else None,
+            "action_plan": list(row[9]) if isinstance(row[9], list) else [],
+            "latency_ms": int(row[10] or 0),
+            "cost_usd": float(row[11] or 0.0),
+            "created_at": row[12],
+        }
+
+    def update_luna_task_status(
+        self,
+        task_id: str,
+        status: str,
+        *,
+        user_prompt: str | None = None,
+        metadata_patch: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        set_clauses = ["status = %s", "updated_at = NOW()"]
+        params: list[Any] = [status]
+        if user_prompt is not None:
+            set_clauses.append("user_prompt = %s")
+            params.append(user_prompt)
+        if metadata_patch:
+            set_clauses.append("metadata = COALESCE(metadata, '{}'::jsonb) || %s")
+            params.append(Jsonb(dict(metadata_patch)))
+        params.append(task_id)
+        sql = f"""
+            UPDATE luna_tasks
+            SET {", ".join(set_clauses)}
+            WHERE task_id = %s
+            RETURNING task_id, user_prompt, intent_lane, target_seat,
+                      status, metadata, created_at, updated_at
+        """
+        row = self._run_with_retry(lambda conn: conn.execute(sql, tuple(params)).fetchone())
+        if not row:
+            return None
+        return {
+            "task_id": str(row[0]),
+            "user_prompt": str(row[1]),
+            "intent_lane": str(row[2]),
+            "target_seat": str(row[3]),
+            "status": str(row[4]),
+            "metadata": _coerce_json_dict(row[5]),
+            "created_at": row[6],
+            "updated_at": row[7],
+        }
+
+    def insert_founder_override(
+        self,
+        *,
+        task_id: str,
+        audit_id: str,
+        nova_verdict: str,
+        outcome_status: str = "pending",
+        notes: str | None = None,
+    ) -> dict[str, Any]:
+        sql = """
+            INSERT INTO founder_overrides (task_id, audit_id, nova_verdict, outcome_status, notes)
+            VALUES (%s, %s, %s, %s, %s)
+            RETURNING override_id, task_id, audit_id, nova_verdict, outcome_status, notes, created_at
+        """
+        params = (task_id, audit_id, nova_verdict, outcome_status, notes)
+        row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
+        if not row:
+            return {
+                "override_id": "",
+                "task_id": task_id,
+                "audit_id": audit_id,
+                "nova_verdict": nova_verdict,
+                "outcome_status": outcome_status,
+                "notes": notes,
+            }
+        return {
+            "override_id": str(row[0]),
+            "task_id": str(row[1]),
+            "audit_id": str(row[2]),
+            "nova_verdict": str(row[3]),
+            "outcome_status": str(row[4]),
+            "notes": row[5],
+            "created_at": row[6],
+        }
 
     def append_luna_chat_log(
         self,

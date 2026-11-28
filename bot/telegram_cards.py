@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import html
 import re
-from typing import Any
+from typing import TYPE_CHECKING, Any, TypeAlias
 
 from core.seat_router import SeatResponse
+
+if TYPE_CHECKING:
+    from core.nova_gate import NovaVerdict
+
+InlineKeyboardMarkup: TypeAlias = dict[str, Any]
 
 _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 _MD_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")
@@ -84,3 +89,71 @@ def build_luna_card_keyboard(active_run_id: str | None = None) -> dict[str, Any]
             ]
         ]
     }
+
+
+def _single_line(text: str | None, *, max_len: int = 180) -> str:
+    collapsed = " ".join((text or "").split()).strip()
+    if len(collapsed) > max_len:
+        return collapsed[: max_len - 3] + "..."
+    return collapsed
+
+
+def format_nova_verdict_card(verdict: NovaVerdict) -> tuple[str, InlineKeyboardMarkup]:
+    """Format a compact 4-6 line HTML Nova verdict card with inline action buttons."""
+    if verdict.is_standby:
+        standby_label = (
+            verdict.badge.strip()
+            if verdict.badge
+            else f"[Standby: {verdict.persona_used or 'Atlas'}]"
+        )
+        header = f"<b>🌙 Luna → 🛠️ {html.escape(standby_label, quote=False)} Audit</b>"
+    else:
+        persona = verdict.persona_used.strip() if verdict.persona_used else "Nova"
+        header = f"<b>🌙 Luna → 🛠️ {html.escape(persona, quote=False)} Audit</b>"
+
+    audit_ref = str(verdict.audit_id or verdict.task_id or "unknown").strip()
+    body_lines: list[str] = []
+
+    if verdict.verdict == "greenlit":
+        steps = [s.strip() for s in (verdict.action_plan or []) if s and s.strip()][:4]
+        if not steps:
+            steps = [verdict.blunt_reason or "Ready to dispatch."]
+        for step in steps:
+            body_lines.append(f"• {html.escape(_single_line(step), quote=False)}")
+        keyboard: InlineKeyboardMarkup = {
+            "inline_keyboard": [
+                [
+                    {"text": "✅ Dispatch", "callback_data": f"nova:approve:{audit_ref}"},
+                    {"text": "⏭️ Cancel", "callback_data": f"nova:kill:{audit_ref}"},
+                ]
+            ]
+        }
+    else:
+        body_lines.append(f"🛑 <b>Verdict:</b> {html.escape(verdict.verdict.upper(), quote=False)}")
+        trap_text = _single_line(verdict.blunt_reason or "Flagged by Nova.")
+        body_lines.append(f"• <b>Trap:</b> {html.escape(trap_text, quote=False)}")
+        if verdict.counter_proposal:
+            counter_text = _single_line(verdict.counter_proposal)
+            body_lines.append(f"• <b>Counter:</b> {html.escape(counter_text, quote=False)}")
+
+        row_one: list[dict[str, str]] = [
+            {"text": "✅ Fair Point, Kill It", "callback_data": f"nova:kill:{audit_ref}"}
+        ]
+        if verdict.counter_proposal:
+            row_one.append(
+                {"text": "🔧 Run Lean Counter", "callback_data": f"nova:counter:{audit_ref}"}
+            )
+        keyboard = {
+            "inline_keyboard": [
+                row_one,
+                [{"text": "⚡ Override Nova", "callback_data": f"nova:override:{audit_ref}"}],
+            ]
+        }
+
+    persona_meta = (verdict.persona_used or ("Atlas" if verdict.is_standby else "Nova")).lower()
+    model_meta = html.escape((verdict.model_used or "unknown").strip(), quote=False)
+    footer = (
+        f"<code>{int(verdict.latency_ms)}ms | ${verdict.cost_usd:.4f} | "
+        f"{html.escape(persona_meta, quote=False)} | {model_meta}</code>"
+    )
+    return "\n".join([header, *body_lines, footer]), keyboard

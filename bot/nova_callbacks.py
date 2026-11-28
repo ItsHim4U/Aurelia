@@ -1,0 +1,145 @@
+"""Telegram inline callback handlers for Seat #1 (Nova/Atlas) verdict cards."""
+
+from __future__ import annotations
+
+import html
+from typing import Any
+
+from aurelia.ledger import LedgerRepository
+
+_FOOTER_LABELS: dict[str, str] = {
+    "kill": "❌ Killed by Founder",
+    "counter": "🔧 Lean Counter Approved",
+    "override": "⚡ Founder Override Logged",
+    "approve": "✅ Greenlit & Approved",
+}
+
+
+def update_card_footer(original_text: str | None, new_footer: str) -> str:
+    """Replace the latency/cost/model footer line (or append) with the action outcome."""
+    raw = (original_text or "").strip()
+    if not raw:
+        return new_footer
+
+    has_html = "<b>" in raw or "<code>" in raw
+    lines = raw.splitlines()
+    last = lines[-1].strip() if lines else ""
+    is_metrics_footer = "ms | $" in last or (last.startswith("<code>") and last.endswith("</code>"))
+    kept_lines = lines[:-1] if is_metrics_footer else lines
+
+    if not has_html:
+        kept_lines = [html.escape(line, quote=False) for line in kept_lines]
+
+    return "\n".join([*kept_lines, new_footer])
+
+
+def handle_nova_callback(
+    data: str,
+    *,
+    ledger: LedgerRepository,
+    chat_id: str | int,
+    message_id: int | None = None,
+    original_text: str | None = None,
+    telegram_bridge: Any | None = None,
+    callback_query_id: str = "",
+) -> dict[str, Any]:
+    """Process `nova:{kill|counter|override|approve}:{audit_id}` inline button presses."""
+    parts = (data or "").split(":", 2)
+    if len(parts) != 3 or parts[0] != "nova" or parts[1] not in _FOOTER_LABELS or not parts[2]:
+        if telegram_bridge is not None and callback_query_id:
+            telegram_bridge.answer_callback_query(callback_query_id, text="Unsupported Nova action.")
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "nova:unknown",
+            "llm_invoked": False,
+        }
+
+    action = parts[1]
+    audit_id = parts[2].strip()
+    audit_row = ledger.get_nova_audit(audit_id)
+    if audit_row is None:
+        if telegram_bridge is not None and callback_query_id:
+            telegram_bridge.answer_callback_query(
+                callback_query_id,
+                text=f"Audit {audit_id[:8]} not found.",
+            )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": f"nova:{action}",
+            "audit_id": audit_id,
+            "found": False,
+            "llm_invoked": False,
+        }
+
+    task_id = str(audit_row.get("task_id") or "")
+    nova_verdict = str(audit_row.get("verdict") or "")
+    counter_proposal = audit_row.get("counter_proposal")
+    footer_text = _FOOTER_LABELS[action]
+
+    if action == "kill":
+        new_status = "vetoed"
+        ledger.update_luna_task_status(task_id, new_status)
+    elif action == "counter":
+        new_status = "approved"
+        patch: dict[str, Any] = {
+            "approved_via": "nova_counter",
+            "audit_id": audit_id,
+        }
+        if counter_proposal:
+            patch["counter_proposal"] = str(counter_proposal)
+        ledger.update_luna_task_status(
+            task_id,
+            new_status,
+            user_prompt=str(counter_proposal) if counter_proposal else None,
+            metadata_patch=patch,
+        )
+    elif action == "override":
+        new_status = "overridden"
+        ledger.insert_founder_override(
+            task_id=task_id,
+            audit_id=audit_id,
+            nova_verdict=nova_verdict,
+            outcome_status="pending",
+            notes="Overridden via Telegram inline button",
+        )
+        ledger.update_luna_task_status(task_id, new_status)
+    else:  # approve
+        new_status = "approved"
+        ledger.update_luna_task_status(task_id, new_status)
+
+    updated_text = update_card_footer(original_text, footer_text)
+
+    if telegram_bridge is not None:
+        if callback_query_id:
+            telegram_bridge.answer_callback_query(callback_query_id, text=footer_text)
+        if message_id is not None and hasattr(telegram_bridge, "edit_message_text"):
+            telegram_bridge.edit_message_text(
+                updated_text,
+                chat_id=chat_id,
+                message_id=int(message_id),
+                parse_mode="HTML",
+                reply_markup={"inline_keyboard": []},
+            )
+        else:
+            telegram_bridge.send_message(
+                updated_text,
+                chat_id=chat_id,
+                parse_mode="HTML",
+            )
+
+    return {
+        "ok": True,
+        "authorized": True,
+        "update_type": "callback_query",
+        "action": f"nova:{action}",
+        "audit_id": audit_id,
+        "task_id": task_id,
+        "task_status": new_status,
+        "footer": footer_text,
+        "reply": updated_text,
+        "llm_invoked": False,
+    }

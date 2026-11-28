@@ -70,10 +70,11 @@ class _CountingRunnable:
 
 
 def test_classify_intent_and_target_seat_inference() -> None:
-    assert classify_intent("What is our spend and budget today?") == "status"
+    assert classify_intent("What is our spend and budget today?") == "chat"
     assert classify_intent("status") == "status"
-    assert classify_intent("How many tasks are in the queue?") == "status"
+    assert classify_intent("How many tasks are in the queue?") == "chat"
     assert classify_intent("seats health") == "status"
+    assert classify_intent("check queue") == "status"
 
     assert classify_intent("run xau backtest with 1:4") == "task_intake"
     assert classify_intent("fix the CI pipeline") == "task_intake"
@@ -175,7 +176,7 @@ def test_telegram_fast_lane_status_and_task_intake_zero_llm() -> None:
     status_res = bridge.handle_update(
         {
             "update_id": 2,
-            "message": {"message_id": 2, "chat": {"id": 555000111}, "text": "what is the status?"},
+            "message": {"message_id": 2, "chat": {"id": 555000111}, "text": "status"},
         }
     )
     assert status_res["intent"] == "status"

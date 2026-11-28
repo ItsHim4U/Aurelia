@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 import re
 import threading
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import uuid4
@@ -411,17 +412,26 @@ def dispatch_nova_background(
     db_pool: Any | None = None,
     ledger: Any | None = None,
     seat_router: SeatRouter | None = None,
+    on_verdict: Callable[[NovaVerdict], Any] | None = None,
 ) -> asyncio.Task[NovaVerdict] | threading.Thread:
     """Non-blocking background dispatch for a newly queued `task_intake` row."""
 
     async def _run() -> NovaVerdict:
         brief = build_nova_brief(task_row, db_pool)
-        return await evaluate_with_nova(
+        verdict = await evaluate_with_nova(
             brief,
             seat_router=seat_router,
             db_pool=db_pool,
             ledger=ledger,
         )
+        if on_verdict is not None:
+            try:
+                outcome = on_verdict(verdict)
+                if inspect.isawaitable(outcome):
+                    await outcome
+            except Exception:
+                logger.warning("Nova verdict delivery callback failed", exc_info=True)
+        return verdict
 
     try:
         loop = asyncio.get_running_loop()

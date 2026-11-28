@@ -28,6 +28,10 @@ from core.seat_router import SeatResponse, SeatRouter
 
 IntentKind = Literal["chat", "status", "task_intake"]
 
+_QUESTION_START_RE = re.compile(
+    r"^(why|what|how|explain|which)\b",
+    re.IGNORECASE,
+)
 _STATUS_INTENT_RE = re.compile(
     r"\b(spend|budget|status|tasks?|queue|seats?|health)\b",
     re.IGNORECASE,
@@ -83,6 +87,8 @@ def classify_intent(text: str) -> IntentKind:
     """Deterministic pre-LLM classifier: status | task_intake | chat."""
     cleaned = (text or "").strip()
     if not cleaned:
+        return "chat"
+    if _QUESTION_START_RE.match(cleaned) or cleaned.endswith("?"):
         return "chat"
     if _STATUS_INTENT_RE.search(cleaned):
         return "status"
@@ -355,6 +361,18 @@ def route_luna_message(
         if mem_lines:
             messages.append(
                 SystemMessage(content="Persisted Luna Memory:\n" + "\n".join(mem_lines))
+            )
+
+    if hasattr(ledger, "list_open_luna_tasks"):
+        open_tasks = ledger.list_open_luna_tasks(limit=5)
+        if open_tasks:
+            task_lines = [
+                f"- [{str(t.get('task_id') or '')[:8]}] status={t.get('status')} "
+                f"| seat={t.get('target_seat')} | prompt={t.get('user_prompt')}"
+                for t in open_tasks
+            ]
+            messages.append(
+                SystemMessage(content="Open Luna Tasks (luna_tasks):\n" + "\n".join(task_lines))
             )
 
     max_messages = min(12, max(1, int(active_settings.luna_max_history_turns)) * 2)
