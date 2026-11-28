@@ -653,6 +653,7 @@ def _invoke_telegram_sender(
     card_html: str,
     *,
     chat_id: str | None,
+    reply_markup: dict[str, Any] | None = None,
 ) -> Any:
     try:
         sig = inspect.signature(send_telegram_fn)
@@ -665,6 +666,8 @@ def _invoke_telegram_sender(
             kwargs["chat_id"] = chat_id
         if "parse_mode" in params or accepts_kwargs:
             kwargs["parse_mode"] = "HTML"
+        if reply_markup is not None and ("reply_markup" in params or accepts_kwargs):
+            kwargs["reply_markup"] = reply_markup
         result = send_telegram_fn(card_html, **kwargs)
     except (TypeError, ValueError):
         result = send_telegram_fn(card_html)
@@ -703,14 +706,21 @@ def run_pod_cycle(
         return None
 
     task_id = str(task_row.get("task_id") or "")
+    paper_candidate: dict[str, Any] | None = None
+    reply_markup: dict[str, Any] | None = None
     try:
         from bot.luna_fast_lane import _run_awaitable_sync
-        from bot.telegram_cards import format_pod_delivery_card
+        from bot.telegram_cards import build_pod_delivery_keyboard, format_pod_delivery_card
+        from core.paper_promotion import evaluate_and_register_paper_candidate
 
         execution, qa_verdict = _run_awaitable_sync(
             _execute_and_qa_async(task_row, db_pool, router)
         )
+        paper_candidate = evaluate_and_register_paper_candidate(
+            task_row, execution, qa_verdict, db_pool
+        )
         card_html = format_pod_delivery_card(task_row, execution, qa_verdict)
+        reply_markup = build_pod_delivery_keyboard(task_id, paper_candidate)
     except Exception as exc:
         logger.exception("Pod cycle failed for task %s: %s", task_id, exc)
         _mark_task_blocked(db_pool, task_id)
@@ -725,7 +735,12 @@ def run_pod_cycle(
     chat_id = _extract_telegram_chat_id(task_row)
     if send_telegram_fn is not None:
         try:
-            _invoke_telegram_sender(send_telegram_fn, card_html, chat_id=chat_id)
+            _invoke_telegram_sender(
+                send_telegram_fn,
+                card_html,
+                chat_id=chat_id,
+                reply_markup=reply_markup,
+            )
             delivered = True
         except Exception as exc:
             logger.warning("Telegram delivery failed for task %s: %s", task_id, exc)
@@ -736,6 +751,8 @@ def run_pod_cycle(
         "qa_id": qa_verdict.qa_id,
         "status": qa_verdict.task_status,
         "passed": qa_verdict.passed,
+        "paper_candidate": paper_candidate,
+        "reply_markup": reply_markup,
         "card_html": card_html,
         "delivered": delivered,
     }

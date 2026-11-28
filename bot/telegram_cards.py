@@ -256,3 +256,74 @@ def format_daily_governance_card(metrics: dict[str, Any]) -> str:
         f"⚡ <b>Overrides:</b> {overrides_validated} validated | {overrides_regressed} regressed",
     ]
     return "\n".join(lines)
+
+
+def build_pod_delivery_keyboard(
+    task_id: str,
+    paper_candidate: dict[str, Any] | None = None,
+) -> InlineKeyboardMarkup | None:
+    """Attach Paper-Sim (#6C) promotion button when a candidate is eligible."""
+    if not paper_candidate or paper_candidate.get("status") != "eligible":
+        return None
+    resolved_task_id = str(paper_candidate.get("task_id") or task_id or "").strip()
+    short_task_id = resolved_task_id[:8]
+    if not short_task_id:
+        return None
+    return {
+        "inline_keyboard": [
+            [
+                {
+                    "text": "📈 Promote to Paper-Sim (#6C)",
+                    "callback_data": f"promote:{short_task_id}",
+                }
+            ]
+        ]
+    }
+
+
+def format_paper_promotion_card(candidate: dict[str, Any]) -> str:
+    """Format a compact HTML Paper-Sim (#6C) promotion confirmation card."""
+    short_id = html.escape(str(candidate.get("task_id") or "")[:8] or "unknown", quote=False)
+    strategy = html.escape(
+        _single_line(str(candidate.get("strategy_name") or "XAU/USD Strategy"), max_len=100),
+        quote=False,
+    )
+    timeframe = html.escape(str(candidate.get("timeframe") or "15m"), quote=False)
+    metrics = candidate.get("metrics_json") or {}
+    trades = int(metrics.get("trade_count") or 0)
+    pf = float(metrics.get("profit_factor") or 0.0)
+    dd_pct = float(metrics.get("max_dd_pct") or 0.0)
+    status = html.escape(str(candidate.get("status") or "promoted").upper(), quote=False)
+    return "\n".join(
+        [
+            "<b>🌙 Luna → 📈 Paper-Sim (#6C)</b>",
+            f"✅ <b>Promoted:</b> <code>{short_id}</code> ({timeframe}) — <b>{status}</b>",
+            f"• <b>Strategy:</b> {strategy}",
+            f"• <b>Metrics:</b> {trades} trades | PF {pf:.2f} | MaxDD {dd_pct:.2f}%",
+        ]
+    )
+
+
+def format_paper_candidates_card(candidates: list[dict[str, Any]]) -> str:
+    """Format a compact HTML list of Paper-Sim (#6C) eligible/promoted candidates."""
+    if not candidates:
+        return (
+            "<b>🌙 Luna → 📈 Paper-Sim (#6C)</b>\n"
+            "• No eligible or promoted Paper-Sim candidates yet."
+        )
+
+    lines = ["<b>🌙 Luna → 📈 Paper-Sim (#6C) Candidates</b>"]
+    for cand in candidates[:10]:
+        short_id = html.escape(str(cand.get("task_id") or "")[:8] or "unknown", quote=False)
+        tf = html.escape(str(cand.get("timeframe") or "15m"), quote=False)
+        status = str(cand.get("status") or "eligible").lower()
+        icon = "🚀" if status == "promoted" else "🟡"
+        metrics = cand.get("metrics_json") or {}
+        trades = int(metrics.get("trade_count") or 0)
+        pf = float(metrics.get("profit_factor") or 0.0)
+        dd_pct = float(metrics.get("max_dd_pct") or 0.0)
+        lines.append(
+            f"{icon} <code>{short_id}</code> ({tf}) | {trades}t | PF {pf:.2f} | "
+            f"DD {dd_pct:.2f}% | <b>{html.escape(status.upper(), quote=False)}</b>"
+        )
+    return "\n".join(lines)

@@ -522,6 +522,22 @@ class TelegramBridge:
                 callback_query_id=cq_id,
             )
 
+        if data.startswith("promote:"):
+            from bot.nova_callbacks import handle_promote_callback
+
+            msg_id = message.get("message_id") if isinstance(message, Mapping) else None
+            orig_text = message.get("text") if isinstance(message, Mapping) else None
+            db_pool = getattr(self.ledger, "_pool", None)
+            return handle_promote_callback(
+                data,
+                db_pool=db_pool,
+                chat_id=chat_id_str,
+                message_id=int(msg_id) if msg_id is not None else None,
+                original_text=str(orig_text) if orig_text is not None else None,
+                telegram_bridge=self,
+                callback_query_id=cq_id,
+            )
+
         if data.startswith("verdict:"):
             parts = data.split(":", 2)
             if len(parts) == 3 and parts[1] in {"approve", "reject"} and parts[2]:
@@ -1095,12 +1111,20 @@ class TelegramBridge:
         if cmd == "/daily_report":
             return self._handle_daily_report(chat_id)
 
+        if cmd == "/promote":
+            return self._handle_promote_command(chat_id, text)
+
+        if cmd == "/paper_candidates":
+            return self._handle_paper_candidates_command(chat_id)
+
         reply = (
             "Available commands:\n"
             "/status — IST time, spend, caps, freeze & active run\n"
             "/pending — List pending Board packets & activate latest\n"
             "/audit_pending — Flush queued luna_tasks through Nova & send verdict cards\n"
             "/dispatch_pending — Execute next approved/overridden task via Pod & Blind QA\n"
+            "/promote <task_id> — Promote qualified XAU strategy to Paper-Sim (#6C)\n"
+            "/paper_candidates — List eligible & promoted Paper-Sim (#6C) strategies\n"
             "/daily_report — Generate & send Ledger-7 daily IST governance scorecard\n"
             "/approve [run_id] [feedback] — Approve active or specified run\n"
             "/reject [run_id] <feedback> — Reject active or specified run\n"
@@ -1422,11 +1446,13 @@ class TelegramBridge:
             *,
             chat_id: str | None = chat_id,
             parse_mode: str = "HTML",
+            reply_markup: dict[str, Any] | None = None,
         ) -> dict[str, Any] | None:
             return self.send_message(
                 text,
                 chat_id=chat_id,
                 parse_mode=parse_mode,
+                reply_markup=reply_markup,
             )
 
         result = run_pod_cycle(db_pool, seat_router, send_telegram_fn=_send_card)
@@ -1501,11 +1527,13 @@ class TelegramBridge:
             *,
             chat_id: str | None = chat_id,
             parse_mode: str = "HTML",
+            reply_markup: dict[str, Any] | None = None,
         ) -> dict[str, Any] | None:
             return self.send_message(
                 text,
                 chat_id=chat_id,
                 parse_mode=parse_mode,
+                reply_markup=reply_markup,
             )
 
         result = run_scheduled_daily_report(
@@ -1524,6 +1552,113 @@ class TelegramBridge:
             "ist_date": result.get("ist_date") if result else None,
             "report_id": result.get("report_id") if result else None,
             "reply": card_html,
+            "llm_invoked": False,
+        }
+
+    def _handle_promote_command(self, chat_id: str, text: str) -> dict[str, Any]:
+        from bot.telegram_cards import format_paper_promotion_card
+        from core.paper_promotion import promote_paper_candidate
+
+        parts = text.strip().split(maxsplit=1)
+        task_prefix = parts[1].strip() if len(parts) > 1 else ""
+        if not task_prefix:
+            reply = (
+                "<b>🌙 Luna → 📈 Paper-Sim (#6C)</b>\n"
+                "• Usage: <code>/promote &lt;task_id&gt;</code>"
+            )
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/promote",
+                "promoted": False,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        db_pool = getattr(self.ledger, "_pool", None)
+        if db_pool is None:
+            reply = (
+                "<b>🌙 Luna → 📈 Paper-Sim (#6C)</b>\n"
+                "• No database pool configured for Paper-Sim promotion."
+            )
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/promote",
+                "promoted": False,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        candidate = promote_paper_candidate(task_prefix, db_pool)
+        if candidate is None:
+            import html as _html
+
+            safe_prefix = _html.escape(task_prefix[:8], quote=False)
+            reply = (
+                "<b>🌙 Luna → 📈 Paper-Sim (#6C)</b>\n"
+                f"• No eligible Paper-Sim candidate found for <code>{safe_prefix}</code>."
+            )
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/promote",
+                "promoted": False,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        reply = format_paper_promotion_card(candidate)
+        self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": "command:/promote",
+            "promoted": True,
+            "task_id": candidate["task_id"],
+            "status": candidate["status"],
+            "reply": reply,
+            "llm_invoked": False,
+        }
+
+    def _handle_paper_candidates_command(self, chat_id: str) -> dict[str, Any]:
+        from bot.telegram_cards import format_paper_candidates_card
+        from core.paper_promotion import list_paper_candidates
+
+        db_pool = getattr(self.ledger, "_pool", None)
+        if db_pool is None:
+            reply = (
+                "<b>🌙 Luna → 📈 Paper-Sim (#6C)</b>\n"
+                "• No database pool configured for Paper-Sim candidates."
+            )
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/paper_candidates",
+                "count": 0,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        candidates = list_paper_candidates(db_pool, limit=10)
+        reply = format_paper_candidates_card(candidates)
+        self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": "command:/paper_candidates",
+            "count": len(candidates),
+            "reply": reply,
             "llm_invoked": False,
         }
 

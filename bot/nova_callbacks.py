@@ -143,3 +143,87 @@ def handle_nova_callback(
         "reply": updated_text,
         "llm_invoked": False,
     }
+
+
+def handle_promote_callback(
+    data: str,
+    *,
+    db_pool: Any,
+    chat_id: str | int,
+    message_id: int | None = None,
+    original_text: str | None = None,
+    telegram_bridge: Any | None = None,
+    callback_query_id: str = "",
+) -> dict[str, Any]:
+    """Process `promote:<task_id>` inline button presses for Paper-Sim (#6C)."""
+    from bot.telegram_cards import format_paper_promotion_card
+    from core.paper_promotion import promote_paper_candidate
+
+    parts = (data or "").split(":", 1)
+    task_prefix = parts[1].strip() if len(parts) == 2 else ""
+    if parts[0] != "promote" or not task_prefix:
+        if telegram_bridge is not None and callback_query_id:
+            telegram_bridge.answer_callback_query(
+                callback_query_id, text="Invalid Paper-Sim promotion payload."
+            )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "promote:invalid",
+            "found": False,
+            "llm_invoked": False,
+        }
+
+    candidate = promote_paper_candidate(task_prefix, db_pool)
+    if candidate is None:
+        if telegram_bridge is not None and callback_query_id:
+            telegram_bridge.answer_callback_query(
+                callback_query_id, text=f"Candidate {task_prefix[:8]} not found."
+            )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "promote",
+            "task_id_prefix": task_prefix,
+            "found": False,
+            "llm_invoked": False,
+        }
+
+    confirmation_html = format_paper_promotion_card(candidate)
+    if telegram_bridge is not None:
+        if callback_query_id:
+            telegram_bridge.answer_callback_query(
+                callback_query_id, text="Promoted to Paper-Sim (#6C)"
+            )
+        if (
+            message_id is not None
+            and hasattr(telegram_bridge, "edit_message_text")
+            and original_text
+        ):
+            updated_card = update_card_footer(original_text, "📈 Promoted to Paper-Sim (#6C)")
+            telegram_bridge.edit_message_text(
+                updated_card,
+                chat_id=chat_id,
+                message_id=int(message_id),
+                parse_mode="HTML",
+                reply_markup={"inline_keyboard": []},
+            )
+        telegram_bridge.send_message(
+            confirmation_html,
+            chat_id=chat_id,
+            parse_mode="HTML",
+        )
+
+    return {
+        "ok": True,
+        "authorized": True,
+        "update_type": "callback_query",
+        "action": "promote",
+        "task_id": candidate["task_id"],
+        "status": candidate["status"],
+        "found": True,
+        "reply": confirmation_html,
+        "llm_invoked": False,
+    }
