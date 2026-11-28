@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Any, TypeAlias
 from core.seat_router import SeatResponse
 
 if TYPE_CHECKING:
+    from core.blind_qa import QaVerdict
     from core.nova_gate import NovaVerdict
+    from core.pod_dispatcher import PodExecutionResult
 
 InlineKeyboardMarkup: TypeAlias = dict[str, Any]
 
@@ -157,3 +159,70 @@ def format_nova_verdict_card(verdict: NovaVerdict) -> tuple[str, InlineKeyboardM
         f"{html.escape(persona_meta, quote=False)} | {model_meta}</code>"
     )
     return "\n".join([header, *body_lines, footer]), keyboard
+
+
+def _split_arrow_items(raw: str | None) -> list[str]:
+    if not raw:
+        return []
+    normalized = raw.replace("→", "->")
+    return [part.strip() for part in normalized.split("->") if part.strip()]
+
+
+def format_pod_delivery_card(
+    task_row: dict[str, Any],
+    execution: PodExecutionResult,
+    qa_verdict: QaVerdict,
+) -> str:
+    """Format a compact 5-7 line HTML Pod Delivery card with True Identity attribution."""
+    del task_row  # Reserved for future task metadata; attribution comes from execution & QA.
+    seats = _split_arrow_items(execution.persona_used) or ["Pod"]
+    qa_persona = (qa_verdict.qa_persona or "Veritas").strip()
+    seats.append(qa_persona)
+    has_red_team = bool((qa_verdict.red_team_notes or "").strip())
+    if has_red_team:
+        seats.append("Red-Team")
+    seat_chain = " → ".join(seats)
+    header = f"<b>🌙 Luna → 📦 Pod Delivery ({html.escape(seat_chain, quote=False)})</b>"
+
+    qa_icon = "✅" if qa_verdict.passed else "⚠️"
+    qa_label = "PASSED" if qa_verdict.passed else "FLAGGED"
+    lines: list[str] = [
+        header,
+        f"{qa_icon} <b>QA:</b> {qa_label} ({html.escape(qa_persona, quote=False)})",
+    ]
+
+    max_summary_lines = 2 if has_red_team else 3
+    if not qa_verdict.passed and qa_verdict.defects:
+        for defect in qa_verdict.defects[:max_summary_lines]:
+            detail = _single_line(
+                str(defect.get("detail") or defect.get("code") or "QA defect flagged."),
+                max_len=160,
+            )
+            lines.append(f"• {html.escape(detail, quote=False)}")
+    else:
+        summary_block = sanitize_html_body(
+            execution.summary_text,
+            max_lines=max_summary_lines,
+        )
+        lines.extend(summary_block.splitlines()[:max_summary_lines])
+
+    if has_red_team:
+        rt_text = _single_line(qa_verdict.red_team_notes, max_len=200)
+        lines.append(
+            f"🛡️ <b>Red-Team (Grok 4.5):</b> {html.escape(rt_text, quote=False)}"
+        )
+
+    total_ms = int(execution.latency_ms or 0) + int(qa_verdict.latency_ms or 0)
+    total_cost = float(execution.cost_usd or 0.0) + float(qa_verdict.cost_usd or 0.0)
+    models = _split_arrow_items(execution.model_used)
+    if qa_verdict.qa_model:
+        models.append(qa_verdict.qa_model.strip())
+    if has_red_team:
+        models.append("xai/grok-4.5")
+    models_used = " → ".join(models) if models else "unknown"
+    footer = (
+        f"<code>{total_ms}ms | ${total_cost:.4f} | "
+        f"{html.escape(models_used, quote=False)}</code>"
+    )
+    lines.append(footer)
+    return "\n".join(lines)

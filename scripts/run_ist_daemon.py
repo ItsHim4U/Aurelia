@@ -170,6 +170,7 @@ def run_daemon_tick(
     completed_slots: set[tuple[str, str]],
     poll_timeout: int = 25,
     nova_worker_hook: Callable[[], Any] | None = None,
+    pod_worker_hook: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one IST schedule evaluation + Telegram poll tick."""
     ist_date_str = now_ist.date().isoformat()
@@ -204,10 +205,17 @@ def run_daemon_tick(
             nova_worker_hook()
         except Exception as exc:  # pragma: no cover - defensive background sweep
             logger.warning("Nova background worker hook failed: %s", exc)
+    pod_cycle_result: Any = None
+    if pod_worker_hook is not None:
+        try:
+            pod_cycle_result = pod_worker_hook()
+        except Exception as exc:  # pragma: no cover - defensive background sweep
+            logger.warning("Pod background worker hook failed: %s", exc)
     return {
         "ist_date": ist_date_str,
         "executed_jobs": executed_jobs,
         "polled_updates": len(poll_results),
+        "pod_cycle": pod_cycle_result,
     }
 
 
@@ -243,6 +251,39 @@ def run_daemon(
         tick_summaries: list[dict[str, Any]] = []
         iteration = 0
 
+        db_pool = getattr(active_ledger, "_pool", None)
+        nova_worker_hook: Callable[[], Any] | None = None
+        pod_worker_hook: Callable[[], Any] | None = None
+        if db_pool is not None:
+            from bot.luna_fast_lane import _run_awaitable_sync
+            from core.nova_gate import process_queued_luna_tasks
+            from core.pod_dispatcher import run_pod_cycle
+            from core.seat_router import SeatRouter
+
+            pod_seat_router = SeatRouter(db_pool=db_pool, settings=active_settings)
+
+            def _run_nova_sweep() -> Any:
+                verdicts = _run_awaitable_sync(
+                    process_queued_luna_tasks(
+                        db_pool=db_pool,
+                        seat_router=pod_seat_router,
+                        limit=10,
+                    )
+                )
+                for verdict in verdicts:
+                    active_bridge.send_nova_verdict_card(verdict)
+                return verdicts
+
+            def _run_pod_sweep() -> Any:
+                return run_pod_cycle(
+                    db_pool,
+                    pod_seat_router,
+                    send_telegram_fn=active_bridge.send_message,
+                )
+
+            nova_worker_hook = _run_nova_sweep
+            pod_worker_hook = _run_pod_sweep
+
         try:
             while max_iterations is None or iteration < max_iterations:
                 iteration += 1
@@ -259,6 +300,8 @@ def run_daemon(
                     now_ist=current,
                     completed_slots=completed_slots,
                     poll_timeout=poll_timeout,
+                    nova_worker_hook=nova_worker_hook,
+                    pod_worker_hook=pod_worker_hook,
                 )
                 tick_summaries.append(tick_result)
 

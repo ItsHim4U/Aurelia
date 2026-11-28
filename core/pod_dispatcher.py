@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import re
@@ -537,3 +538,106 @@ async def execute_claimed_task(
         cost_usd=draft.cost_usd,
         ready_for_blind_qa=True,
     )
+
+
+def _mark_task_blocked(db_pool: Any, task_id: str) -> None:
+    """Best-effort update marking a failed pod task as `blocked`."""
+    if not task_id or db_pool is None:
+        return
+    try:
+        with db_pool.connection() as conn:
+            conn.execute(
+                "UPDATE luna_tasks SET status = %s, updated_at = NOW() WHERE task_id = %s",
+                ("blocked", task_id),
+            )
+    except Exception:
+        logger.exception("Failed to mark task %s as blocked in PostgreSQL.", task_id)
+
+
+def _extract_telegram_chat_id(task_row: Mapping[str, Any]) -> str | None:
+    raw_meta = task_row.get("metadata")
+    meta = dict(raw_meta) if isinstance(raw_meta, Mapping) else {}
+    raw_chat = (
+        task_row.get("telegram_chat_id")
+        or meta.get("telegram_chat_id")
+        or meta.get("chat_id")
+    )
+    chat_str = str(raw_chat).strip() if raw_chat is not None else ""
+    return chat_str or None
+
+
+def _invoke_telegram_sender(
+    send_telegram_fn: Any,
+    card_html: str,
+    *,
+    chat_id: str | None,
+) -> Any:
+    try:
+        sig = inspect.signature(send_telegram_fn)
+        params = sig.parameters
+        accepts_kwargs = any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+        kwargs: dict[str, Any] = {}
+        if chat_id and ("chat_id" in params or accepts_kwargs):
+            kwargs["chat_id"] = chat_id
+        if "parse_mode" in params or accepts_kwargs:
+            kwargs["parse_mode"] = "HTML"
+        result = send_telegram_fn(card_html, **kwargs)
+    except (TypeError, ValueError):
+        result = send_telegram_fn(card_html)
+
+    if inspect.isawaitable(result):
+        from bot.luna_fast_lane import _run_awaitable_sync
+
+        return _run_awaitable_sync(result)
+    return result
+
+
+def run_pod_cycle(
+    db_pool: Any,
+    router: SeatRouter,
+    send_telegram_fn: Any = None,
+) -> dict[str, Any] | None:
+    """Claim one approved/overridden task, execute it, run Blind QA, and deliver to Telegram."""
+    task_row = claim_next_approved_task(db_pool)
+    if task_row is None:
+        return None
+
+    task_id = str(task_row.get("task_id") or "")
+    try:
+        from bot.luna_fast_lane import _run_awaitable_sync
+        from bot.telegram_cards import format_pod_delivery_card
+        from core.blind_qa import run_blind_qa
+
+        execution = _run_awaitable_sync(execute_claimed_task(task_row, db_pool, router))
+        qa_verdict = _run_awaitable_sync(run_blind_qa(execution, db_pool, router))
+        card_html = format_pod_delivery_card(task_row, execution, qa_verdict)
+    except Exception as exc:
+        logger.exception("Pod cycle failed for task %s: %s", task_id, exc)
+        _mark_task_blocked(db_pool, task_id)
+        return {
+            "task_id": task_id,
+            "status": "blocked",
+            "error": str(exc),
+            "delivered": False,
+        }
+
+    delivered = False
+    chat_id = _extract_telegram_chat_id(task_row)
+    if send_telegram_fn is not None:
+        try:
+            _invoke_telegram_sender(send_telegram_fn, card_html, chat_id=chat_id)
+            delivered = True
+        except Exception as exc:
+            logger.warning("Telegram delivery failed for task %s: %s", task_id, exc)
+
+    return {
+        "task_id": task_id,
+        "execution_id": execution.execution_id,
+        "qa_id": qa_verdict.qa_id,
+        "status": qa_verdict.task_status,
+        "passed": qa_verdict.passed,
+        "card_html": card_html,
+        "delivered": delivered,
+    }

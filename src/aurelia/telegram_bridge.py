@@ -1089,11 +1089,15 @@ class TelegramBridge:
         if cmd == "/audit_pending":
             return self._handle_audit_pending(chat_id)
 
+        if cmd == "/dispatch_pending":
+            return self._handle_dispatch_pending(chat_id)
+
         reply = (
             "Available commands:\n"
             "/status — IST time, spend, caps, freeze & active run\n"
             "/pending — List pending Board packets & activate latest\n"
             "/audit_pending — Flush queued luna_tasks through Nova & send verdict cards\n"
+            "/dispatch_pending — Execute next approved/overridden task via Pod & Blind QA\n"
             "/approve [run_id] [feedback] — Approve active or specified run\n"
             "/reject [run_id] <feedback> — Reject active or specified run\n"
             "/drill [topic] — Generate a Seat #2 DS/AI active-recall drill\n"
@@ -1364,6 +1368,110 @@ class TelegramBridge:
             "audited_count": len(verdicts),
             "verdicts": [v.audit_id or v.task_id for v in verdicts],
             "reply": f"Audited {len(verdicts)} queued task(s) via Nova.",
+            "llm_invoked": True,
+        }
+
+    def _handle_dispatch_pending(self, chat_id: str) -> dict[str, Any]:
+        now_ist = self._now_ist()
+        ist_date = now_ist.date()
+        daily_spend = self.ledger.get_daily_spend_ist(ist_date)
+        is_frozen = bool(
+            self.ledger.is_system_frozen()
+            or self.settings.system_frozen
+            or daily_spend >= self.settings.daily_hard_cap_usd
+        )
+        if is_frozen:
+            halt_reply = self._format_hard_cap_halt_message(chat_id)
+            self.send_message(halt_reply, chat_id=chat_id)
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/dispatch_pending",
+                "reply": halt_reply,
+                "llm_invoked": False,
+            }
+
+        db_pool = getattr(self.ledger, "_pool", None)
+        if db_pool is None:
+            reply = "<b>🌙 Luna</b>\n• No database pool configured for pod dispatch."
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/dispatch_pending",
+                "dispatched": False,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        from core.pod_dispatcher import run_pod_cycle
+        from core.seat_router import SeatRouter
+
+        seat_router = getattr(self, "seat_router", None)
+        if seat_router is None:
+            seat_router = SeatRouter(db_pool=db_pool, settings=self.settings)
+
+        def _send_card(
+            text: str,
+            *,
+            chat_id: str | None = chat_id,
+            parse_mode: str = "HTML",
+        ) -> dict[str, Any] | None:
+            return self.send_message(
+                text,
+                chat_id=chat_id,
+                parse_mode=parse_mode,
+            )
+
+        result = run_pod_cycle(db_pool, seat_router, send_telegram_fn=_send_card)
+        if result is None:
+            reply = (
+                "<b>🌙 Luna</b>\n"
+                "• No <code>approved</code> or <code>overridden</code> tasks waiting "
+                "in <code>luna_tasks</code>."
+            )
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/dispatch_pending",
+                "dispatched": False,
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        if result.get("status") == "blocked" and "error" in result:
+            short_id = str(result.get("task_id") or "")[:8] or "unknown"
+            reply = (
+                f"<b>🌙 Luna</b>\n"
+                f"• Pod cycle failed for task <code>{short_id}</code>; marked <code>blocked</code>."
+            )
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/dispatch_pending",
+                "dispatched": False,
+                "task_id": result.get("task_id"),
+                "status": "blocked",
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": "command:/dispatch_pending",
+            "dispatched": True,
+            "task_id": result.get("task_id"),
+            "status": result.get("status"),
+            "passed": result.get("passed"),
+            "reply": result.get("card_html", ""),
             "llm_invoked": True,
         }
 
