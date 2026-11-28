@@ -337,10 +337,13 @@ def test_format_pod_delivery_card_passed_and_flagged() -> None:
     )
     flagged_card = format_pod_delivery_card(task_row, execution, qa_fail)
     flagged_lines = flagged_card.splitlines()
-    assert 4 <= len(flagged_lines) <= 7
+    assert 5 <= len(flagged_lines) <= 7
     assert "<b>🌙 Luna → 📦 Pod Delivery (Quant → Engine-5 → Veritas)</b>" in flagged_lines[0]
+    assert "✅" not in flagged_card
     assert "⚠️ <b>QA:</b> FLAGGED (Veritas)" in flagged_lines[1]
-    assert "&lt; 100 trades" in flagged_card
+    assert "150 trades executed" in flagged_card
+    assert "Profit Factor 1.45" in flagged_card
+    assert "⚠️ <b>QA Defect:</b> &lt; 100 trades" in flagged_card
     assert "Red-Team" not in flagged_card
 
 
@@ -591,7 +594,10 @@ def test_run_pod_cycle_engine5_max_tokens_chat_id_fallback_and_back_to_back_loop
     assert r1 is not None and r1["status"] == "done"
     assert r2 is not None and r2["status"] == "done"
     assert router._http_client is None  # closed cleanly after each cycle
+    assert ("deepseek/deepseek-v4-pro", 1000) in captured_models
     assert ("deepseek/deepseek-v4-flash", 700) in captured_models
+    assert ("google/gemini-3.8-flash", 1600) in captured_models
+    assert ("xai/grok-4.5", 1000) in captured_models
     assert {c for _, c in sent} == {"999888777", "555000111"}
 
     from core.pod_dispatcher import _extract_telegram_chat_id

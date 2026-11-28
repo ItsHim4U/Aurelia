@@ -191,20 +191,21 @@ def format_pod_delivery_card(
         f"{qa_icon} <b>QA:</b> {qa_label} ({html.escape(qa_persona, quote=False)})",
     ]
 
-    max_summary_lines = 2 if has_red_team else 3
-    if not qa_verdict.passed and qa_verdict.defects:
-        for defect in qa_verdict.defects[:max_summary_lines]:
+    has_defects = not qa_verdict.passed and bool(qa_verdict.defects)
+    max_summary_lines = 2 if (has_red_team or has_defects) else 3
+    summary_block = sanitize_html_body(
+        execution.summary_text,
+        max_lines=max_summary_lines,
+    )
+    lines.extend(summary_block.splitlines()[:max_summary_lines])
+
+    if has_defects:
+        for defect in qa_verdict.defects[:2]:
             detail = _single_line(
                 str(defect.get("detail") or defect.get("code") or "QA defect flagged."),
-                max_len=160,
+                max_len=140,
             )
-            lines.append(f"• {html.escape(detail, quote=False)}")
-    else:
-        summary_block = sanitize_html_body(
-            execution.summary_text,
-            max_lines=max_summary_lines,
-        )
-        lines.extend(summary_block.splitlines()[:max_summary_lines])
+            lines.append(f"⚠️ <b>QA Defect:</b> {html.escape(detail, quote=False)}")
 
     if has_red_team:
         rt_text = _single_line(qa_verdict.red_team_notes, max_len=200)

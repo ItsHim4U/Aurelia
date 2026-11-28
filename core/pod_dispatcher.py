@@ -275,7 +275,7 @@ async def _execute_quant_pipeline(
     seat4_resp: SeatResponse = await router.invoke_seat(
         QUANT_SEAT_ID,
         quant_messages,
-        max_tokens=600,
+        max_tokens=1000,
     )
 
     try:

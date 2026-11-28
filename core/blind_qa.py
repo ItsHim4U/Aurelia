@@ -78,7 +78,8 @@ Respond ONLY with a single valid JSON object (no markdown, no prose):
     }
   ]
 }
-If `passed` is true, `defects` should be `[]` (or only non-blocking warnings)."""
+If `passed` is true, `defects` should be `[]` (or only non-blocking warnings).
+Return at most 3 defects, each with `detail` (reason) under 120 characters."""
 
 RED_TEAM_SYSTEM_PROMPT = """You are Seat #6B (Temp Red-Team, Adversarial Auditor) for Aurelia.
 Attack this passing XAU/USD strategy for regime fragility. Focus specifically on:
@@ -334,7 +335,7 @@ async def run_blind_qa(
     veritas_resp: SeatResponse = await router.invoke_seat(
         VERITAS_SEAT_ID,
         veritas_messages,
-        max_tokens=700,
+        max_tokens=1600,
     )
 
     try:
@@ -381,7 +382,7 @@ async def run_blind_qa(
         red_team_resp: SeatResponse = await router.invoke_seat(
             RED_TEAM_SEAT_ID,
             red_team_messages,
-            max_tokens=500,
+            max_tokens=1000,
         )
         red_team_notes = (red_team_resp.text or "").strip() or None
         total_latency_ms += int(red_team_resp.latency_ms)
