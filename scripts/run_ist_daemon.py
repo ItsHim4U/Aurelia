@@ -169,6 +169,7 @@ def run_daemon_tick(
     now_ist: datetime,
     completed_slots: set[tuple[str, str]],
     poll_timeout: int = 25,
+    nova_worker_hook: Callable[[], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one IST schedule evaluation + Telegram poll tick."""
     ist_date_str = now_ist.date().isoformat()
@@ -198,6 +199,11 @@ def run_daemon_tick(
         executed_jobs.append(rollup_type)
 
     poll_results = bridge.poll_once(timeout=poll_timeout)
+    if nova_worker_hook is not None:
+        try:
+            nova_worker_hook()
+        except Exception as exc:  # pragma: no cover - defensive background sweep
+            logger.warning("Nova background worker hook failed: %s", exc)
     return {
         "ist_date": ist_date_str,
         "executed_jobs": executed_jobs,

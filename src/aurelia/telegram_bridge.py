@@ -1281,6 +1281,14 @@ class TelegramBridge:
                 session = self._set_active_run_id(chat_id, active_run_id)
 
         from bot.luna_fast_lane import route_luna_message
+        from core.nova_gate import dispatch_nova_background
+
+        db_pool = getattr(self.ledger, "_pool", None)
+        nova_hook = (
+            (lambda row: dispatch_nova_background(row, db_pool=db_pool))
+            if db_pool is not None
+            else None
+        )
 
         live_context = self._build_live_context(chat_id, active_run_id)
         try:
@@ -1293,6 +1301,7 @@ class TelegramBridge:
                 live_context=live_context,
                 reply_to_text=reply_to_text,
                 active_run_id=active_run_id,
+                nova_dispatch_hook=nova_hook,
             )
         except SpendGateBlockedError:
             halt_reply = self._format_hard_cap_halt_message(chat_id)

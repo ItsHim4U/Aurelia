@@ -23,6 +23,8 @@ DEFAULT_MAX_TOKENS = 256
 _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-5.6-luna": (0.10, 0.50),
     "gpt-6-luna": (0.10, 0.50),
+    "qwen-3.8-max-prime": (0.60, 1.80),
+    "deepseek-v4-pro": (0.66, 1.98),
     "deepseek-v4-flash": (0.15, 0.50),
     "z-ai/glm-5.3-flash": (0.15, 0.50),
     "glm-5.3-flash": (0.15, 0.50),
@@ -193,16 +195,20 @@ class SeatRouter:
                 val = await val  # type: ignore[misc]
             return float(val or 0.0)
 
-        if self.db_pool is not None and seat_id == "+1":
-            sql = """
+        if self.db_pool is not None and seat_id in {"+1", "1"}:
+            table_name = "luna_chat_log" if seat_id == "+1" else "nova_audits"
+            sql = f"""
                 SELECT COALESCE(SUM(cost_usd), 0)
-                FROM luna_chat_log
+                FROM {table_name}
                 WHERE (created_at AT TIME ZONE 'Asia/Kolkata')::date
                     = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
             """
             with self.db_pool.connection() as conn:
                 row = conn.execute(sql).fetchone()
-            return float(row[0] or 0.0) if row else 0.0
+            if not row:
+                return 0.0
+            val = next(iter(row.values())) if isinstance(row, Mapping) else row[0]
+            return float(val or 0.0)
 
         return 0.0
 
@@ -268,11 +274,12 @@ class SeatRouter:
         seat = await self.get_seat_config(seat_id)
         use_standby = bool(force_standby)
 
-        if not use_standby and seat_id == "+1":
+        if not use_standby and seat_id in {"+1", "1"}:
             daily_spend = await self.get_today_seat_spend(seat_id)
             if daily_spend >= seat.daily_cap_usd:
                 logger.info(
-                    "Seat +1 daily cap reached ($%.4f >= $%.4f); routing to standby %s.",
+                    "Seat %s daily cap reached ($%.4f >= $%.4f); routing to standby %s.",
+                    seat_id,
                     daily_spend,
                     seat.daily_cap_usd,
                     seat.standby_name,

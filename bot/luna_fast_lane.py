@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 import re
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -164,6 +165,7 @@ def _handle_task_intake(
     text: str,
     ledger: LedgerRepository,
     settings: Settings,
+    nova_dispatch_hook: Callable[[dict[str, Any]], Any] | None = None,
 ) -> FastLaneResult:
     start = time.perf_counter()
     ist_tz = ZoneInfo(settings.ist_timezone) if settings.ist_timezone else IST_TZ
@@ -176,6 +178,11 @@ def _handle_task_intake(
         status="queued",
         metadata={"source": "telegram_fast_lane", "chat_id": chat_id, "ist_date": ist_date_str},
     )
+    if nova_dispatch_hook is not None:
+        try:
+            nova_dispatch_hook(task_row)
+        except Exception as exc:  # pragma: no cover - defensive non-blocking hook
+            logging.getLogger(__name__).warning("Non-blocking Nova dispatch hook failed: %s", exc)
     task_id = str(task_row.get("task_id") or "")
     snippet = text.strip()
     if len(snippet) > 72:
@@ -301,6 +308,7 @@ def route_luna_message(
     live_context: str | None = None,
     reply_to_text: str | None = None,
     active_run_id: str | None = None,
+    nova_dispatch_hook: Callable[[dict[str, Any]], Any] | None = None,
 ) -> FastLaneResult:
     """Route a free-text Telegram message through Luna's < 1.5s Fast-Lane Router."""
     active_settings = settings or get_settings()
@@ -319,6 +327,7 @@ def route_luna_message(
             text=text,
             ledger=ledger,
             settings=active_settings,
+            nova_dispatch_hook=nova_dispatch_hook,
         )
 
     # Chat / memory recall path
