@@ -10,6 +10,9 @@ import pytest
 from core.seat_router import SeatRouter
 
 MIGRATION_PATH = Path(__file__).resolve().parents[1] / "migrations" / "002_phase2_nova_veto.sql"
+MIGRATION_003_PATH = (
+    Path(__file__).resolve().parents[1] / "migrations" / "003_exact_provider_slugs.sql"
+)
 
 EXPECTED_PHASE2_SEATS: dict[
     str, tuple[str, str, str, str, str | None, str | None, str | None, str]
@@ -20,7 +23,7 @@ EXPECTED_PHASE2_SEATS: dict[
         "Luna",
         "gpt-6-luna",
         "Pixie",
-        "deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash",
         "[Standby: Pixie]",
         "0.2500",
     ),
@@ -28,9 +31,9 @@ EXPECTED_PHASE2_SEATS: dict[
         "Principal Engineer",
         "architecture",
         "Nova",
-        "qwen-3.8-max-prime",
+        "Qwen/Qwen3.8-Max-Prime",
         "Atlas",
-        "deepseek-v4-pro",
+        "deepseek/deepseek-v4-pro",
         "[Standby: Atlas]",
         "0.5000",
     ),
@@ -38,9 +41,9 @@ EXPECTED_PHASE2_SEATS: dict[
         "Career & DS/AI Coach",
         "career",
         "Sage",
-        "deepseek-v4-pro",
+        "deepseek/deepseek-v4-pro",
         "Echo",
-        "qwen-3.8-max",
+        "Qwen/Qwen3.8-Max",
         "[Standby: Echo]",
         "0.4000",
     ),
@@ -48,9 +51,9 @@ EXPECTED_PHASE2_SEATS: dict[
         "Software Engineer",
         "engineering",
         "Koda",
-        "kimi-k3",
+        "moonshotai/Kimi-K3",
         "Forge",
-        "kimi-k2.7-code",
+        "moonshotai/Kimi-K2.7-Code",
         "[Standby: Forge]",
         "1.3000",
     ),
@@ -58,9 +61,9 @@ EXPECTED_PHASE2_SEATS: dict[
         "DevOps & Pipeline Watcher",
         "engineering",
         "Sentinel",
-        "python+minimax-m3",
+        "python+MiniMaxAI/MiniMax-M3",
         "Forge",
-        "glm-5.3-flash",
+        "z-ai/glm-5.3-flash",
         "[Standby: Forge]",
         "1.3000",
     ),
@@ -68,9 +71,9 @@ EXPECTED_PHASE2_SEATS: dict[
         "XAU/USD Strategist",
         "quant",
         "Quant",
-        "deepseek-v4-pro",
+        "deepseek/deepseek-v4-pro",
         "Cipher",
-        "glm-5.3",
+        "zai-org/GLM-5.3",
         "[Standby: Cipher]",
         "1.3000",
     ),
@@ -78,9 +81,9 @@ EXPECTED_PHASE2_SEATS: dict[
         "XAU Batch Backtester",
         "quant",
         "Engine-5",
-        "python+deepseek-v4-flash",
+        "python+deepseek/deepseek-v4-flash",
         "Cipher",
-        "glm-5.3-flash",
+        "z-ai/glm-5.3-flash",
         "[Standby: Cipher]",
         "1.3000",
     ),
@@ -88,9 +91,9 @@ EXPECTED_PHASE2_SEATS: dict[
         "Blind QA & Auditor",
         "qa",
         "Veritas",
-        "gemini-3.8-flash",
+        "google/gemini-3.8-flash",
         "Aegis",
-        "glm-5.3",
+        "zai-org/GLM-5.3",
         "[Standby: Aegis]",
         "0.4000",
     ),
@@ -98,7 +101,7 @@ EXPECTED_PHASE2_SEATS: dict[
         "Ephemeral Adversarial Auditor",
         "qa",
         "Temp Red-Team",
-        "grok-4.5",
+        "xai/grok-4.5",
         None,
         None,
         None,
@@ -118,9 +121,9 @@ EXPECTED_PHASE2_SEATS: dict[
         "Operations & Ledger Clerk",
         "ops",
         "Ledger-7",
-        "python+glm-5.3-flash",
+        "python+z-ai/glm-5.3-flash",
         "Pixie",
-        "deepseek-v4-flash",
+        "deepseek/deepseek-v4-flash",
         "[Standby: Pixie]",
         "0.1000",
     ),
@@ -293,3 +296,35 @@ async def test_seat_router_requires_seats_registry_without_hardcoded_fallback() 
             await router.get_seat_config("+1")
     finally:
         await router.aclose()
+
+
+def test_003_exact_provider_slugs_migration_seat_bindings_and_additive_safety() -> None:
+    assert MIGRATION_003_PATH.exists(), f"Missing migration file: {MIGRATION_003_PATH}"
+    sql_text = MIGRATION_003_PATH.read_text(encoding="utf-8")
+    cleaned = _strip_comments(sql_text)
+    upper = cleaned.upper()
+
+    assert "DROP TABLE" not in upper
+    assert "DROP COLUMN" not in upper
+    assert "TRUNCATE " not in upper
+    assert "DELETE FROM" not in upper
+    assert "RENAME " not in upper
+
+    upsert_match = re.search(
+        r"INSERT\s+INTO\s+seats_registry\s*\(.*?\)\s*VALUES\s*(.*?)\s*ON\s+CONFLICT\s*\(\s*seat_id\s*\)\s*DO\s+UPDATE",
+        cleaned,
+        re.IGNORECASE | re.DOTALL,
+    )
+    assert upsert_match is not None, (
+        "Expected INSERT INTO seats_registry ... ON CONFLICT (seat_id) DO UPDATE"
+    )
+
+    parsed_seats: dict[str, tuple[str | None, ...]] = {}
+    for row_sql in _extract_value_tuples(upsert_match.group(1)):
+        vals = _parse_tuple_values(row_sql)
+        seat_id = vals[0]
+        assert seat_id is not None
+        parsed_seats[seat_id] = tuple(vals[1:9])
+
+    assert len(parsed_seats) == 11
+    assert parsed_seats == EXPECTED_PHASE2_SEATS

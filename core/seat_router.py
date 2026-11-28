@@ -24,11 +24,19 @@ _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-5.6-luna": (0.10, 0.50),
     "gpt-6-luna": (0.10, 0.50),
     "qwen-3.8-max-prime": (0.60, 1.80),
+    "Qwen/Qwen3.8-Max-Prime": (0.60, 1.80),
     "deepseek-v4-pro": (0.66, 1.98),
+    "deepseek/deepseek-v4-pro": (0.66, 1.98),
     "deepseek-v4-flash": (0.15, 0.50),
+    "deepseek/deepseek-v4-flash": (0.15, 0.50),
     "z-ai/glm-5.3-flash": (0.15, 0.50),
     "glm-5.3-flash": (0.15, 0.50),
 }
+
+
+def _strip_python_prefix(model_id: str) -> str:
+    """Strip leading `python+` prefix from hybrid seat model IDs before LLM invocation."""
+    return model_id.removeprefix("python+")
 
 
 @dataclass(frozen=True, slots=True)
@@ -287,10 +295,11 @@ class SeatRouter:
                 use_standby = True
 
         start = time.perf_counter()
+        primary_model = _strip_python_prefix(seat.primary_model)
         if not use_standby:
             try:
                 text, cost_usd = await self._call_chat_completions(
-                    model_id=seat.primary_model,
+                    model_id=primary_model,
                     messages=list(messages),
                     timeout_seconds=self._primary_timeout_seconds,
                 )
@@ -299,11 +308,29 @@ class SeatRouter:
                     text=text,
                     seat_id=seat.seat_id,
                     persona_name=seat.primary_name,
-                    model_id=seat.primary_model,
+                    model_id=primary_model,
                     is_standby=False,
                     badge="",
                     latency_ms=latency_ms,
                     cost_usd=cost_usd,
+                )
+            except httpx.HTTPStatusError as exc:
+                response_text = exc.response.text if exc.response is not None else ""
+                status_code = exc.response.status_code if exc.response is not None else "unknown"
+                logger.warning(
+                    "Primary seat %s (%s) returned HTTP %s: %s",
+                    seat.seat_id,
+                    primary_model,
+                    status_code,
+                    response_text,
+                )
+                if not seat.standby_model:
+                    raise
+                logger.warning(
+                    "Failing over seat %s to standby %s (%s).",
+                    seat.seat_id,
+                    seat.standby_name,
+                    seat.standby_model,
                 )
             except (httpx.TimeoutException, httpx.HTTPError, TimeoutError) as exc:
                 if not seat.standby_model:
@@ -311,7 +338,7 @@ class SeatRouter:
                 logger.warning(
                     "Primary seat %s (%s) failed (%s); failing over to standby %s (%s).",
                     seat.seat_id,
-                    seat.primary_model,
+                    primary_model,
                     exc,
                     seat.standby_name,
                     seat.standby_model,
@@ -320,6 +347,7 @@ class SeatRouter:
         if not seat.standby_model:
             raise RuntimeError(f"Seat {seat.seat_id!r} has no standby_model configured.")
 
+        standby_model = _strip_python_prefix(seat.standby_model)
         standby_name = seat.standby_name or "Pixie"
         badge = seat.standby_badge or f"[Standby: {standby_name}]"
         guard_msg = {
@@ -334,7 +362,7 @@ class SeatRouter:
 
         standby_start = time.perf_counter()
         text, cost_usd = await self._call_chat_completions(
-            model_id=seat.standby_model,
+            model_id=standby_model,
             messages=standby_messages,
             timeout_seconds=self._standby_timeout_seconds,
         )
@@ -343,7 +371,7 @@ class SeatRouter:
             text=text,
             seat_id=seat.seat_id,
             persona_name=standby_name,
-            model_id=seat.standby_model,
+            model_id=standby_model,
             is_standby=True,
             badge=badge,
             latency_ms=latency_ms,

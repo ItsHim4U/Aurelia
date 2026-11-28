@@ -19,17 +19,17 @@ INSERT INTO seats_registry (
     updated_at
 )
 VALUES
-    ('+1', 'Chief of Staff', 'front_office', 'Luna', 'gpt-6-luna', 'Pixie', 'deepseek-v4-flash', '[Standby: Pixie]', 0.2500, TRUE, NOW()),
-    ('1', 'Principal Engineer', 'architecture', 'Nova', 'qwen-3.8-max-prime', 'Atlas', 'deepseek-v4-pro', '[Standby: Atlas]', 0.5000, TRUE, NOW()),
-    ('2', 'Career & DS/AI Coach', 'career', 'Sage', 'deepseek-v4-pro', 'Echo', 'qwen-3.8-max', '[Standby: Echo]', 0.4000, TRUE, NOW()),
-    ('3', 'Software Engineer', 'engineering', 'Koda', 'kimi-k3', 'Forge', 'kimi-k2.7-code', '[Standby: Forge]', 1.3000, TRUE, NOW()),
-    ('3B', 'DevOps & Pipeline Watcher', 'engineering', 'Sentinel', 'python+minimax-m3', 'Forge', 'glm-5.3-flash', '[Standby: Forge]', 1.3000, TRUE, NOW()),
-    ('4', 'XAU/USD Strategist', 'quant', 'Quant', 'deepseek-v4-pro', 'Cipher', 'glm-5.3', '[Standby: Cipher]', 1.3000, TRUE, NOW()),
-    ('5', 'XAU Batch Backtester', 'quant', 'Engine-5', 'python+deepseek-v4-flash', 'Cipher', 'glm-5.3-flash', '[Standby: Cipher]', 1.3000, TRUE, NOW()),
-    ('6', 'Blind QA & Auditor', 'qa', 'Veritas', 'gemini-3.8-flash', 'Aegis', 'glm-5.3', '[Standby: Aegis]', 0.4000, TRUE, NOW()),
-    ('6B', 'Ephemeral Adversarial Auditor', 'qa', 'Temp Red-Team', 'grok-4.5', NULL, NULL, NULL, 0.3000, TRUE, NOW()),
+    ('+1', 'Chief of Staff', 'front_office', 'Luna', 'gpt-6-luna', 'Pixie', 'deepseek/deepseek-v4-flash', '[Standby: Pixie]', 0.2500, TRUE, NOW()),
+    ('1', 'Principal Engineer', 'architecture', 'Nova', 'Qwen/Qwen3.8-Max-Prime', 'Atlas', 'deepseek/deepseek-v4-pro', '[Standby: Atlas]', 0.5000, TRUE, NOW()),
+    ('2', 'Career & DS/AI Coach', 'career', 'Sage', 'deepseek/deepseek-v4-pro', 'Echo', 'Qwen/Qwen3.8-Max', '[Standby: Echo]', 0.4000, TRUE, NOW()),
+    ('3', 'Software Engineer', 'engineering', 'Koda', 'moonshotai/Kimi-K3', 'Forge', 'moonshotai/Kimi-K2.7-Code', '[Standby: Forge]', 1.3000, TRUE, NOW()),
+    ('3B', 'DevOps & Pipeline Watcher', 'engineering', 'Sentinel', 'python+MiniMaxAI/MiniMax-M3', 'Forge', 'z-ai/glm-5.3-flash', '[Standby: Forge]', 1.3000, TRUE, NOW()),
+    ('4', 'XAU/USD Strategist', 'quant', 'Quant', 'deepseek/deepseek-v4-pro', 'Cipher', 'zai-org/GLM-5.3', '[Standby: Cipher]', 1.3000, TRUE, NOW()),
+    ('5', 'XAU Batch Backtester', 'quant', 'Engine-5', 'python+deepseek/deepseek-v4-flash', 'Cipher', 'z-ai/glm-5.3-flash', '[Standby: Cipher]', 1.3000, TRUE, NOW()),
+    ('6', 'Blind QA & Auditor', 'qa', 'Veritas', 'google/gemini-3.8-flash', 'Aegis', 'zai-org/GLM-5.3', '[Standby: Aegis]', 0.4000, TRUE, NOW()),
+    ('6B', 'Ephemeral Adversarial Auditor', 'qa', 'Temp Red-Team', 'xai/grok-4.5', NULL, NULL, NULL, 0.3000, TRUE, NOW()),
     ('6C', 'Dummy-Balance Paper Worker', 'qa', 'Paper-Sim', 'deterministic-python', NULL, NULL, NULL, 0.0000, TRUE, NOW()),
-    ('7', 'Operations & Ledger Clerk', 'ops', 'Ledger-7', 'python+glm-5.3-flash', 'Pixie', 'deepseek-v4-flash', '[Standby: Pixie]', 0.1000, TRUE, NOW())
+    ('7', 'Operations & Ledger Clerk', 'ops', 'Ledger-7', 'python+z-ai/glm-5.3-flash', 'Pixie', 'deepseek/deepseek-v4-flash', '[Standby: Pixie]', 0.1000, TRUE, NOW())
 ON CONFLICT (seat_id) DO UPDATE SET
     role = EXCLUDED.role,
     pod = EXCLUDED.pod,

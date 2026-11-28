@@ -396,3 +396,77 @@ async def test_task_intake_hook_dispatches_non_blocking_and_sweeps_queued_task()
     assert len(verdicts) == 1
     assert verdicts[0].verdict == "counter"
     assert ledger.luna_tasks[0]["status"] == "vetoed"
+
+
+@pytest.mark.anyio
+async def test_process_queued_luna_tasks_marks_failed_task_blocked_without_crashing(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    settings = Settings(
+        telegram_bot_token="",
+        telegram_allowed_chat_id="",
+        openai_api_key="test-key",
+    )
+    ledger = InMemoryLedgerRepository(settings=settings)
+    ledger.luna_tasks.extend(
+        [
+            {
+                "task_id": "task-bad",
+                "user_prompt": "bad task",
+                "target_seat": "#4",
+                "status": "queued",
+            },
+            {
+                "task_id": "task-ok",
+                "user_prompt": "good task",
+                "target_seat": "#3",
+                "status": "queued",
+            },
+        ]
+    )
+
+    call_count = 0
+
+    def _handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal call_count
+        call_count += 1
+        if call_count <= 2:
+            return httpx.Response(400, text='{"error":"bad request"}')
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "verdict": "greenlit",
+                                    "risk_flags": [],
+                                    "blunt_reason": "Looks good.",
+                                    "counter_proposal": None,
+                                    "action_plan": ["Proceed."],
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 30, "cost_usd": 0.0002},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        nova_router = SeatRouter(
+            http_client=client,
+            seat_loader=lambda: [_nova_seat_config()],
+            spend_loader=lambda _sid: 0.0,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        with caplog.at_level("ERROR"):
+            verdicts = await process_queued_luna_tasks(ledger=ledger, seat_router=nova_router)
+
+    assert len(verdicts) == 1
+    assert verdicts[0].task_id == "task-ok"
+    assert ledger.luna_tasks[0]["status"] == "blocked"
+    assert ledger.luna_tasks[1]["status"] == "awaiting_approval"
+    assert "task-bad" in caplog.text

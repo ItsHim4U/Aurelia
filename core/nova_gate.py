@@ -348,6 +348,32 @@ async def evaluate_with_nova(
     return verdict_obj
 
 
+def _mark_task_blocked(
+    *,
+    task_id: str,
+    db_pool: Any | None,
+    ledger: Any | None,
+) -> None:
+    """Best-effort update marking a failed queued task as `blocked`."""
+    if not task_id:
+        return
+    if db_pool is not None:
+        try:
+            with db_pool.connection() as conn:
+                conn.execute(
+                    "UPDATE luna_tasks SET status = %s, updated_at = NOW() WHERE task_id = %s",
+                    ("blocked", task_id),
+                )
+        except Exception:
+            logger.exception("Failed to mark task %s as blocked in PostgreSQL.", task_id)
+        return
+    if ledger is not None and hasattr(ledger, "luna_tasks") and isinstance(ledger.luna_tasks, list):
+        for task in ledger.luna_tasks:
+            if str(task.get("task_id") or "") == task_id:
+                task["status"] = "blocked"
+                break
+
+
 async def process_queued_luna_tasks(
     *,
     db_pool: Any | None = None,
@@ -395,14 +421,23 @@ async def process_queued_luna_tasks(
 
     verdicts: list[NovaVerdict] = []
     for row in queued_rows:
-        brief = build_nova_brief(row, db_pool)
-        verdict = await evaluate_with_nova(
-            brief,
-            seat_router=seat_router,
-            db_pool=db_pool,
-            ledger=ledger,
-        )
-        verdicts.append(verdict)
+        try:
+            brief = build_nova_brief(row, db_pool)
+            verdict = await evaluate_with_nova(
+                brief,
+                seat_router=seat_router,
+                db_pool=db_pool,
+                ledger=ledger,
+            )
+            verdicts.append(verdict)
+        except Exception as exc:
+            task_id = str(row.get("task_id") or "")
+            logger.exception(
+                "Nova audit failed for queued task %s (%s); marking task blocked.",
+                task_id,
+                exc,
+            )
+            _mark_task_blocked(task_id=task_id, db_pool=db_pool, ledger=ledger)
     return verdicts
 
 
