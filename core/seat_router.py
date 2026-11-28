@@ -34,9 +34,20 @@ _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
 }
 
 
+_FAST_MODEL_TOKENS = ("flash", "mini", "lite", "luna")
+
+
 def _strip_python_prefix(model_id: str) -> str:
     """Strip leading `python+` prefix from hybrid seat model IDs before LLM invocation."""
     return model_id.removeprefix("python+")
+
+
+def _build_request_timeout(model_id: str) -> httpx.Timeout:
+    """Return an httpx.Timeout tailored to fast vs. heavy reasoning models."""
+    lowered = model_id.lower()
+    is_fast = any(token in lowered for token in _FAST_MODEL_TOKENS)
+    read_timeout = 12.0 if is_fast else 45.0
+    return httpx.Timeout(connect=5.0, read=read_timeout, write=10.0, pool=5.0)
 
 
 @dataclass(frozen=True, slots=True)
@@ -225,8 +236,9 @@ class SeatRouter:
         *,
         model_id: str,
         messages: list[dict[str, Any]],
-        timeout_seconds: float,
+        timeout_seconds: float | None = None,
     ) -> tuple[str, float]:
+        del timeout_seconds  # Per-model httpx.Timeout is used below.
         client = self._get_client()
         headers = {"Content-Type": "application/json"}
         if self._api_key:
@@ -244,7 +256,7 @@ class SeatRouter:
             f"{self._api_base_url}/chat/completions",
             json=payload,
             headers=headers,
-            timeout=timeout_seconds,
+            timeout=_build_request_timeout(model_id),
         )
         response.raise_for_status()
         data = response.json()
@@ -336,10 +348,11 @@ class SeatRouter:
                 if not seat.standby_model:
                     raise
                 logger.warning(
-                    "Primary seat %s (%s) failed (%s); failing over to standby %s (%s).",
+                    "Primary seat %s (%s) failed (%s: %s); failing over to standby %s (%s).",
                     seat.seat_id,
                     primary_model,
-                    exc,
+                    type(exc).__name__,
+                    str(exc),
                     seat.standby_name,
                     seat.standby_model,
                 )

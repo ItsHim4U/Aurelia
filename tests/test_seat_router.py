@@ -230,3 +230,82 @@ async def test_seat_router_strips_python_prefix_for_hybrid_seat() -> None:
     assert captured_models == ["MiniMaxAI/MiniMax-M3"]
     assert resp.model_id == "MiniMaxAI/MiniMax-M3"
     assert resp.is_standby is False
+
+
+@pytest.mark.anyio
+async def test_seat_router_uses_45s_read_timeout_for_reasoning_and_12s_for_fast(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    nova_seat = SeatConfig(
+        seat_id="1",
+        role="Principal Engineer",
+        pod="architecture",
+        primary_name="Nova",
+        primary_model="Qwen/Qwen3.8-Max-Prime",
+        standby_name="Atlas",
+        standby_model="deepseek/deepseek-v4-pro",
+        standby_badge="[Standby: Atlas]",
+        daily_cap_usd=0.50,
+        is_active=True,
+    )
+    luna_seat = SeatConfig(
+        seat_id="+1",
+        role="Chief of Staff",
+        pod="front_office",
+        primary_name="Luna",
+        primary_model="gpt-6-luna",
+        standby_name="Pixie",
+        standby_model="deepseek/deepseek-v4-flash",
+        standby_badge="[Standby: Pixie]",
+        daily_cap_usd=0.25,
+        is_active=True,
+    )
+    seen_timeouts: dict[str, dict[str, float]] = {}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        seen_timeouts[model] = dict(request.extensions.get("timeout") or {})
+        if model == "Qwen/Qwen3.8-Max-Prime":
+            raise httpx.ReadTimeout("")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "OK"}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+        router = SeatRouter(
+            http_client=client,
+            seat_loader=lambda: [nova_seat, luna_seat],
+            spend_loader=lambda _sid: 0.0,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        with caplog.at_level("WARNING"):
+            atlas_resp = await router.invoke_seat("1", [{"role": "user", "content": "Audit"}])
+        luna_resp = await router.invoke_seat("+1", [{"role": "user", "content": "Hi"}])
+
+    assert atlas_resp.is_standby is True
+    assert "ReadTimeout" in caplog.text
+    assert seen_timeouts["Qwen/Qwen3.8-Max-Prime"] == {
+        "connect": 5.0,
+        "read": 45.0,
+        "write": 10.0,
+        "pool": 5.0,
+    }
+    assert seen_timeouts["deepseek/deepseek-v4-pro"] == {
+        "connect": 5.0,
+        "read": 45.0,
+        "write": 10.0,
+        "pool": 5.0,
+    }
+    assert luna_resp.is_standby is False
+    assert seen_timeouts["gpt-6-luna"] == {
+        "connect": 5.0,
+        "read": 12.0,
+        "write": 10.0,
+        "pool": 5.0,
+    }
