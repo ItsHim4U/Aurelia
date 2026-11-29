@@ -343,13 +343,59 @@ async def test_nova_daily_cap_routes_directly_to_atlas_standby() -> None:
 
 @pytest.mark.anyio
 async def test_task_intake_hook_dispatches_non_blocking_and_sweeps_queued_task() -> None:
+    from langchain_core.messages import AIMessage
+
+    from bot.luna_fast_lane import clear_chat_buffer, clear_pending_proposal, get_pending_proposal
+
+    clear_chat_buffer()
+    clear_pending_proposal("555000111")
     settings = Settings(
         telegram_bot_token="",
         telegram_allowed_chat_id="",
         openai_api_key="test-key",
     )
     ledger = InMemoryLedgerRepository(settings=settings)
-    router = SeatModelRouter(ledger=ledger, settings=settings)
+
+    class _FakeIntakeLuna:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def bind_tools(self, tools: list[Any]) -> _FakeIntakeLuna:
+            del tools
+            return self
+
+        def invoke(self, messages: list[Any]) -> AIMessage:
+            del messages
+            self._step += 1
+            if self._step == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_health_1",
+                            "name": "propose_write_action",
+                            "args": {
+                                "action_type": "queue_task",
+                                "params": {
+                                    "target_seat": "#3",
+                                    "user_prompt": "build a lean healthcheck endpoint",
+                                },
+                            },
+                        }
+                    ],
+                )
+            return AIMessage(
+                content=(
+                    "• Proposed Action: `queue_task` -> Seat #3 "
+                    "(build a lean healthcheck endpoint). Reply `confirm`."
+                )
+            )
+
+    router = SeatModelRouter(
+        ledger=ledger,
+        settings=settings,
+        seat_overrides={"+1": _FakeIntakeLuna()},
+    )
 
     dispatched_ids: list[str] = []
     propose_res = route_luna_message(
@@ -361,10 +407,11 @@ async def test_task_intake_hook_dispatches_non_blocking_and_sweeps_queued_task()
         nova_dispatch_hook=lambda row: dispatched_ids.append(str(row["task_id"])),
     )
 
-    assert propose_res.intent == "task_intake"
-    assert propose_res.llm_invoked is False
+    assert propose_res.intent in {"chat", "proposal"}
+    assert propose_res.llm_invoked is True
     assert "Proposed Action" in propose_res.html_text
-    assert len(dispatched_ids) == 0
+    assert get_pending_proposal("555000111") is not None
+    assert dispatched_ids == []
 
     res = route_luna_message(
         chat_id="555000111",
@@ -379,6 +426,7 @@ async def test_task_intake_hook_dispatches_non_blocking_and_sweeps_queued_task()
     assert res.llm_invoked is False
     assert "[Queued for Phase 2 Nova Handoff]" in res.html_text
     assert len(dispatched_ids) == 1
+    assert dispatched_ids[0] == str(ledger.luna_tasks[0]["task_id"])
     assert ledger.luna_tasks[0]["status"] == "queued"
 
     def _handler(_request: httpx.Request) -> httpx.Response:

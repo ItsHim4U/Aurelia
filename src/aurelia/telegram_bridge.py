@@ -625,7 +625,7 @@ class TelegramBridge:
             if sub_action == "status":
                 res = route_luna_message(
                     chat_id=chat_id_str,
-                    text="status",
+                    text="/status",
                     ledger=self.ledger,
                     router=self.router,
                     settings=self.settings,

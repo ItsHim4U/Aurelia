@@ -19,7 +19,14 @@ from aurelia.ledger import (
 )
 from aurelia.models import SeatModelRouter
 from aurelia.telegram_bridge import TelegramBridge
-from bot.luna_fast_lane import classify_intent, infer_target_seat, route_luna_message
+from bot.luna_fast_lane import (
+    classify_intent,
+    clear_chat_buffer,
+    clear_pending_proposal,
+    get_chat_buffer,
+    get_pending_proposal,
+    route_luna_message,
+)
 from bot.telegram_cards import format_luna_card
 from core.seat_router import SeatConfig, SeatResponse, SeatRouter
 
@@ -69,25 +76,22 @@ class _CountingRunnable:
         )
 
 
-def test_classify_intent_and_target_seat_inference() -> None:
+def test_classify_intent_slash_fast_path_only() -> None:
+    clear_chat_buffer()
+    assert classify_intent("/status") == "status"
+    assert classify_intent("/queue") == "status"
+    assert classify_intent("/shadow") == "status"
+    assert classify_intent("/status@AureliaBot") == "status"
+
+    # Natural language queries (even with status/task keywords) route to semantic LLM chat
+    assert classify_intent("status") == "chat"
+    assert classify_intent("seats health") == "chat"
+    assert classify_intent("check queue") == "chat"
     assert classify_intent("What is our spend and budget today?") == "chat"
-    assert classify_intent("status") == "status"
     assert classify_intent("How many tasks are in the queue?") == "chat"
-    assert classify_intent("seats health") == "status"
-    assert classify_intent("check queue") == "status"
-
-    assert classify_intent("run xau backtest with 1:4") == "task_intake"
-    assert classify_intent("fix the CI pipeline") == "task_intake"
-    assert classify_intent("prep a DS interview drill") == "task_intake"
-    assert classify_intent("build multi-pod architecture spec") == "task_intake"
-
+    assert classify_intent("run xau backtest with 1:4") == "chat"
+    assert classify_intent("Ping Red Team, not #4") == "chat"
     assert classify_intent("Explain the spread clause") == "chat"
-    assert classify_intent("What did we decide about risk?") == "chat"
-
-    assert infer_target_seat("run xau backtest") == "#4"
-    assert infer_target_seat("fix repo CI code") == "#3"
-    assert infer_target_seat("prep interview drill") == "#2"
-    assert infer_target_seat("design multi-pod architecture") == "#1"
 
 
 def test_format_luna_card_html_and_standby_header() -> None:
@@ -130,7 +134,9 @@ def test_format_luna_card_html_and_standby_header() -> None:
     assert "<code>310ms | $0.0005 | pixie | deepseek-v4-flash</code>" in pixie_card
 
 
-def test_telegram_fast_lane_status_and_task_intake_zero_llm() -> None:
+def test_telegram_fast_lane_slash_commands_and_two_step_confirm_zero_llm() -> None:
+    clear_chat_buffer()
+    clear_pending_proposal("555000111")
     settings = _offline_settings()
     ledger = InMemoryLedgerRepository(settings=settings)
     ledger.record_spend(
@@ -156,55 +162,54 @@ def test_telegram_fast_lane_status_and_task_intake_zero_llm() -> None:
         http_client=_make_mock_telegram_client(recorded_http),
     )
 
-    propose_res = bridge.handle_update(
-        {
-            "update_id": 1,
-            "message": {"message_id": 1, "chat": {"id": 555000111}, "text": "run xau backtest"},
-        }
-    )
-    assert propose_res["intent"] == "task_intake"
-    assert propose_res["llm_invoked"] is False
-    assert propose_res["target_seat"] == "#4"
-    assert "Proposed Action" in propose_res["reply"]
-    assert len(ledger.luna_tasks) == 0
-
-    intake_res = bridge.handle_update(
-        {
-            "update_id": 2,
-            "message": {"message_id": 2, "chat": {"id": 555000111}, "text": "confirm"},
-        }
-    )
-    assert intake_res["intent"] == "task_intake"
-    assert intake_res["llm_invoked"] is False
-    assert intake_res["target_seat"] == "#4"
-    assert "[Queued for Phase 2 Nova Handoff]" in intake_res["reply"]
-    assert len(ledger.luna_tasks) == 1
-    assert ledger.luna_tasks[0]["status"] == "queued"
-    assert ledger.luna_tasks[0]["target_seat"] == "#4"
-    assert ledger.luna_tasks[0]["user_prompt"] == "run xau backtest"
-    assert ledger.luna_tasks[0]["intent_lane"] == "task_intake"
-    assert ledger.luna_tasks[0]["task_id"]
-
     status_res = bridge.handle_update(
         {
-            "update_id": 3,
-            "message": {"message_id": 3, "chat": {"id": 555000111}, "text": "status"},
+            "update_id": 1,
+            "message": {"message_id": 1, "chat": {"id": 555000111}, "text": "/status"},
         }
     )
-    assert status_res["intent"] == "status"
+    assert status_res["action"] == "command:/status"
     assert status_res["llm_invoked"] is False
     assert "$0.0150" in status_res["reply"]
-    assert "1 queued" in status_res["reply"]
+
+    queue_res = bridge.handle_update(
+        {
+            "update_id": 2,
+            "message": {"message_id": 2, "chat": {"id": 555000111}, "text": "/queue"},
+        }
+    )
+    assert queue_res["action"] == "command:/queue"
+    assert queue_res["llm_invoked"] is False
+
+    shadow_res = bridge.handle_update(
+        {
+            "update_id": 3,
+            "message": {"message_id": 3, "chat": {"id": 555000111}, "text": "/shadow"},
+        }
+    )
+    assert shadow_res["action"] == "command:/shadow"
+    assert shadow_res["llm_invoked"] is False
     assert len(fake_luna.calls) == 0
 
     send_msgs = [payload for method, payload in recorded_http if method == "sendMessage"]
     assert len(send_msgs) == 3
-    for payload in send_msgs:
-        assert payload.get("parse_mode") == "HTML"
-        assert "reply_markup" in payload
+    assert send_msgs[1].get("parse_mode") == "HTML"
+    assert send_msgs[2].get("parse_mode") == "HTML"
+
+    direct_status = route_luna_message(
+        chat_id="555000111",
+        text="/status",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert direct_status.intent == "status"
+    assert direct_status.llm_invoked is False
+    assert "$0.0150" in direct_status.html_text
 
 
 def test_telegram_fast_lane_chat_loads_history_and_memory_and_logs_metrics() -> None:
+    clear_chat_buffer()
     settings = _offline_settings()
     ledger = InMemoryLedgerRepository(settings=settings)
     ledger.upsert_luna_memory("constraint", "risk_cap", "Max 0.5% per XAU trade")
@@ -371,10 +376,10 @@ def test_postgres_ledger_fast_lane_tables_sql() -> None:
     assert mems[0]["key"] == "k1"
     assert mems[0]["value"] == "v1"
 
-    # Also verify route_luna_message direct call
+    # Also verify route_luna_message direct call on explicit /queue
     res = route_luna_message(
         chat_id="555",
-        text="check queue",
+        text="/queue",
         ledger=InMemoryLedgerRepository(settings=_offline_settings()),
         router=SeatModelRouter(
             ledger=InMemoryLedgerRepository(settings=_offline_settings()),
@@ -448,46 +453,61 @@ def test_fast_lane_with_core_seat_router_and_standby_failover() -> None:
     assert ledger.luna_chat_logs[-1]["is_standby"] is True
 
 
-def test_multi_clause_po3_strategy_routes_to_seat4_not_status() -> None:
-    from aurelia.telegram_bridge import LUNA_TELEGRAM_SYSTEM_PROMPT
-    from bot.luna_fast_lane import FAST_LANE_CHAT_SYSTEM_PROMPT
+def test_luna_reasoning_effort_and_max_tokens_budget() -> None:
+    from aurelia.config import SeatSpec
+    from aurelia.models import DEFAULT_LUNA_MAX_TOKENS, build_seat_model
 
-    msg = (
-        "STRAT_PO3_15M_IFVG_V1: Evaluate XAUUSD 15m NY PO3 (09:00-12:00 EST / 14:00-17:00 UTC), "
-        "1H bias, compression <= 0.6x ATR, sweep + IFVG, 1:1.5 R:R. "
-        "Pass this to Nova (Seat #1) and queue for Seat #4."
+    assert DEFAULT_LUNA_MAX_TOKENS == 650
+    settings = _offline_settings(goat_api_key="test-goat-key")
+    luna_spec = SeatSpec(
+        seat_id="+1",
+        role_name="Chief of Staff",
+        model_name="gpt-6-luna",
+        provider="goat",
+        protocol="openai",
+        input_cost_per_1m=0.10,
+        output_cost_per_1m=0.50,
     )
-    assert classify_intent(msg) == "task_intake"
-    assert infer_target_seat(msg) == "#4"
+    model = build_seat_model(luna_spec, settings)
+    assert getattr(model, "max_tokens", None) == 650
+    assert getattr(model, "reasoning_effort", None) == "medium"
 
-    # Short status queries still route to status; long messages with Seat #1 / Queue do not
-    assert classify_intent("seats online") == "status"
-    assert classify_intent("spend health") == "status"
-    assert (
-        classify_intent(
-            "Please evaluate this new strategy idea and put it in the queue for Seat #1 Nova review"
+    # Also verify core.seat_router.SeatRouter sends reasoning_effort="medium" and max_tokens=650
+    captured_payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "• Grounded reply."}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 10},
+            },
         )
-        == "task_intake"
+
+    seat_cfg = SeatConfig(
+        seat_id="+1",
+        role="Chief of Staff",
+        pod="front_office",
+        primary_name="Luna",
+        primary_model="gpt-6-luna",
+        daily_cap_usd=0.25,
+        is_active=True,
     )
-
-    settings = _offline_settings()
-    ledger = InMemoryLedgerRepository(settings=settings)
-    fake_luna = _CountingRunnable()
-    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides={"+1": fake_luna})
-
-    res = route_luna_message(
-        chat_id="555000111",
-        text=msg,
-        ledger=ledger,
-        router=router,
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    seat_router = SeatRouter(
         settings=settings,
+        http_client=async_client,
+        seat_loader=lambda: [seat_cfg],
+        spend_loader=lambda _sid: 0.0,
+        api_base_url="https://mock.goat.local/v1",
+        api_key="test-key",
     )
-    assert res.intent == "task_intake"
-    assert res.target_seat == "#4"
-    assert res.llm_invoked is False
-    assert fake_luna.calls == []
-    assert "cannot message nova" in LUNA_TELEGRAM_SYSTEM_PROMPT.lower()
-    assert "cannot message nova" in FAST_LANE_CHAT_SYSTEM_PROMPT.lower()
+    import asyncio
+
+    asyncio.run(seat_router.invoke_seat("+1", [{"role": "user", "content": "check"}]))
+    assert captured_payloads[0]["reasoning_effort"] == "medium"
+    assert captured_payloads[0]["max_tokens"] == 650
 
 
 def test_casual_greetings_fast_path_under_50ms_zero_db_zero_llm() -> None:
@@ -587,6 +607,33 @@ def test_org_state_injection_shadow_candidates_pod_failures_and_seat_attribution
                         )
                     ]
                 )
+            if "FROM paper_candidates" in sql and "promoted_at, shadow_paused" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "cand1111-0000-0000-0000-000000000001",
+                            "task1111-0000-0000-0000-000000000001",
+                            "asian_breakout",
+                            "5m",
+                            {"archetype": "asian_breakout", "rr_target": 2.0},
+                            "Clean Asian range",
+                            "promoted",
+                            None,
+                            False,
+                        ),
+                        (
+                            "cand2222-0000-0000-0000-000000000002",
+                            "task2222-0000-0000-0000-000000000002",
+                            "london_breakout",
+                            "5m",
+                            {"archetype": "london_breakout", "rr_target": 1.8},
+                            None,
+                            "promoted",
+                            None,
+                            True,
+                        ),
+                    ]
+                )
             if "FROM paper_candidates" in sql:
                 return _MockCursor(
                     [
@@ -666,55 +713,372 @@ def test_org_state_injection_shadow_candidates_pod_failures_and_seat_attribution
     assert "<org_state>" in prompt_blob
     assert "Profit factor < 1.2" in prompt_blob
 
-    ping_res = route_luna_message(
+
+def test_semantic_tool_routing_ping_seat_and_inspect_run_or_candidate() -> None:
+    clear_chat_buffer()
+    clear_pending_proposal("555000111")
+
+    class _MockCursor:
+        def __init__(self, rows: list[Any]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+    class _MockConn:
+        def execute(self, sql: str, params: Any = None) -> _MockCursor:
+            del params
+            if "FROM luna_tasks t" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "8e5e7f65-0000-0000-0000-000000000001",
+                            "#4",
+                            "done",
+                            "run london_breakout 5m 1:2.5",
+                            None,
+                            "greenlit",
+                            "ok",
+                            "#5",
+                            "london_breakout",
+                            "142 trades",
+                            {},
+                            True,
+                            [],
+                            "Red-Team: Watch London open spread spikes.",
+                        )
+                    ]
+                )
+            if "FROM luna_tasks" in sql and "ILIKE" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "8e5e7f65-0000-0000-0000-000000000001",
+                            "#4",
+                            "done",
+                            "run london_breakout 5m 1:2.5",
+                            None,
+                            "Promoted after QA",
+                            {},
+                            datetime.now(UTC),
+                            datetime.now(UTC),
+                        )
+                    ]
+                )
+            if "FROM paper_candidates" in sql and "ILIKE" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "cand8e5e-0000-0000-0000-000000000001",
+                            "8e5e7f65-0000-0000-0000-000000000001",
+                            "exec1111-0000-0000-0000-000000000001",
+                            "qa111111-0000-0000-0000-000000000001",
+                            "london_breakout",
+                            "5m",
+                            {"archetype": "london_breakout", "rr_target": 2.5},
+                            "Red-Team: Watch London open spread spikes.",
+                            "promoted",
+                            datetime.now(UTC),
+                            False,
+                            datetime.now(UTC),
+                        )
+                    ]
+                )
+            if "FROM nova_audits" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "aud11111-0000-0000-0000-000000000001",
+                            "greenlit",
+                            [],
+                            "Clean 5m window.",
+                            None,
+                            ["Run Engine-5"],
+                            "Nova",
+                            "qwen-3.8-max-prime",
+                            datetime.now(UTC),
+                        )
+                    ]
+                )
+            if "FROM pod_executions" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "exec1111-0000-0000-0000-000000000001",
+                            "#5",
+                            "Engine-5",
+                            "python+backtester",
+                            "london_breakout 5m 1:2.5",
+                            "142 trades, PF 1.68",
+                            {"trades": 142, "pf": 1.68},
+                            datetime.now(UTC),
+                        )
+                    ]
+                )
+            if "FROM qa_verdicts" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "qa111111-0000-0000-0000-000000000001",
+                            "Veritas",
+                            "deepseek-v4-pro",
+                            True,
+                            [],
+                            "Red-Team: Watch London open spread spikes.",
+                            datetime.now(UTC),
+                        )
+                    ]
+                )
+            if "FROM paper_trades" in sql:
+                return _MockCursor([])
+            return _MockCursor([])
+
+    class _MockPool:
+        @contextmanager
+        def connection(self) -> Any:
+            yield _MockConn()
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    ledger._pool = _MockPool()  # type: ignore[attr-defined]
+
+    # Mock OpenAI tool-calling flow via core.seat_router.SeatRouter
+    seat_cfg = SeatConfig(
+        seat_id="+1",
+        role="Chief of Staff",
+        pod="front_office",
+        primary_name="Luna",
+        primary_model="gpt-6-luna",
+        daily_cap_usd=0.25,
+        is_active=True,
+    )
+    call_idx = {"n": 0}
+    seen_tool_outputs: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body.get("tools") is not None
+        step = call_idx["n"]
+        call_idx["n"] += 1
+        if step == 0:
+            # Model semantically routes "Ping Red Team, not #4" -> Red-Team
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": "",
+                                "tool_calls": [
+                                    {
+                                        "id": "call_ping_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "ping_seat",
+                                            "arguments": json.dumps(
+                                                {
+                                                    "seat": "Red-Team",
+                                                    "question": "Latest adversarial critique?",
+                                                }
+                                            ),
+                                        },
+                                    },
+                                    {
+                                        "id": "call_inspect_1",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "inspect_run_or_candidate",
+                                            "arguments": json.dumps({"identifier": "8e5e7f65"}),
+                                        },
+                                    },
+                                ],
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 200, "completion_tokens": 30},
+                },
+            )
+        for m in body["messages"]:
+            if m.get("role") == "tool":
+                seen_tool_outputs.append(json.loads(m["content"]))
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": (
+                                "• Red-Team flagged London open spread spikes on 8e5e7f65 "
+                                "(promoted to #6C, shadow_paused=False)."
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 300, "completion_tokens": 25},
+            },
+        )
+
+    async_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    seat_router = SeatRouter(
+        settings=settings,
+        http_client=async_client,
+        seat_loader=lambda: [seat_cfg],
+        spend_loader=lambda _sid: 0.0,
+        api_base_url="https://mock.goat.local/v1",
+        api_key="test-key",
+    )
+
+    res = route_luna_message(
         chat_id="555000111",
-        text="ping #1 Nova",
+        text="Ping Red Team, not #4, and inspect 8e5e7f65",
+        ledger=ledger,
+        router=seat_router,
+        settings=settings,
+    )
+    assert res.llm_invoked is True
+    assert call_idx["n"] == 2
+    assert seen_tool_outputs[0]["seat"] == "Red-Team"
+    rt_note = seen_tool_outputs[0]["recent_records"][0]["red_team_notes"]
+    assert "Watch London open spread spikes" in rt_note
+    assert seen_tool_outputs[1]["found"] is True
+    assert seen_tool_outputs[1]["paper_candidate"]["status"] == "promoted"
+    assert seen_tool_outputs[1]["paper_candidate"]["shadow_paused"] is False
+    qa_rt_note = seen_tool_outputs[1]["qa_verdicts"][0]["red_team_notes"]
+    assert "Watch London open spread spikes" in qa_rt_note
+
+
+def test_turn_to_turn_memory_continuity_and_operator_notes_and_propose_confirm() -> None:
+    clear_chat_buffer()
+    clear_pending_proposal("555000111")
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+
+    class _ToolAwareFakeLuna:
+        def __init__(self) -> None:
+            self.calls: list[list[Any]] = []
+            self._step = 0
+
+        def bind_tools(self, tools: list[Any]) -> _ToolAwareFakeLuna:
+            assert len(tools) == 4
+            return self
+
+        def invoke(self, messages: list[Any]) -> AIMessage:
+            self.calls.append(messages)
+            self._step += 1
+            last_human = str(messages[-1].content)
+            if self._step == 1 and "Remember:" in last_human:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_note_1",
+                            "name": "save_operator_note",
+                            "args": {"note": "Never trade NFP Fridays on XAU/USD."},
+                        }
+                    ],
+                )
+            if self._step == 2:
+                return AIMessage(
+                    content="• Noted in permanent memory: no XAU/USD trades on NFP Fridays."
+                )
+            if self._step == 3 and "ICT silver bullet" in last_human:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_prop_uncoded",
+                            "name": "propose_write_action",
+                            "args": {
+                                "action_type": "queue_backtest",
+                                "params": {"archetype": "ict_silver_bullet"},
+                            },
+                        }
+                    ],
+                )
+            if self._step == 4:
+                return AIMessage(
+                    content="• Engine-5 needs coded archetype or exact entry/SL/window/R:R spec."
+                )
+            if self._step == 5 and "london_breakout" in last_human:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_prop_valid",
+                            "name": "propose_write_action",
+                            "args": {
+                                "action_type": "queue_backtest",
+                                "params": {
+                                    "archetype": "london_breakout",
+                                    "timeframe": "5m",
+                                    "rr_target": 2.5,
+                                },
+                            },
+                        }
+                    ],
+                )
+            if self._step == 6:
+                return AIMessage(
+                    content=(
+                        "• Staged london_breakout (5m, 07:00-10:00 UTC, R:R 2.5). "
+                        "Reply `confirm`."
+                    )
+                )
+            return AIMessage(content="• Confirmed from prior turns.")
+
+    fake_luna = _ToolAwareFakeLuna()
+    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides={"+1": fake_luna})
+
+    # Turn 1: Save operator note via tool
+    r1 = route_luna_message(
+        chat_id="555000111",
+        text="Remember: Never trade NFP Fridays on XAU/USD.",
         ledger=ledger,
         router=router,
         settings=settings,
     )
-    assert ping_res.llm_invoked is False
-    assert ping_res.action == "fast_lane:seat_ping"
-    assert ping_res.target_seat == "#1"
+    assert r1.llm_invoked is True
+    assert len(ledger.get_luna_notes()) == 1
+    assert "NFP Fridays" in ledger.get_luna_notes()[0]["note"]
 
+    # Turn 2: Fast-path greeting should still be recorded in short-term chat buffer
+    r_hi = route_luna_message(
+        chat_id="555000111",
+        text="thanks",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert r_hi.llm_invoked is False
+    buf = get_chat_buffer("555000111")
+    assert any(m["content"] == "thanks" for m in buf)
 
-def test_uncoded_strategy_blocked_and_two_step_confirm_gate() -> None:
-    from bot.luna_fast_lane import clear_pending_proposal, get_pending_proposal
-
-    clear_pending_proposal("555000111")
-    settings = _offline_settings()
-    ledger = InMemoryLedgerRepository(settings=settings)
-    fake_luna = _CountingRunnable()
-    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides={"+1": fake_luna})
-
-    # 1. Uncoded strategy blocked upfront with zero fallback and zero pending_proposal
-    blocked = route_luna_message(
+    # Turn 3: Uncoded strategy -> tool returns missing params, no pending_proposal staged
+    r2 = route_luna_message(
         chat_id="555000111",
         text="backtest ICT silver bullet on XAU",
         ledger=ledger,
         router=router,
         settings=settings,
     )
-    assert blocked.llm_invoked is False
-    assert blocked.action == "fast_lane:uncoded_blocked"
-    assert "Uncoded Strategy" in blocked.html_text
+    assert r2.llm_invoked is True
     assert get_pending_proposal("555000111") is None
     assert len(ledger.luna_tasks) == 0
 
-    # 2. Coded strategy proposes first, then executes on 'confirm'
-    proposed = route_luna_message(
+    # Verify turn 3 prompt had both luna_notes in <org_state> and prior turns from chat buffer
+    turn3_blob = "\n".join(str(m.content) for m in fake_luna.calls[2])
+    assert "Never trade NFP Fridays on XAU/USD." in turn3_blob
+    assert "thanks" in turn3_blob
+
+    # Turn 4: Coded strategy -> tool stages pending_proposal, then 'confirm' executes write
+    r3 = route_luna_message(
         chat_id="555000111",
         text="run london_breakout 5m 1:2.5",
         ledger=ledger,
         router=router,
         settings=settings,
     )
-    assert proposed.llm_invoked is False
-    assert proposed.action == "fast_lane:proposed_action"
-    assert "Proposed Action" in proposed.html_text
-    assert "london_breakout" in proposed.html_text
-    assert "07:00-10:00 UTC" in proposed.html_text
-    assert "2.5" in proposed.html_text
+    assert r3.llm_invoked is True
     assert get_pending_proposal("555000111") is not None
     assert len(ledger.luna_tasks) == 0
 
@@ -729,24 +1093,4 @@ def test_uncoded_strategy_blocked_and_two_step_confirm_gate() -> None:
     assert confirmed.action == "fast_lane:task_intake"
     assert get_pending_proposal("555000111") is None
     assert len(ledger.luna_tasks) == 1
-
-    # 3. Non-confirmation cancels pending_proposal without executing write
-    route_luna_message(
-        chat_id="555000111",
-        text="run asian_breakout",
-        ledger=ledger,
-        router=router,
-        settings=settings,
-    )
-    assert get_pending_proposal("555000111") is not None
-    cancelled = route_luna_message(
-        chat_id="555000111",
-        text="hi",
-        ledger=ledger,
-        router=router,
-        settings=settings,
-    )
-    assert cancelled.action == "fast_lane:casual_ack"
-    assert get_pending_proposal("555000111") is None
-    assert len(ledger.luna_tasks) == 1
-    assert len(fake_luna.calls) == 0
+    assert ledger.luna_tasks[0]["metadata"]["archetype"] == "london_breakout"

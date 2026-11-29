@@ -715,6 +715,16 @@ class LedgerRepository(Protocol):
         value: str,
     ) -> None: ...
 
+    def save_luna_note(
+        self,
+        note: str,
+        *,
+        chat_id: str | None = None,
+        source: str = "luna",
+    ) -> dict[str, Any]: ...
+
+    def get_luna_notes(self, limit: int = 10) -> list[dict[str, Any]]: ...
+
 
 def _ensure_utc(dt: datetime) -> datetime:
     return dt if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
@@ -781,6 +791,8 @@ class InMemoryLedgerRepository:
         self.luna_chat_logs: list[dict[str, Any]] = []
         self.luna_memories: dict[str, dict[str, Any]] = {}
         self._next_luna_memory_id: int = 1
+        self.luna_notes: list[dict[str, Any]] = []
+        self._next_luna_note_id: int = 1
 
     def ensure_schema(self) -> None:
         return None
@@ -1411,6 +1423,29 @@ class InMemoryLedgerRepository:
             "value": value,
             "updated_at": now,
         }
+
+    def save_luna_note(
+        self,
+        note: str,
+        *,
+        chat_id: str | None = None,
+        source: str = "luna",
+    ) -> dict[str, Any]:
+        cleaned = str(note or "").strip()
+        row = {
+            "id": self._next_luna_note_id,
+            "chat_id": str(chat_id) if chat_id is not None else None,
+            "note": cleaned,
+            "source": str(source or "luna"),
+            "created_at": datetime.now(UTC),
+        }
+        self._next_luna_note_id += 1
+        self.luna_notes.append(row)
+        return dict(row)
+
+    def get_luna_notes(self, limit: int = 10) -> list[dict[str, Any]]:
+        rows = list(reversed(self.luna_notes))
+        return [dict(r) for r in rows[: max(1, int(limit))]]
 
 
 class PostgresLedgerRepository:
@@ -2470,7 +2505,8 @@ class PostgresLedgerRepository:
         sql = """
             INSERT INTO founder_overrides (task_id, audit_id, nova_verdict, outcome_status, notes)
             VALUES (%s, %s, %s, %s, %s)
-            RETURNING override_id, task_id, audit_id, nova_verdict, outcome_status, notes, created_at
+            RETURNING override_id, task_id, audit_id, nova_verdict,
+                      outcome_status, notes, created_at
         """
         params = (task_id, audit_id, nova_verdict, outcome_status, notes)
         row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
@@ -2610,3 +2646,70 @@ class PostgresLedgerRepository:
                 updated_at = NOW()
         """
         self._run_with_retry(lambda conn: conn.execute(sql, (category, key, value)))
+
+    def _ensure_luna_notes_table(self) -> None:
+        ddl = """
+            CREATE TABLE IF NOT EXISTS luna_notes (
+                id SERIAL PRIMARY KEY,
+                chat_id TEXT NULL,
+                note TEXT NOT NULL,
+                source TEXT NOT NULL DEFAULT 'luna',
+                created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+            )
+        """
+        self._run_with_retry(lambda conn: conn.execute(ddl))
+
+    def save_luna_note(
+        self,
+        note: str,
+        *,
+        chat_id: str | None = None,
+        source: str = "luna",
+    ) -> dict[str, Any]:
+        self._ensure_luna_notes_table()
+        cleaned = str(note or "").strip()
+        sql = """
+            INSERT INTO luna_notes (chat_id, note, source)
+            VALUES (%s, %s, %s)
+            RETURNING id, chat_id, note, source, created_at
+        """
+        row = self._run_with_retry(
+            lambda conn: conn.execute(sql, (chat_id, cleaned, source)).fetchone()
+        )
+        if not row:
+            return {
+                "id": 0,
+                "chat_id": chat_id,
+                "note": cleaned,
+                "source": source,
+                "created_at": datetime.now(UTC),
+            }
+        return {
+            "id": int(row[0]),
+            "chat_id": row[1],
+            "note": str(row[2]),
+            "source": str(row[3]),
+            "created_at": row[4],
+        }
+
+    def get_luna_notes(self, limit: int = 10) -> list[dict[str, Any]]:
+        self._ensure_luna_notes_table()
+        sql = """
+            SELECT id, chat_id, note, source, created_at
+            FROM luna_notes
+            ORDER BY created_at DESC, id DESC
+            LIMIT %s
+        """
+        rows = self._run_with_retry(
+            lambda conn: conn.execute(sql, (max(1, int(limit)),)).fetchall()
+        )
+        return [
+            {
+                "id": int(row[0]),
+                "chat_id": row[1],
+                "note": str(row[2]),
+                "source": str(row[3]),
+                "created_at": row[4],
+            }
+            for row in (rows or [])
+        ]

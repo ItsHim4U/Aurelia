@@ -19,6 +19,7 @@ DEFAULT_CACHE_TTL_SECONDS = 60.0
 DEFAULT_PRIMARY_TIMEOUT_SECONDS = 1.2
 DEFAULT_STANDBY_TIMEOUT_SECONDS = 1.2
 DEFAULT_MAX_TOKENS = 256
+DEFAULT_LUNA_MAX_TOKENS = 650
 
 # Approximate per-1M token rates for fast-lane cost estimation when provider omits cost.
 _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
@@ -79,6 +80,7 @@ class SeatResponse:
     badge: str
     latency_ms: int
     cost_usd: float
+    tool_calls: list[dict[str, Any]] | None = None
 
 
 def build_standby_system_guard(
@@ -251,7 +253,8 @@ class SeatRouter:
         messages: list[dict[str, Any]],
         timeout_seconds: float | None = None,
         max_tokens: int | None = None,
-    ) -> tuple[str, float]:
+        tools: list[dict[str, Any]] | None = None,
+    ) -> tuple[str, float, list[dict[str, Any]] | None]:
         del timeout_seconds  # Per-model httpx.Timeout is used below.
         client = self._get_client()
         headers = {"Content-Type": "application/json"}
@@ -268,8 +271,13 @@ class SeatRouter:
             "temperature": 0.2,
         }
         if "luna" in model_id.lower():
-            payload["reasoning_effort"] = "low"
-            payload["max_tokens"] = min(effective_max_tokens, 320)
+            payload["reasoning_effort"] = "medium"
+            payload["max_tokens"] = (
+                DEFAULT_LUNA_MAX_TOKENS if max_tokens is None else int(max_tokens)
+            )
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
         response = await client.post(
             f"{self._api_base_url}/chat/completions",
             json=payload,
@@ -280,10 +288,14 @@ class SeatRouter:
         data = response.json()
         choices = data.get("choices") or []
         content = ""
+        tool_calls: list[dict[str, Any]] | None = None
         if choices and isinstance(choices[0], Mapping):
             msg = choices[0].get("message") or {}
             if isinstance(msg, Mapping):
                 content = str(msg.get("content") or "").strip()
+                raw_tool_calls = msg.get("tool_calls")
+                if isinstance(raw_tool_calls, list) and raw_tool_calls:
+                    tool_calls = [dict(tc) for tc in raw_tool_calls if isinstance(tc, Mapping)]
 
         usage = data.get("usage") if isinstance(data, Mapping) else None
         if isinstance(usage, Mapping):
@@ -300,7 +312,7 @@ class SeatRouter:
         else:
             cost_usd = 0.0
 
-        return content, cost_usd
+        return content, cost_usd, tool_calls
 
     async def invoke_seat(
         self,
@@ -309,6 +321,7 @@ class SeatRouter:
         force_standby: bool = False,
         *,
         max_tokens: int | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ) -> SeatResponse:
         """Invoke a seat with True Identity enforcement and automatic standby failover."""
         seat = await self.get_seat_config(seat_id)
@@ -330,11 +343,12 @@ class SeatRouter:
         primary_model = _strip_python_prefix(seat.primary_model)
         if not use_standby:
             try:
-                text, cost_usd = await self._call_chat_completions(
+                text, cost_usd, tool_calls = await self._call_chat_completions(
                     model_id=primary_model,
                     messages=list(messages),
                     timeout_seconds=self._primary_timeout_seconds,
                     max_tokens=max_tokens,
+                    tools=tools,
                 )
                 latency_ms = max(1, int((time.perf_counter() - start) * 1000))
                 return SeatResponse(
@@ -346,6 +360,7 @@ class SeatRouter:
                     badge="",
                     latency_ms=latency_ms,
                     cost_usd=cost_usd,
+                    tool_calls=tool_calls,
                 )
             except httpx.HTTPStatusError as exc:
                 response_text = exc.response.text if exc.response is not None else ""
@@ -395,11 +410,12 @@ class SeatRouter:
         standby_messages = [guard_msg, *messages]
 
         standby_start = time.perf_counter()
-        text, cost_usd = await self._call_chat_completions(
+        text, cost_usd, tool_calls = await self._call_chat_completions(
             model_id=standby_model,
             messages=standby_messages,
             timeout_seconds=self._standby_timeout_seconds,
             max_tokens=max_tokens,
+            tools=tools,
         )
         latency_ms = max(1, int((time.perf_counter() - standby_start) * 1000))
         return SeatResponse(
@@ -411,4 +427,5 @@ class SeatRouter:
             badge=badge,
             latency_ms=latency_ms,
             cost_usd=cost_usd,
+            tool_calls=tool_calls,
         )

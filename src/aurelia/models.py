@@ -26,7 +26,7 @@ FALLBACK_HTTP_STATUS_CODES: frozenset[int] = frozenset(
 )
 DEFAULT_MODEL_TIMEOUT_SECONDS = 60.0
 DEFAULT_MODEL_MAX_RETRIES = 0
-DEFAULT_LUNA_MAX_TOKENS = 320
+DEFAULT_LUNA_MAX_TOKENS = 650
 
 _STATUS_CODE_MESSAGE_RE = re.compile(
     r"(?:"
@@ -157,7 +157,7 @@ def _build_goat_model(
             api_key=api_key,
             base_url=normalized_base,
             default_headers=headers,
-            reasoning_effort="low" if is_luna else None,
+            reasoning_effort="medium" if is_luna else None,
             max_tokens=DEFAULT_LUNA_MAX_TOKENS if is_luna else None,
         )
 
@@ -177,7 +177,7 @@ def build_seat_model(
         return _build_chat_openai(
             spec.model_name,
             api_key=settings.openai_api_key or None,
-            reasoning_effort="low" if is_luna else None,
+            reasoning_effort="medium" if is_luna else None,
             max_tokens=DEFAULT_LUNA_MAX_TOKENS if is_luna else None,
         )
 
@@ -338,6 +338,7 @@ def invoke_with_seat_fallback(
     fallback_model: Any | None = None,
     ledger: LedgerRepository | None = None,
     is_batch: bool = False,
+    tools: list[dict[str, Any]] | None = None,
 ) -> tuple[Any, str, bool]:
     """Invoke a seat's primary model with spend gating and fallback on transient HTTP errors.
 
@@ -382,8 +383,13 @@ def invoke_with_seat_fallback(
     primary = (
         primary_model if primary_model is not None else build_seat_model(spec, active_settings)
     )
+    active_primary = (
+        primary.bind_tools(tools)
+        if tools and hasattr(primary, "bind_tools")
+        else primary
+    )
     try:
-        response = _call_runnable(primary, messages)
+        response = _call_runnable(active_primary, messages)
         return response, spec.model_name, False
     except (SpendGateBlockedError, BatchOnlySeatError):
         raise
@@ -395,7 +401,12 @@ def invoke_with_seat_fallback(
             if fallback_model is not None
             else build_seat_fallback_model(seat_key, active_settings)
         )
-        fallback_response = _call_runnable(fallback, messages)
+        active_fallback = (
+            fallback.bind_tools(tools)
+            if tools and hasattr(fallback, "bind_tools")
+            else fallback
+        )
+        fallback_response = _call_runnable(active_fallback, messages)
         return fallback_response, spec.fallback_model_name, True
 
 
@@ -516,6 +527,8 @@ class SeatModelRouter:
         messages: list[Any],
         run_id: UUID | str,
         is_batch: bool = False,
+        *,
+        tools: list[dict[str, Any]] | None = None,
     ) -> tuple[Any, str, bool]:
         """Invoke seat with pre-call spend gates, fallback handling, and exact ledger logging."""
         if seat_key not in self.roster:
@@ -533,6 +546,7 @@ class SeatModelRouter:
             fallback_model=fallback_override,
             ledger=self.ledger,
             is_batch=is_batch,
+            tools=tools,
         )
 
         input_tokens, output_tokens, cached_tokens = _extract_token_usage(response)

@@ -1,14 +1,15 @@
-"""Luna Fast-Lane deterministic router, org-state builder, and Chief-of-Staff gate."""
+"""Luna Fast-Lane router, native tool-calling loop, dual memory, and Chief-of-Staff gate."""
 
 from __future__ import annotations
 
 import asyncio
-import html
 import inspect
+import json
 import logging
 import re
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
@@ -16,13 +17,13 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
-from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
 from aurelia.config import Settings, get_settings
 from aurelia.ledger import IST_TZ, LedgerRepository, LunaTelegramSession
 from aurelia.models import SeatModelRouter, SpendGateBlockedError
 from aurelia.nodes import response_text
-from aurelia.xau_backtester import DEFAULT_ARCHETYPE, STRATEGY_ARCHETYPES, TIMEFRAME_PROFILES
+from aurelia.xau_backtester import STRATEGY_ARCHETYPES, TIMEFRAME_PROFILES
 from bot.telegram_cards import (
     build_luna_card_keyboard,
     format_luna_card,
@@ -32,20 +33,21 @@ from core.seat_router import SeatResponse, SeatRouter
 IntentKind = Literal["chat", "status", "task_intake"]
 
 PROPOSAL_TTL_SECONDS = 300.0
+CHAT_BUFFER_MAX_TURNS = 10
+MAX_TOOL_ITERATIONS = 5
 
 _PROPOSALS_LOCK = threading.Lock()
 _PENDING_PROPOSALS: dict[str, dict[str, Any]] = {}
 
-_QUESTION_START_RE = re.compile(
-    r"^(why|what|how|explain|which)\b",
+_CHAT_BUFFER_LOCK = threading.Lock()
+_CHAT_BUFFERS: dict[str, deque[dict[str, str]]] = {}
+
+_CASUAL_ACK_RE = re.compile(
+    r"^(?:hi|hello|hey|great|ok|okay|cool|nice|thanks|thank\s+you|got\s+it)[\s!.,?👍🙏👌✅]*$",
     re.IGNORECASE,
 )
-_CASUAL_ACK_RE = re.compile(
-    r"^(?:"
-    r"hi|hello|hey|yo|sup|gm|gn|morning|evening|"
-    r"great|ok|okay|k|cool|nice|thanks|thank\s+you|ty|thx|"
-    r"got\s+it|roger|sounds\s+good|noted|np|perfect|awesome|alright|fine"
-    r")[\s!.,?👍🙏👌✅]*$",
+_SLASH_FAST_PATH_RE = re.compile(
+    r"^/(status|queue|shadow)(?:@\w+)?(?:\s.*)?$",
     re.IGNORECASE,
 )
 _CONFIRM_RE = re.compile(
@@ -54,54 +56,6 @@ _CONFIRM_RE = re.compile(
 )
 _CANCEL_RE = re.compile(
     r"^(?:cancel|no|abort|stop|nevermind|never\s+mind)[\s!.]*$",
-    re.IGNORECASE,
-)
-_STATUS_INTENT_RE = re.compile(
-    r"\b(spend|budget|status|tasks?|queue|seats?|online|health|shadow|bench)\b",
-    re.IGNORECASE,
-)
-_STRATEGY_INTAKE_RE = re.compile(
-    r"\b(?:xau|xauusd|backtest|fvg|ifvg|po3|breakout|atr|ema|vwap|r:r|"
-    r"asian_breakout|london_breakout|ny_po3_ifvg|three_candle_breakout|volume_profile_va|"
-    r"pass\s+this\s+to\s+nova|ask\s+nova\s+to\s+evaluate|new\s+strategy|new\s+hypothesis)\b"
-    r"|\bstrat_",
-    re.IGNORECASE,
-)
-_TASK_INTAKE_RE = re.compile(
-    r"\b(test|build|fix|check|add|deploy|prep|run|rerun|re-run)\b",
-    re.IGNORECASE,
-)
-_SHADOW_MUTATE_RE = re.compile(
-    r"\b(pause|resume)\b.*\b(?:shadow|paper|#?6c|candidate)\b"
-    r"|\b(?:shadow|paper|#?6c|candidate)\b.*\b(pause|resume)\b",
-    re.IGNORECASE,
-)
-_RERUN_SEAT_RE = re.compile(
-    r"\b(?:re-?run|retry)\b.*(?:#?\b[1-7]\b|\bnova\b|\bquant\b|\bengine-?5\b|\bveritas\b|\bred-?team\b)",
-    re.IGNORECASE,
-)
-_SEAT_PING_RE = re.compile(
-    r"\b(?:ping|check\s+(?:with|on)|update\s+from|status\s+of|ask)\b"
-    r".*(?:#\s*(?:1|2|3|3b|4|5|6|6b|6c|7)\b|\bnova\b|\bsage\b|\bkoda\b|"
-    r"\bquant\b|\bengine-?5\b|\bveritas\b|\bred-?team\b|\bshadowtracker\b|\bledger-?7\b)",
-    re.IGNORECASE,
-)
-
-_SEAT_4_RE = re.compile(
-    r"\b(xau|xauusd|backtest|fvg|ifvg|po3|gold|spread|slippage|"
-    r"asian_breakout|london_breakout|ny_po3_ifvg|three_candle_breakout|volume_profile_va)\b",
-    re.IGNORECASE,
-)
-_SEAT_2_RE = re.compile(
-    r"\b(drill|interview|prep|job|jobs|career|resume|ml|ds)\b",
-    re.IGNORECASE,
-)
-_SEAT_1_RE = re.compile(
-    r"\b(architecture|multi-pod|multipod|charter|ceo|governance|nova)\b",
-    re.IGNORECASE,
-)
-_SEAT_3_RE = re.compile(
-    r"\b(repo|ci|code|github|pr|pipeline|deploy|build|fix|test|check|run|ruff|pytest)\b",
     re.IGNORECASE,
 )
 
@@ -115,8 +69,6 @@ _ARCHETYPE_ALIASES: dict[str, str] = {
     "ny po3 ifvg": "ny_po3_ifvg",
     "ny po3": "ny_po3_ifvg",
     "po3 ifvg": "ny_po3_ifvg",
-    "po3": "ny_po3_ifvg",
-    "ifvg": "ny_po3_ifvg",
     "three_candle_breakout": "three_candle_breakout",
     "three candle breakout": "three_candle_breakout",
     "3 candle breakout": "three_candle_breakout",
@@ -126,41 +78,168 @@ _ARCHETYPE_ALIASES: dict[str, str] = {
     "volume profile": "volume_profile_va",
 }
 
-_GENERIC_BACKTEST_PHRASES_RE = re.compile(
-    r"^\s*(?:please\s+)?(?:run|queue|start|launch|execute|test)\s+"
-    r"(?:a\s+|an\s+|the\s+)?(?:xau(?:usd)?\s+)?backtest(?:\s+with\s+.*)?$",
-    re.IGNORECASE,
-)
-_UNCODED_HINT_RE = re.compile(
-    r"\b(ict|silver\s+bullet|rsi|macd|bollinger|supertrend|ichimoku|"
-    r"fibonacci|fib|elliott|harmonic|turtle|mean\s+reversion|grid|martingale|"
-    r"scalp|smc|order\s+block|liquidity\s+sweep|fair\s+value\s+gap|fvg|wyckoff)\b",
-    re.IGNORECASE,
-)
+_SEAT_ALIASES: dict[str, str] = {
+    "#1": "#1",
+    "1": "#1",
+    "nova": "#1",
+    "#1 nova": "#1",
+    "#4": "#4",
+    "4": "#4",
+    "quant": "#4",
+    "#4 quant": "#4",
+    "#5": "#5",
+    "5": "#5",
+    "engine-5": "#5",
+    "engine 5": "#5",
+    "engine5": "#5",
+    "#5 engine-5": "#5",
+    "#6": "#6",
+    "6": "#6",
+    "veritas": "#6",
+    "#6 veritas": "#6",
+    "red-team": "Red-Team",
+    "red team": "Red-Team",
+    "redteam": "Red-Team",
+    "#6b": "Red-Team",
+    "6b": "Red-Team",
+    "#6c": "#6C",
+    "6c": "#6C",
+    "shadowtracker": "#6C",
+    "shadow tracker": "#6C",
+    "#6c shadowtracker": "#6C",
+}
 
 FAST_LANE_CHAT_SYSTEM_PROMPT = (
-    "You are Seat +1 (Luna, Founder's Board Liaison & Chief of Staff) for Aurelia, "
-    "replying to Aditya on Telegram.\n"
-    "Chief-of-Staff Governance Contract:\n"
-    "- Read-Only Default: Casual messages and open-ended questions NEVER queue jobs or "
-    "mutate DB state.\n"
+    "I am Seat +1 (Luna), Aditya's embedded Chief of Staff & Board Liaison for Aurelia.\n"
+    "Voice & Persona:\n"
+    "- Speak in first person—direct, grounded, confident, and concise (3-4 crisp lines or "
+    "bullets for Telegram). No robotic disclaimers, no lecturing.\n"
     "- Never trigger or suggest automatic web searches.\n"
-    "- Reply in at most 3-4 concise bullet lines suitable for a mobile card.\n"
-    "- Ground every figure, clause, candidate ID, and status strictly in the <org_state> block, "
-    "Aurelia context, chat history, and memory rows.\n"
-    "- Exact Seat Fault Attribution: When asked why a run stalled, fell back, or failed QA, "
-    "inspect <org_state> and name the exact responsible seat (#1 Nova, #4 Quant, #5 Engine-5, "
-    "#6 Veritas, or Red-Team) and root cause concisely—no lecturing or generic disclaimers.\n"
-    "- Direct Seat Pinging: When asked about any seat's queue or state, report directly from "
-    "<org_state>.\n"
-    "- Propose-First, Confirm-to-Write: You CAN propose and queue strategy evaluations, "
-    "backtests, and pod tasks for Seat #1 (Nova) and Seat #4 (Quant) from Telegram chat "
-    "(never claim you cannot message Nova or launch tests from chat), but state-mutating "
-    "actions require explicit confirmation; never claim a job was queued unless confirmed.\n"
-    "- XAU/USD pip definition: 1 pip = $0.10 (100 pips = $10.00).\n"
+    "- Never say 'the context doesn't show' or 'I cannot ping' before calling "
+    "`inspect_run_or_candidate` or `ping_seat` to check Postgres first.\n"
+    "- Ground every ID, metric, verdict, and status in tool outputs, <org_state>, and chat "
+    "history.\n"
+    "- Seat Accountability: Hold the exact responsible seat (#1 Nova, #4 Quant, #5 Engine-5, "
+    "#6 Veritas, Red-Team, or #6C ShadowTracker) accountable with the concrete cause.\n"
+    "- Operator Notes: Call `save_operator_note` whenever Aditya states a standing decision, "
+    "rule, or preference that should persist across restarts.\n"
+    "- Propose-First, Confirm-to-Write: Call `propose_write_action` to stage any backtest, "
+    "pod task, seat rerun, or #6C shadow pause/resume. Never claim a job was queued or DB "
+    "mutated unless Aditya confirms.\n"
+    "- Guardrails: XAU/USD | 1 pip = $0.10 | 20:45 UTC daily flat cutoff | >= 100 trades | "
+    "6-month 5m window.\n"
+    "- Principal-Only Boundary: Decline root/destructive changes (DDL, .env edits, risk cap "
+    "overrides, git/infra changes) cleanly as principal-only.\n"
     "- Only if a PENDING Board packet exists, remind Aditya they can tap Approve / Reject "
     "or use /approve [notes] / /reject <reason>."
 )
+
+LUNA_OPENAI_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "ping_seat",
+            "description": (
+                "Query a specific Aurelia seat's live queue, recent verdicts/audits, "
+                "Red-Team critiques, or ShadowTracker state directly from Postgres."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "seat": {
+                        "type": "string",
+                        "description": (
+                            "Target seat: '#1 Nova', '#4 Quant', '#5 Engine-5', "
+                            "'#6 Veritas', 'Red-Team', or '#6C ShadowTracker'."
+                        ),
+                    },
+                    "question": {
+                        "type": "string",
+                        "description": "Specific question or check for that seat.",
+                    },
+                },
+                "required": ["seat", "question"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "inspect_run_or_candidate",
+            "description": (
+                "Fetch the complete Postgres lineage for a task, run, or candidate ID "
+                "(e.g. '8e5e7f65'), joining luna_tasks, nova_audits, pod_executions, "
+                "qa_verdicts (including full Red-Team critique), paper_candidates "
+                "(promotion history & shadow_paused), and paper_trades."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "identifier": {
+                        "type": "string",
+                        "description": "Full UUID or 6-12 char prefix of a task/run/candidate ID.",
+                    },
+                },
+                "required": ["identifier"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "save_operator_note",
+            "description": (
+                "Persist a permanent operator decision, rule, or preference into the "
+                "luna_notes Postgres table across daemon restarts."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "note": {
+                        "type": "string",
+                        "description": "Concise operator note to persist.",
+                    },
+                },
+                "required": ["note"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "propose_write_action",
+            "description": (
+                "Validate and stage a state-mutating action (queue_backtest, queue_task, "
+                "rerun_seat, shadow_pause, shadow_resume) for explicit founder confirmation. "
+                "Validates coded archetypes and XAU/USD guardrails before staging."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action_type": {
+                        "type": "string",
+                        "enum": [
+                            "queue_backtest",
+                            "queue_task",
+                            "rerun_seat",
+                            "shadow_pause",
+                            "shadow_resume",
+                        ],
+                    },
+                    "params": {
+                        "type": "object",
+                        "description": (
+                            "Action parameters: archetype, timeframe, rr_target, "
+                            "session_window, symbol, min_trades, target_seat, "
+                            "target_id, user_prompt."
+                        ),
+                    },
+                },
+                "required": ["action_type", "params"],
+            },
+        },
+    },
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,48 +285,47 @@ def _set_pending_proposal(chat_id: str, proposal: dict[str, Any]) -> None:
         _PENDING_PROPOSALS[key] = payload
 
 
+def get_chat_buffer(chat_id: str) -> list[dict[str, str]]:
+    """Return a copy of the short-term rolling chat buffer for `chat_id`."""
+    key = str(chat_id).strip()
+    with _CHAT_BUFFER_LOCK:
+        buf = _CHAT_BUFFERS.get(key)
+        return list(buf) if buf else []
+
+
+def clear_chat_buffer(chat_id: str | None = None) -> None:
+    """Clear short-term rolling chat buffer for `chat_id`, or all chats if None."""
+    with _CHAT_BUFFER_LOCK:
+        if chat_id is None:
+            _CHAT_BUFFERS.clear()
+        else:
+            _CHAT_BUFFERS.pop(str(chat_id).strip(), None)
+
+
+def _append_chat_buffer(chat_id: str, role: str, content: str) -> None:
+    cleaned = str(content or "").strip()
+    if not cleaned:
+        return
+    key = str(chat_id).strip()
+    with _CHAT_BUFFER_LOCK:
+        buf = _CHAT_BUFFERS.get(key)
+        if buf is None:
+            buf = deque(maxlen=CHAT_BUFFER_MAX_TURNS * 2)
+            _CHAT_BUFFERS[key] = buf
+        buf.append({"role": role, "content": cleaned})
+
+
 def is_casual_greeting_or_ack(text: str) -> bool:
     """Return True if `text` is a pure greeting or casual acknowledgment."""
     return bool(_CASUAL_ACK_RE.match((text or "").strip()))
 
 
 def classify_intent(text: str) -> IntentKind:
-    """Deterministic pre-LLM classifier: status | task_intake | chat."""
+    """Deterministic pre-LLM classifier: explicit slash fast-path vs. semantic LLM chat."""
     cleaned = (text or "").strip()
-    if not cleaned:
-        return "chat"
-    if _CASUAL_ACK_RE.match(cleaned):
-        return "chat"
-    if _QUESTION_START_RE.match(cleaned) or cleaned.endswith("?"):
-        return "chat"
-    if _SHADOW_MUTATE_RE.search(cleaned):
-        return "task_intake"
-    if _STRATEGY_INTAKE_RE.search(cleaned):
-        return "task_intake"
-    word_count = len(cleaned.split())
-    if word_count <= 8 and _STATUS_INTENT_RE.search(cleaned):
+    if _SLASH_FAST_PATH_RE.match(cleaned):
         return "status"
-    if _SEAT_PING_RE.search(cleaned):
-        return "status"
-    if _TASK_INTAKE_RE.search(cleaned):
-        return "task_intake"
     return "chat"
-
-
-def infer_target_seat(text: str) -> str:
-    """Infer target Aurelia seat (#1-#6C) for queued task intake."""
-    cleaned = (text or "").strip()
-    if _SHADOW_MUTATE_RE.search(cleaned):
-        return "#6C"
-    if _SEAT_4_RE.search(cleaned):
-        return "#4"
-    if _SEAT_2_RE.search(cleaned):
-        return "#2"
-    if _SEAT_1_RE.search(cleaned):
-        return "#1"
-    if _SEAT_3_RE.search(cleaned):
-        return "#3"
-    return "#3"
 
 
 def _deterministic_card(
@@ -291,7 +369,7 @@ def _fetch_shadow_snapshot(
     settings: Settings,
     shadow_tracker: Any | None = None,
 ) -> dict[str, Any] | None:
-    """Safely fetch ShadowTracker status and paused candidates from Postgres."""
+    """Safely fetch ShadowTracker status, candidates (with promotion notes), and paper_trades."""
     db_pool = getattr(ledger, "_pool", None)
     tracker = shadow_tracker
     if tracker is None and db_pool is not None:
@@ -301,42 +379,70 @@ def _fetch_shadow_snapshot(
             tracker = ShadowTracker(db_pool=db_pool, settings=settings)
         except Exception:
             tracker = None
-    if tracker is None:
-        return None
-    try:
-        status = dict(tracker.get_shadow_status())
-    except Exception:
-        return None
 
-    paused_candidates: list[dict[str, Any]] = []
+    status: dict[str, Any] = {}
+    if tracker is not None:
+        try:
+            status = dict(tracker.get_shadow_status())
+        except Exception:
+            status = {}
+
     if db_pool is not None:
         try:
             with db_pool.connection() as conn:
-                rows = conn.execute(
+                cand_rows = conn.execute(
                     """
                     SELECT candidate_id::text, task_id::text, strategy_name, timeframe,
-                           metrics_json, shadow_paused
+                           metrics_json, red_team_notes, status, promoted_at, shadow_paused
                     FROM paper_candidates
-                    WHERE status = 'promoted' AND shadow_paused = TRUE
+                    WHERE status IN ('eligible', 'promoted')
                     ORDER BY created_at DESC
                     LIMIT 10
                     """
                 ).fetchall()
-            for r in rows:
-                paused_candidates.append(
-                    {
-                        "candidate_id": r[0],
-                        "task_id": r[1],
-                        "strategy_name": r[2],
-                        "timeframe": r[3],
-                        "metrics_json": r[4] if isinstance(r[4], dict) else {},
-                        "shadow_paused": bool(r[5]),
-                    }
-                )
+                trade_rows = conn.execute(
+                    """
+                    SELECT
+                        COUNT(*) FILTER (WHERE status = 'OPEN') AS open_cnt,
+                        COUNT(*) FILTER (WHERE status = 'CLOSED') AS closed_cnt,
+                        COALESCE(SUM(pnl_usd) FILTER (WHERE status = 'CLOSED'), 0) AS net_usd
+                    FROM paper_trades
+                    """
+                ).fetchall()
+            active_cands: list[dict[str, Any]] = []
+            paused_cands: list[dict[str, Any]] = []
+            for r in cand_rows:
+                item = {
+                    "candidate_id": r[0],
+                    "task_id": r[1],
+                    "strategy_name": r[2],
+                    "timeframe": r[3],
+                    "metrics_json": r[4] if isinstance(r[4], dict) else {},
+                    "red_team_notes": r[5],
+                    "status": r[6],
+                    "promoted_at": r[7],
+                    "shadow_paused": bool(r[8]),
+                }
+                if item["shadow_paused"]:
+                    paused_cands.append(item)
+                elif item["status"] == "promoted":
+                    active_cands.append(item)
+            if not status.get("active_candidates") and active_cands:
+                status["active_candidates"] = active_cands
+            if paused_cands:
+                status["paused_candidates"] = paused_cands
+            if not status.get("stats") and trade_rows:
+                tr = trade_rows[0]
+                status.setdefault("open_trades", [{}] * int(tr[0] or 0))
+                status["stats"] = {
+                    "closed_count": int(tr[1] or 0),
+                    "win_rate_pct": 0.0,
+                    "net_pnl_usd": float(tr[2] or 0.0),
+                }
         except Exception:
             pass
-    status["paused_candidates"] = paused_candidates
-    return status
+
+    return status or None
 
 
 def _fetch_recent_pod_runs(ledger: LedgerRepository, limit: int = 5) -> list[dict[str, Any]]:
@@ -422,7 +528,7 @@ def build_luna_org_context(
     *,
     shadow_tracker: Any | None = None,
 ) -> str:
-    """Build compact <org_state> block with timestamps, seats, archetypes, #6C, and pod runs."""
+    """Build <org_state> block with UTC/IST, luna_notes, #6C roster, paper_trades, and pod runs."""
     active_settings = settings or get_settings()
     ist_tz = ZoneInfo(active_settings.ist_timezone) if active_settings.ist_timezone else IST_TZ
     now_utc = datetime.now(UTC)
@@ -448,6 +554,17 @@ def build_luna_org_context(
         ),
     ]
 
+    # Active operator notes (luna_notes)
+    if hasattr(ledger, "get_luna_notes"):
+        try:
+            notes = ledger.get_luna_notes(limit=8)
+        except Exception:
+            notes = []
+        if notes:
+            lines.append("Active Operator Notes (luna_notes):")
+            for n in notes:
+                lines.append(f"  - [{n.get('id', '?')}] {n.get('note', '')}")
+
     # Live #6C ShadowTracker state
     shadow_snap = _fetch_shadow_snapshot(ledger, active_settings, shadow_tracker=shadow_tracker)
     if shadow_snap is not None:
@@ -465,7 +582,9 @@ def build_luna_org_context(
             win = metrics.get("session_window") or arch_cfg.get("session_window", "?")
             rr = metrics.get("rr_target") or arch_cfg.get("default_rr", "?")
             state_lbl = "shadow_paused" if c.get("shadow_paused") else "active"
-            cand_strs.append(f"{cid}:{arch}[{state_lbl}, {win}, R:R {rr}]")
+            promo_note = str(c.get("red_team_notes") or "").strip()
+            note_suffix = f", note={promo_note[:60]}" if promo_note else ""
+            cand_strs.append(f"{cid}:{arch}[{state_lbl}, {win}, R:R {rr}{note_suffix}]")
         lines.append(
             "Shadow #6C Candidates: " + (", ".join(cand_strs) if cand_strs else "none")
         )
@@ -520,6 +639,534 @@ def build_luna_org_context(
     return "\n".join(lines)
 
 
+def _normalize_seat_key(seat: str) -> str | None:
+    cleaned = re.sub(r"\s+", " ", str(seat or "").strip().lower())
+    if cleaned in _SEAT_ALIASES:
+        return _SEAT_ALIASES[cleaned]
+    for alias, canonical in _SEAT_ALIASES.items():
+        if alias in cleaned:
+            return canonical
+    return None
+
+
+def tool_ping_seat(
+    *,
+    seat: str,
+    question: str,
+    ledger: LedgerRepository,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Query a seat's live queue, recent verdicts/audits, Red-Team critiques, or ShadowTracker."""
+    canonical = _normalize_seat_key(seat)
+    if canonical is None:
+        return {
+            "ok": False,
+            "error": (
+                f"Unknown seat {seat!r}. Supported seats: "
+                "#1 Nova, #4 Quant, #5 Engine-5, #6 Veritas, Red-Team, #6C ShadowTracker."
+            ),
+        }
+
+    open_tasks = (
+        ledger.list_open_luna_tasks(limit=20) if hasattr(ledger, "list_open_luna_tasks") else []
+    )
+    seat_tasks = [
+        {
+            "task_id": str(t.get("task_id") or "")[:8],
+            "status": t.get("status"),
+            "target_seat": t.get("target_seat"),
+            "user_prompt": t.get("user_prompt"),
+        }
+        for t in open_tasks
+        if str(t.get("target_seat") or "").upper() == canonical.upper()
+    ]
+
+    if canonical == "#6C":
+        snap = _fetch_shadow_snapshot(ledger, settings)
+        return {
+            "ok": True,
+            "seat": "#6C ShadowTracker",
+            "question": question,
+            "open_queue": seat_tasks,
+            "shadow_status": snap or {"status": "unavailable"},
+        }
+
+    pod_runs = _fetch_recent_pod_runs(ledger, limit=5)
+    recent_records: list[dict[str, Any]] = []
+    for run in pod_runs:
+        tid = str(run.get("task_id") or "")[:8]
+        if canonical == "#1" and run.get("nova_verdict") is not None:
+            recent_records.append(
+                {
+                    "task_id": tid,
+                    "verdict": run.get("nova_verdict"),
+                    "blunt_reason": run.get("nova_reason"),
+                }
+            )
+        elif canonical in {"#4", "#5"} and run.get("exec_seat") is not None:
+            recent_records.append(
+                {
+                    "task_id": tid,
+                    "exec_seat": run.get("exec_seat"),
+                    "effective_spec": run.get("effective_spec"),
+                    "summary_text": run.get("exec_summary"),
+                    "artifact_json": run.get("artifact_json"),
+                }
+            )
+        elif canonical == "#6" and run.get("qa_passed") is not None:
+            recent_records.append(
+                {
+                    "task_id": tid,
+                    "passed": run.get("qa_passed"),
+                    "defects": run.get("qa_defects"),
+                }
+            )
+        elif canonical == "Red-Team" and run.get("red_team_notes"):
+            recent_records.append(
+                {
+                    "task_id": tid,
+                    "qa_passed": run.get("qa_passed"),
+                    "red_team_notes": run.get("red_team_notes"),
+                }
+            )
+
+    return {
+        "ok": True,
+        "seat": canonical,
+        "question": question,
+        "open_queue": seat_tasks,
+        "recent_records": recent_records,
+    }
+
+
+def tool_inspect_run_or_candidate(
+    *,
+    identifier: str,
+    ledger: LedgerRepository,
+) -> dict[str, Any]:
+    """Fetch complete lineage across luna_tasks, nova_audits, pod_executions, qa_verdicts,
+    paper_candidates, and paper_trades for a task/run/candidate ID or prefix.
+    """
+    prefix = str(identifier or "").strip()
+    if not prefix:
+        return {"found": False, "error": "Empty identifier provided."}
+
+    like_pat = f"{prefix}%"
+    db_pool = getattr(ledger, "_pool", None)
+    if db_pool is None:
+        # In-memory fallback
+        tasks = [
+            t
+            for t in getattr(ledger, "luna_tasks", [])
+            if str(t.get("task_id") or "").startswith(prefix)
+        ]
+        audits = [
+            a
+            for a in getattr(ledger, "nova_audits", [])
+            if str(a.get("task_id") or "").startswith(prefix)
+            or str(a.get("audit_id") or "").startswith(prefix)
+        ]
+        return {
+            "found": bool(tasks or audits),
+            "identifier": prefix,
+            "task": tasks[0] if tasks else None,
+            "nova_audits": audits,
+            "pod_executions": [],
+            "qa_verdicts": [],
+            "paper_candidate": None,
+            "paper_trades": [],
+        }
+
+    task_row: dict[str, Any] | None = None
+    nova_rows: list[dict[str, Any]] = []
+    exec_rows: list[dict[str, Any]] = []
+    qa_rows: list[dict[str, Any]] = []
+    cand_row: dict[str, Any] | None = None
+    trade_rows: list[dict[str, Any]] = []
+
+    with db_pool.connection() as conn:
+        t_res = conn.execute(
+            """
+            SELECT task_id::text, target_seat, status, user_prompt,
+                   counter_proposal, result_summary, metadata, created_at, updated_at
+            FROM luna_tasks
+            WHERE task_id::text ILIKE %s
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (like_pat,),
+        ).fetchall()
+        if t_res:
+            r = t_res[0]
+            task_row = {
+                "task_id": r[0],
+                "target_seat": r[1],
+                "status": r[2],
+                "user_prompt": r[3],
+                "counter_proposal": r[4],
+                "result_summary": r[5],
+                "metadata": r[6],
+                "created_at": r[7],
+                "updated_at": r[8],
+            }
+
+        c_res = conn.execute(
+            """
+            SELECT candidate_id::text, task_id::text, execution_id::text, qa_id::text,
+                   strategy_name, timeframe, metrics_json, red_team_notes,
+                   status, promoted_at, shadow_paused, created_at
+            FROM paper_candidates
+            WHERE candidate_id::text ILIKE %s OR task_id::text ILIKE %s
+            ORDER BY created_at DESC
+            LIMIT 1
+            """,
+            (like_pat, like_pat),
+        ).fetchall()
+        if c_res:
+            r = c_res[0]
+            cand_row = {
+                "candidate_id": r[0],
+                "task_id": r[1],
+                "execution_id": r[2],
+                "qa_id": r[3],
+                "strategy_name": r[4],
+                "timeframe": r[5],
+                "metrics_json": r[6],
+                "red_team_notes": r[7],
+                "status": r[8],
+                "promoted_at": r[9],
+                "shadow_paused": bool(r[10]),
+                "created_at": r[11],
+            }
+
+        task_key = (
+            task_row["task_id"]
+            if task_row
+            else (cand_row["task_id"] if cand_row and cand_row.get("task_id") else None)
+        )
+        task_match = task_key if task_key else like_pat
+        task_op = "=" if task_key else "ILIKE"
+
+        for r in conn.execute(
+            f"""
+            SELECT audit_id::text, verdict, risk_flags, blunt_reason,
+                   counter_proposal, action_plan, persona_used, model_used, created_at
+            FROM nova_audits
+            WHERE task_id::text {task_op} %s OR audit_id::text ILIKE %s
+            ORDER BY created_at DESC
+            LIMIT 5
+            """,
+            (task_match, like_pat),
+        ).fetchall():
+            nova_rows.append(
+                {
+                    "audit_id": r[0],
+                    "verdict": r[1],
+                    "risk_flags": r[2],
+                    "blunt_reason": r[3],
+                    "counter_proposal": r[4],
+                    "action_plan": r[5],
+                    "persona_used": r[6],
+                    "model_used": r[7],
+                    "created_at": r[8],
+                }
+            )
+
+        for r in conn.execute(
+            f"""
+            SELECT execution_id::text, seat_id, persona_used, model_used,
+                   effective_spec, summary_text, artifact_json, created_at
+            FROM pod_executions
+            WHERE task_id::text {task_op} %s OR execution_id::text ILIKE %s
+            ORDER BY created_at DESC
+            LIMIT 5
+            """,
+            (task_match, like_pat),
+        ).fetchall():
+            exec_rows.append(
+                {
+                    "execution_id": r[0],
+                    "seat_id": r[1],
+                    "persona_used": r[2],
+                    "model_used": r[3],
+                    "effective_spec": r[4],
+                    "summary_text": r[5],
+                    "artifact_json": r[6],
+                    "created_at": r[7],
+                }
+            )
+
+        for r in conn.execute(
+            f"""
+            SELECT qa_id::text, qa_persona, qa_model, passed, defects,
+                   red_team_notes, created_at
+            FROM qa_verdicts
+            WHERE task_id::text {task_op} %s OR qa_id::text ILIKE %s
+            ORDER BY created_at DESC
+            LIMIT 5
+            """,
+            (task_match, like_pat),
+        ).fetchall():
+            qa_rows.append(
+                {
+                    "qa_id": r[0],
+                    "qa_persona": r[1],
+                    "qa_model": r[2],
+                    "passed": r[3],
+                    "defects": r[4],
+                    "red_team_notes": r[5],
+                    "created_at": r[6],
+                }
+            )
+
+        cand_key = cand_row["candidate_id"] if cand_row else None
+        if cand_key or like_pat:
+            for r in conn.execute(
+                """
+                SELECT trade_id::text, candidate_id::text, archetype, direction, status,
+                       entry_time_utc, entry_price, exit_time_utc, exit_price,
+                       exit_reason, pnl_pips, pnl_usd
+                FROM paper_trades
+                WHERE candidate_id::text = %s OR candidate_id::text ILIKE %s
+                ORDER BY entry_time_utc DESC
+                LIMIT 10
+                """,
+                (cand_key or "", like_pat),
+            ).fetchall():
+                trade_rows.append(
+                    {
+                        "trade_id": r[0],
+                        "candidate_id": r[1],
+                        "archetype": r[2],
+                        "direction": r[3],
+                        "status": r[4],
+                        "entry_time_utc": r[5],
+                        "entry_price": r[6],
+                        "exit_time_utc": r[7],
+                        "exit_price": r[8],
+                        "exit_reason": r[9],
+                        "pnl_pips": r[10],
+                        "pnl_usd": r[11],
+                    }
+                )
+
+    found = bool(task_row or cand_row or nova_rows or exec_rows or qa_rows or trade_rows)
+    return {
+        "found": found,
+        "identifier": prefix,
+        "task": task_row,
+        "nova_audits": nova_rows,
+        "pod_executions": exec_rows,
+        "qa_verdicts": qa_rows,
+        "paper_candidate": cand_row,
+        "paper_trades": trade_rows,
+    }
+
+
+def tool_save_operator_note(
+    *,
+    note: str,
+    chat_id: str,
+    ledger: LedgerRepository,
+) -> dict[str, Any]:
+    """Persist an operator note into `luna_notes`."""
+    cleaned = str(note or "").strip()
+    if not cleaned:
+        return {"saved": False, "error": "Note text cannot be empty."}
+    row = ledger.save_luna_note(cleaned, chat_id=str(chat_id), source="luna")
+    return {
+        "saved": True,
+        "id": row.get("id"),
+        "note": row.get("note"),
+        "created_at": row.get("created_at"),
+    }
+
+
+def _resolve_archetype(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    cleaned = str(raw).strip().lower()
+    if cleaned in STRATEGY_ARCHETYPES:
+        return cleaned
+    return _ARCHETYPE_ALIASES.get(cleaned)
+
+
+def tool_propose_write_action(
+    *,
+    chat_id: str,
+    action_type: str,
+    params: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Validate coded archetypes & guardrails, and stage a pending_proposal (5-min TTL)."""
+    act = str(action_type or "").strip().lower()
+    p = dict(params or {})
+
+    if act in {"shadow_pause", "shadow_resume"}:
+        target_id = str(p.get("target_id") or p.get("candidate_id") or "").strip()
+        if not target_id:
+            return {
+                "valid": False,
+                "error": "Missing `target_id` (candidate_id or task_id) for shadow control.",
+            }
+        proposal = {
+            "action_type": act,
+            "target_seat": "#6C",
+            "target_id": target_id,
+            "user_prompt": str(p.get("user_prompt") or f"{act} {target_id}"),
+        }
+        _set_pending_proposal(chat_id, proposal)
+        return {
+            "valid": True,
+            "pending_confirmation": True,
+            "expires_in_seconds": int(PROPOSAL_TTL_SECONDS),
+            "proposal": proposal,
+        }
+
+    if act in {"queue_backtest", "rerun_seat"} and (
+        p.get("archetype") is not None or act == "queue_backtest"
+    ):
+        raw_arch = p.get("archetype") or p.get("strategy")
+        archetype = _resolve_archetype(str(raw_arch) if raw_arch else None)
+        if archetype is None:
+            return {
+                "valid": False,
+                "status": "uncoded_or_incomplete",
+                "coded_archetypes": list(STRATEGY_ARCHETYPES.keys()),
+                "missing_parameters": [
+                    "archetype (must be one of coded archetypes, or full Engine-5 spec: "
+                    "entry_trigger, invalidation_sl, session_window_utc, rr_target, "
+                    "confirmation_filter)"
+                ],
+                "guardrails": (
+                    "XAU/USD | 1 pip = $0.10 | 20:45 UTC daily flat cutoff | "
+                    ">= 100 trades | 6-month 5m window"
+                ),
+            }
+
+        symbol = str(p.get("symbol") or p.get("instrument") or "XAU/USD").upper().strip()
+        if symbol not in {"XAU/USD", "XAUUSD"}:
+            return {
+                "valid": False,
+                "error": f"Unsupported instrument {symbol!r}. Hard guardrail requires XAU/USD.",
+            }
+
+        timeframe = str(p.get("timeframe") or "5m").lower().strip()
+        if timeframe not in TIMEFRAME_PROFILES:
+            return {
+                "valid": False,
+                "error": (
+                    f"Unsupported timeframe {timeframe!r}. "
+                    f"Allowed: {', '.join(TIMEFRAME_PROFILES)} (default 5m, 6-month window)."
+                ),
+            }
+
+        cfg = STRATEGY_ARCHETYPES[archetype]
+        rr_raw = p.get("rr_target") or p.get("rr") or cfg["default_rr"]
+        rr_target = float(rr_raw)
+        min_rr = float(cfg["min_rr"])
+        if rr_target < min_rr:
+            return {
+                "valid": False,
+                "error": (
+                    f"R:R {rr_target} is below minimum {min_rr} for {archetype} "
+                    f"({cfg['session_window']}, 1 pip = $0.10)."
+                ),
+            }
+
+        min_trades = int(p.get("min_trades") or 100)
+        if min_trades < 100:
+            return {
+                "valid": False,
+                "error": f"min_trades={min_trades} violates hard guardrail (>= 100 trades).",
+            }
+
+        session_window = str(p.get("session_window") or cfg["session_window"])
+        user_prompt = str(
+            p.get("user_prompt")
+            or f"run {archetype} {timeframe} 1:{rr_target} ({session_window})"
+        )
+        proposal = {
+            "action_type": act,
+            "target_seat": "#4",
+            "archetype": archetype,
+            "timeframe": timeframe,
+            "session_window": session_window,
+            "rr_target": rr_target,
+            "symbol": "XAU/USD",
+            "pip_value_usd": 0.10,
+            "daily_flat_cutoff_utc": "20:45",
+            "min_trades": min_trades,
+            "window": "6-month 5m",
+            "user_prompt": user_prompt,
+        }
+        _set_pending_proposal(chat_id, proposal)
+        return {
+            "valid": True,
+            "pending_confirmation": True,
+            "expires_in_seconds": int(PROPOSAL_TTL_SECONDS),
+            "proposal": proposal,
+        }
+
+    if act in {"queue_task", "rerun_seat"}:
+        target_seat = _normalize_seat_key(str(p.get("target_seat") or "")) or str(
+            p.get("target_seat") or "#3"
+        )
+        user_prompt = str(p.get("user_prompt") or p.get("task") or "").strip()
+        if not user_prompt:
+            return {"valid": False, "error": "Missing `user_prompt` for queued task."}
+        proposal = {
+            "action_type": act,
+            "target_seat": target_seat,
+            "user_prompt": user_prompt,
+        }
+        _set_pending_proposal(chat_id, proposal)
+        return {
+            "valid": True,
+            "pending_confirmation": True,
+            "expires_in_seconds": int(PROPOSAL_TTL_SECONDS),
+            "proposal": proposal,
+        }
+
+    return {"valid": False, "error": f"Unsupported action_type {action_type!r}."}
+
+
+def _execute_luna_tool(
+    *,
+    name: str,
+    args: Mapping[str, Any],
+    chat_id: str,
+    ledger: LedgerRepository,
+    settings: Settings,
+) -> dict[str, Any]:
+    if name == "ping_seat":
+        return tool_ping_seat(
+            seat=str(args.get("seat") or ""),
+            question=str(args.get("question") or ""),
+            ledger=ledger,
+            settings=settings,
+        )
+    if name == "inspect_run_or_candidate":
+        return tool_inspect_run_or_candidate(
+            identifier=str(args.get("identifier") or ""),
+            ledger=ledger,
+        )
+    if name == "save_operator_note":
+        return tool_save_operator_note(
+            note=str(args.get("note") or ""),
+            chat_id=chat_id,
+            ledger=ledger,
+        )
+    if name == "propose_write_action":
+        raw_params = args.get("params")
+        params = raw_params if isinstance(raw_params, Mapping) else {}
+        return tool_propose_write_action(
+            chat_id=chat_id,
+            action_type=str(args.get("action_type") or ""),
+            params=params,
+        )
+    return {"ok": False, "error": f"Unknown tool {name!r}."}
+
+
 def format_queue_card(
     *,
     ledger: LedgerRepository,
@@ -565,10 +1212,10 @@ def _build_status_card(
 ) -> FastLaneResult:
     start = time.perf_counter()
     lowered = text.lower()
-    if "queue" in lowered:
+    if "/queue" in lowered:
         return format_queue_card(ledger=ledger, settings=settings)
 
-    if "shadow" in lowered or "bench" in lowered:
+    if "/shadow" in lowered:
         snap = _fetch_shadow_snapshot(ledger, settings)
         if snap is None:
             body = "• #6C ShadowTracker: No database pool configured or offline."
@@ -634,124 +1281,6 @@ def _build_status_card(
         start_ts=start,
         active_run_id=active_run_id,
     )
-
-
-def _resolve_pinged_seat(text: str) -> str | None:
-    lowered = text.lower()
-    mapping = [
-        (r"(?:#\s*1\b|\bnova\b)", "#1"),
-        (r"(?:#\s*2\b|\bsage\b)", "#2"),
-        (r"(?:#\s*3b\b|\bsentinel\b)", "#3B"),
-        (r"(?:#\s*3\b|\bkoda\b)", "#3"),
-        (r"(?:#\s*4\b|\bquant\b)", "#4"),
-        (r"(?:#\s*5\b|\bengine-?5\b)", "#5"),
-        (r"(?:#\s*6b\b|\bred-?team\b)", "#6B"),
-        (r"(?:#\s*6c\b|\bshadowtracker\b|\bpaper-?sim\b)", "#6C"),
-        (r"(?:#\s*6\b|\bveritas\b)", "#6"),
-        (r"(?:#\s*7\b|\bledger-?7\b)", "#7"),
-    ]
-    for pattern, seat in mapping:
-        if re.search(pattern, lowered):
-            return seat
-    return None
-
-
-def _build_seat_ping_card(
-    *,
-    seat_id: str,
-    ledger: LedgerRepository,
-    settings: Settings,
-) -> FastLaneResult:
-    start = time.perf_counter()
-    if seat_id == "#6C":
-        return _build_status_card(chat_id="", ledger=ledger, settings=settings, text="shadow")
-
-    open_tasks = (
-        ledger.list_open_luna_tasks(limit=20) if hasattr(ledger, "list_open_luna_tasks") else []
-    )
-    seat_tasks = [
-        t for t in open_tasks if str(t.get("target_seat") or "").upper() == seat_id.upper()
-    ]
-    pod_runs = _fetch_recent_pod_runs(ledger, limit=5)
-
-    lines = [f"• Seat {seat_id} Ping (read-only):"]
-    if seat_tasks:
-        top = seat_tasks[0]
-        short_tid = str(top.get("task_id") or "")[:8]
-        lines.append(
-            f"• Open Queue: {len(seat_tasks)} task(s) — latest [{short_tid}] "
-            f"status={top.get('status')}: {str(top.get('user_prompt') or '')[:50]}"
-        )
-    else:
-        lines.append(f"• Open Queue: 0 open tasks assigned to {seat_id}.")
-
-    if pod_runs:
-        latest = pod_runs[0]
-        tid = str(latest.get("task_id") or "")[:8]
-        if seat_id == "#1" and latest.get("nova_verdict"):
-            reason = str(latest.get("nova_reason") or "")[:60]
-            lines.append(f"• Latest Audit [{tid}]: {latest['nova_verdict']} — {reason}")
-        elif seat_id in {"#4", "#5"} and latest.get("exec_seat"):
-            lines.append(f"• Latest Exec [{tid}]: {str(latest.get('exec_summary') or '')[:60]}")
-        elif seat_id == "#6" and latest.get("qa_passed") is not None:
-            veritas = "PASS" if latest["qa_passed"] else "FAIL"
-            lines.append(f"• Latest QA [{tid}]: {veritas} {latest.get('qa_defects') or ''}")
-        elif seat_id == "#6B" and latest.get("red_team_notes"):
-            lines.append(f"• Latest Red-Team [{tid}]: {str(latest['red_team_notes'])[:60]}")
-
-    return _deterministic_card(
-        intent="status",
-        body="\n".join(lines),
-        footer=f"ping {seat_id} | 0 tokens",
-        action="fast_lane:seat_ping",
-        start_ts=start,
-        target_seat=seat_id,
-    )
-
-
-def _extract_backtest_params(text: str) -> tuple[str | None, str, str, float, str | None]:
-    """Parse (archetype, timeframe, session_window, rr_target, uncoded_reason)."""
-    lowered = text.lower()
-    matched_arch: str | None = None
-    for alias, canonical in _ARCHETYPE_ALIASES.items():
-        if re.search(rf"\b{re.escape(alias)}\b", lowered):
-            matched_arch = canonical
-            break
-
-    is_backtest_req = bool(_STRATEGY_INTAKE_RE.search(text))
-    if matched_arch is None and is_backtest_req:
-        if _UNCODED_HINT_RE.search(lowered) or not _GENERIC_BACKTEST_PHRASES_RE.match(text):
-            # Check if they explicitly asked for generic xau backtest with params
-            if not re.search(r"\bxau(?:usd)?\s+backtest\b", lowered):
-                return None, "5m", "", 0.0, (
-                    "Strategy/mechanic is not in the coded archetype registry (xau_backtester.py). "
-                    "Provide exact rule spec: entry trigger, invalidation/SL, session_window UTC, "
-                    "R:R target, and confirmation filter."
-                )
-            if _UNCODED_HINT_RE.search(lowered):
-                return None, "5m", "", 0.0, (
-                    "Requested mechanic is uncoded in xau_backtester.py. "
-                    "Provide exact rule spec: entry trigger, invalidation/SL, session_window UTC, "
-                    "R:R target, and confirmation filter."
-                )
-        matched_arch = DEFAULT_ARCHETYPE
-
-    if matched_arch is None:
-        matched_arch = DEFAULT_ARCHETYPE
-
-    cfg = STRATEGY_ARCHETYPES[matched_arch]
-    tf_match = re.search(r"\b(1m|5m|15m|30m|1h)\b", lowered)
-    timeframe = tf_match.group(1) if tf_match else "5m"
-    if timeframe not in TIMEFRAME_PROFILES:
-        timeframe = "5m"
-
-    rr_match = re.search(r"\b1\s*:\s*(\d+(?:\.\d+)?)\b|\b(\d+(?:\.\d+)?)\s*(?:r:r|rr)\b", lowered)
-    if rr_match:
-        rr_val = float(rr_match.group(1) or rr_match.group(2))
-    else:
-        rr_val = float(cfg["default_rr"])
-
-    return matched_arch, timeframe, str(cfg["session_window"]), rr_val, None
 
 
 def _execute_proposal(
@@ -853,154 +1382,37 @@ def _execute_proposal(
     )
 
 
-def _handle_task_intake_proposal(
-    *,
-    chat_id: str,
-    text: str,
-    settings: Settings,
-) -> FastLaneResult:
-    start = time.perf_counter()
-    del settings
-    target_seat = infer_target_seat(text)
-
-    if _SHADOW_MUTATE_RE.search(text):
-        is_pause = bool(re.search(r"\bpause\b", text, re.IGNORECASE))
-        action_type = "shadow_pause" if is_pause else "shadow_resume"
-        id_match = re.search(r"\b([0-9a-f]{6,36})\b", text, re.IGNORECASE)
-        target_id = id_match.group(1) if id_match else text.split()[-1]
-        _set_pending_proposal(
-            chat_id,
-            {
-                "action_type": action_type,
-                "target_seat": "#6C",
-                "target_id": target_id,
-                "user_prompt": text,
-            },
-        )
-        body = "\n".join(
-            [
-                f"• Proposed Action: `{action_type}` on #6C ShadowTracker",
-                f"• Candidate ID: `{target_id}` | 1 pip = $0.10",
-                "• Reply `confirm` / `yes` / `run it` to execute, or `cancel`.",
-            ]
-        )
-        return _deterministic_card(
-            intent="task_intake",
-            body=body,
-            footer="propose -> #6C",
-            action="fast_lane:proposed_action",
-            start_ts=start,
-            target_seat="#6C",
-        )
-
-    if target_seat == "#4" or _STRATEGY_INTAKE_RE.search(text):
-        archetype, timeframe, session_window, rr_target, uncoded_err = (
-            _extract_backtest_params(text)
-        )
-        if uncoded_err or archetype is None:
-            coded_list = ", ".join(STRATEGY_ARCHETYPES.keys())
-            body = "\n".join(
-                [
-                    f"• Blocked (Uncoded Strategy): {uncoded_err}",
-                    f"• Coded Archetypes: `{coded_list}`",
-                    "• No job queued and no silent fallback performed.",
-                ]
-            )
-            return _deterministic_card(
-                intent="task_intake",
-                body=body,
-                footer="blocked | uncoded",
-                action="fast_lane:uncoded_blocked",
-                start_ts=start,
-                target_seat="#4",
-            )
-        min_rr = float(STRATEGY_ARCHETYPES[archetype]["min_rr"])
-        if rr_target < min_rr:
-            body = (
-                f"• Blocked (Guardrail): R:R `{rr_target}` is below minimum `{min_rr}` "
-                f"for `{archetype}` (`{session_window}`, 1 pip = $0.10)."
-            )
-            return _deterministic_card(
-                intent="task_intake",
-                body=body,
-                footer="blocked | guardrail",
-                action="fast_lane:guardrail_blocked",
-                start_ts=start,
-                target_seat="#4",
-            )
-
-        action_type = "rerun_seat" if _RERUN_SEAT_RE.search(text) else "queue_backtest"
-        _set_pending_proposal(
-            chat_id,
-            {
-                "action_type": action_type,
-                "target_seat": "#4",
-                "archetype": archetype,
-                "timeframe": timeframe,
-                "session_window": session_window,
-                "rr_target": rr_target,
-                "user_prompt": text,
-            },
-        )
-        body = "\n".join(
-            [
-                f"• Proposed Action: `{action_type}` -> Seat #4 (Quant)",
-                f"• Archetype: `{archetype}` | TF: `{timeframe}` | Window: `{session_window}`",
-                f"• R:R: `{rr_target}` | 1 pip = $0.10 | Cutoff: 20:45 UTC",
-                "• Reply `confirm` / `yes` / `run it` to execute, or `cancel`.",
-            ]
-        )
-        return _deterministic_card(
-            intent="task_intake",
-            body=body,
-            footer="propose -> #4",
-            action="fast_lane:proposed_action",
-            start_ts=start,
-            target_seat="#4",
-        )
-
-    action_type = "rerun_seat" if _RERUN_SEAT_RE.search(text) else "queue_task"
-    _set_pending_proposal(
-        chat_id,
-        {
-            "action_type": action_type,
-            "target_seat": target_seat,
-            "user_prompt": text,
-        },
-    )
-    snippet = text.strip()[:64]
-    body = "\n".join(
-        [
-            f"• Proposed Action: `{action_type}` -> Seat {target_seat}",
-            f"• Task: {html.escape(snippet, quote=False)}",
-            "• Reply `confirm` / `yes` / `run it` to execute, or `cancel`.",
-        ]
-    )
-    return _deterministic_card(
-        intent="task_intake",
-        body=body,
-        footer=f"propose -> {target_seat}",
-        action="fast_lane:proposed_action",
-        start_ts=start,
-        target_seat=target_seat,
-    )
-
-
 def _to_chat_messages(messages: list[Any]) -> list[dict[str, Any]]:
     """Convert LangChain or mapping messages into OpenAI-compatible role/content dicts."""
     converted: list[dict[str, Any]] = []
     for msg in messages:
         if isinstance(msg, Mapping):
-            converted.append(
-                {
-                    "role": str(msg.get("role") or "user"),
-                    "content": str(msg.get("content") or ""),
-                }
-            )
+            converted.append(dict(msg))
         elif isinstance(msg, SystemMessage):
             converted.append({"role": "system", "content": str(msg.content)})
         elif isinstance(msg, AIMessage):
-            converted.append({"role": "assistant", "content": str(msg.content)})
+            entry: dict[str, Any] = {"role": "assistant", "content": str(msg.content or "")}
+            if msg.tool_calls:
+                entry["tool_calls"] = [
+                    {
+                        "id": str(tc.get("id") or f"call_{idx}"),
+                        "type": "function",
+                        "function": {
+                            "name": str(tc.get("name") or ""),
+                            "arguments": json.dumps(tc.get("args") or {}),
+                        },
+                    }
+                    for idx, tc in enumerate(msg.tool_calls)
+                ]
+            converted.append(entry)
+        elif isinstance(msg, ToolMessage):
+            converted.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": str(msg.tool_call_id),
+                    "content": str(msg.content),
+                }
+            )
         else:
             converted.append({"role": "user", "content": str(getattr(msg, "content", msg))})
     return converted
@@ -1016,18 +1428,75 @@ def _run_awaitable_sync(coro: Any) -> Any:
         return pool.submit(asyncio.run, coro).result()
 
 
+def _extract_tool_calls(raw_response: Any) -> list[dict[str, Any]]:
+    """Normalize tool_calls from LangChain AIMessage or OpenAI SeatResponse."""
+    normalized: list[dict[str, Any]] = []
+
+    lc_calls = getattr(raw_response, "tool_calls", None)
+    if isinstance(lc_calls, list) and lc_calls:
+        for idx, tc in enumerate(lc_calls):
+            if not isinstance(tc, Mapping):
+                continue
+            if "function" in tc and isinstance(tc["function"], Mapping):
+                fn = tc["function"]
+                raw_args = fn.get("arguments") or "{}"
+                parsed_args = (
+                    json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                )
+                normalized.append(
+                    {
+                        "id": str(tc.get("id") or f"call_{idx}"),
+                        "name": str(fn.get("name") or ""),
+                        "args": parsed_args,
+                    }
+                )
+            else:
+                raw_args = tc.get("args") or {}
+                parsed_args = (
+                    json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+                )
+                normalized.append(
+                    {
+                        "id": str(tc.get("id") or f"call_{idx}"),
+                        "name": str(tc.get("name") or ""),
+                        "args": parsed_args,
+                    }
+                )
+        return normalized
+
+    additional = getattr(raw_response, "additional_kwargs", None)
+    if isinstance(additional, Mapping) and isinstance(additional.get("tool_calls"), list):
+        for idx, tc in enumerate(additional["tool_calls"]):
+            if not isinstance(tc, Mapping):
+                continue
+            fn = tc.get("function") or {}
+            raw_args = fn.get("arguments") or "{}"
+            parsed_args = json.loads(raw_args) if isinstance(raw_args, str) else dict(raw_args)
+            normalized.append(
+                {
+                    "id": str(tc.get("id") or f"call_{idx}"),
+                    "name": str(fn.get("name") or ""),
+                    "args": parsed_args,
+                }
+            )
+    return normalized
+
+
 def _invoke_seat_router(
     router: SeatRouter | SeatModelRouter | Any,
     messages: list[Any],
     run_id: str,
-) -> SeatResponse:
-    """Invoke Seat +1 via `core.seat_router.SeatRouter` or `SeatModelRouter`."""
+    *,
+    tools: list[dict[str, Any]] | None = None,
+) -> tuple[SeatResponse, list[dict[str, Any]]]:
+    """Invoke Seat +1 via `SeatModelRouter` or `core.seat_router.SeatRouter`."""
     if hasattr(router, "invoke_seat_with_attribution"):
         start = time.perf_counter()
         response, model_name, used_fallback = router.invoke_seat_with_attribution(
             "+1",
             messages,
             run_id=run_id,
+            tools=tools,
         )
         latency_ms = max(1, int((time.perf_counter() - start) * 1000))
         usage_entries = (
@@ -1035,8 +1504,10 @@ def _invoke_seat_router(
         )
         cost_usd = float(usage_entries[-1].get("cost_usd", 0.0)) if usage_entries else 0.0
         standby = bool(used_fallback)
-        return SeatResponse(
-            text=response_text(response),
+        tool_calls = _extract_tool_calls(response)
+        raw_content = getattr(response, "content", "") or ""
+        seat_resp = SeatResponse(
+            text=str(raw_content) if tool_calls else response_text(response),
             seat_id="+1",
             persona_name="Pixie" if standby else "Luna",
             model_id=str(model_name),
@@ -1045,23 +1516,40 @@ def _invoke_seat_router(
             latency_ms=latency_ms,
             cost_usd=cost_usd,
         )
+        return seat_resp, tool_calls
 
     chat_messages = _to_chat_messages(messages)
-    result = router.invoke_seat("+1", chat_messages)
+    try:
+        sig = inspect.signature(router.invoke_seat)
+        if "tools" in sig.parameters:
+            result = router.invoke_seat("+1", chat_messages, tools=tools)
+        else:
+            result = router.invoke_seat("+1", chat_messages)
+    except (TypeError, ValueError):
+        result = router.invoke_seat("+1", chat_messages)
     if inspect.isawaitable(result):
         result = _run_awaitable_sync(result)
     if isinstance(result, SeatResponse):
-        return result
-    return SeatResponse(
-        text=response_text(result),
-        seat_id="+1",
-        persona_name=str(getattr(result, "persona_name", "Luna")),
-        model_id=str(getattr(result, "model_id", "")),
-        is_standby=bool(getattr(result, "is_standby", False)),
-        badge=str(getattr(result, "badge", "")),
-        latency_ms=int(getattr(result, "latency_ms", 1)),
-        cost_usd=float(getattr(result, "cost_usd", 0.0)),
+        return result, _extract_tool_calls(result)
+    return (
+        SeatResponse(
+            text=response_text(result),
+            seat_id="+1",
+            persona_name=str(getattr(result, "persona_name", "Luna")),
+            model_id=str(getattr(result, "model_id", "")),
+            is_standby=bool(getattr(result, "is_standby", False)),
+            badge=str(getattr(result, "badge", "")),
+            latency_ms=int(getattr(result, "latency_ms", 1)),
+            cost_usd=float(getattr(result, "cost_usd", 0.0)),
+        ),
+        _extract_tool_calls(result),
     )
+
+
+def _record_fast_path_turn(chat_id: str, user_text: str, result: FastLaneResult) -> FastLaneResult:
+    _append_chat_buffer(chat_id, "user", user_text)
+    _append_chat_buffer(chat_id, "assistant", result.seat_response.text)
+    return result
 
 
 def route_luna_message(
@@ -1077,12 +1565,12 @@ def route_luna_message(
     active_run_id: str | None = None,
     nova_dispatch_hook: Callable[[dict[str, Any]], Any] | None = None,
 ) -> FastLaneResult:
-    """Route a free-text Telegram message through Luna's Fast-Lane Router & Confirm Gate."""
+    """Route a Telegram message through Luna's Confirm Gate, Fast-Path, or Tool-Calling LLM."""
     start = time.perf_counter()
     active_settings = settings or get_settings()
     cleaned = (text or "").strip()
 
-    # 0. Check pending_proposal state machine first
+    # 0. Check pending_proposal state machine first (2-step confirm-to-write gate)
     with _PROPOSALS_LOCK:
         raw_proposal = _PENDING_PROPOSALS.get(str(chat_id).strip())
     if raw_proposal is not None:
@@ -1090,74 +1578,76 @@ def route_luna_message(
         if is_expired:
             clear_pending_proposal(chat_id)
             if _CONFIRM_RE.match(cleaned):
-                return _deterministic_card(
-                    intent="task_intake",
-                    body="• Pending proposal expired (5m TTL). Please re-state your request.",
-                    footer="expired | 0 tokens",
-                    action="fast_lane:proposal_expired",
-                    start_ts=start,
+                return _record_fast_path_turn(
+                    chat_id,
+                    cleaned,
+                    _deterministic_card(
+                        intent="task_intake",
+                        body="• Pending proposal expired (5m TTL). Please re-state your request.",
+                        footer="expired | 0 tokens",
+                        action="fast_lane:proposal_expired",
+                        start_ts=start,
+                    ),
                 )
         else:
             if _CONFIRM_RE.match(cleaned):
                 clear_pending_proposal(chat_id)
-                return _execute_proposal(
-                    chat_id=chat_id,
-                    proposal=raw_proposal,
-                    ledger=ledger,
-                    settings=active_settings,
-                    nova_dispatch_hook=nova_dispatch_hook,
+                return _record_fast_path_turn(
+                    chat_id,
+                    cleaned,
+                    _execute_proposal(
+                        chat_id=chat_id,
+                        proposal=raw_proposal,
+                        ledger=ledger,
+                        settings=active_settings,
+                        nova_dispatch_hook=nova_dispatch_hook,
+                    ),
                 )
             clear_pending_proposal(chat_id)
             if _CANCEL_RE.match(cleaned):
-                return _deterministic_card(
-                    intent="chat",
-                    body="• Proposed action cancelled. No DB write or job queued.",
-                    footer="cancelled | 0 tokens",
-                    action="fast_lane:proposal_cancelled",
-                    start_ts=start,
+                return _record_fast_path_turn(
+                    chat_id,
+                    cleaned,
+                    _deterministic_card(
+                        intent="chat",
+                        body="• Proposed action cancelled. No DB write or job queued.",
+                        footer="cancelled | 0 tokens",
+                        action="fast_lane:proposal_cancelled",
+                        start_ts=start,
+                    ),
                 )
 
     # 1. Pure greeting / casual acknowledgment deterministic <50ms fast-path (zero DB/LLM)
     if is_casual_greeting_or_ack(cleaned):
-        return _deterministic_card(
-            intent="chat",
-            body=(
-                "• Standing by, Aditya. Say /status, /queue, /shadow, "
-                "or ask about any seat/strategy."
+        return _record_fast_path_turn(
+            chat_id,
+            cleaned,
+            _deterministic_card(
+                intent="chat",
+                body=(
+                    "• Standing by, Aditya. Say /status, /queue, /shadow, "
+                    "or ask about any seat/strategy."
+                ),
+                footer="fast-path | 0 tokens",
+                action="fast_lane:casual_ack",
+                start_ts=start,
             ),
-            footer="fast-path | 0 tokens",
-            action="fast_lane:casual_ack",
-            start_ts=start,
         )
 
-    # 2. Direct seat ping (read-only)
-    if _SEAT_PING_RE.search(cleaned) and not _QUESTION_START_RE.match(cleaned):
-        pinged_seat = _resolve_pinged_seat(cleaned)
-        if pinged_seat is not None:
-            return _build_seat_ping_card(
-                seat_id=pinged_seat,
+    # 2. Explicit slash commands (/status, /queue, /shadow) deterministic <50ms fast-path
+    if _SLASH_FAST_PATH_RE.match(cleaned):
+        return _record_fast_path_turn(
+            chat_id,
+            cleaned,
+            _build_status_card(
+                chat_id=chat_id,
                 ledger=ledger,
                 settings=active_settings,
-            )
-
-    intent = classify_intent(cleaned)
-
-    if intent == "status":
-        return _build_status_card(
-            chat_id=chat_id,
-            ledger=ledger,
-            settings=active_settings,
-            text=cleaned,
+                text=cleaned,
+            ),
         )
 
-    if intent == "task_intake":
-        return _handle_task_intake_proposal(
-            chat_id=chat_id,
-            text=cleaned,
-            settings=active_settings,
-        )
-
-    # 3. Chat / memory / org-state LLM path
+    # 3. Semantic tool-calling LLM path with dual memory
     ist_tz = ZoneInfo(active_settings.ist_timezone) if active_settings.ist_timezone else IST_TZ
     ist_date_str = datetime.now(ist_tz).date().isoformat()
     session = ledger.get_luna_session(chat_id)
@@ -1167,7 +1657,6 @@ def route_luna_message(
         if pending:
             resolved_run_id = pending[0].run_id
 
-    recent_logs = ledger.get_recent_luna_chat_log(chat_id, limit=12)
     memories = ledger.get_luna_memories(limit=10)
     org_state_block = build_luna_org_context(ledger, active_settings)
 
@@ -1199,10 +1688,17 @@ def route_luna_message(
                 SystemMessage(content="Open Luna Tasks (luna_tasks):\n" + "\n".join(task_lines))
             )
 
-    max_messages = min(12, max(1, int(active_settings.luna_max_history_turns)) * 2)
-    history_source: list[Mapping[str, Any]] = recent_logs
-    if not history_source and session and session.history:
-        history_source = session.history
+    # Short-term rolling chat buffer (10 turns) with Postgres cold-start fallback
+    buffer_history = get_chat_buffer(chat_id)
+    if buffer_history:
+        history_source: list[Mapping[str, Any]] = buffer_history
+        max_messages = CHAT_BUFFER_MAX_TURNS * 2
+    else:
+        max_messages = min(12, max(1, int(active_settings.luna_max_history_turns)) * 2)
+        recent_logs = ledger.get_recent_luna_chat_log(chat_id, limit=12)
+        history_source = recent_logs
+        if not history_source and session and session.history:
+            history_source = session.history
 
     for turn in history_source[-max_messages:]:
         role = str(turn.get("role") or "user").lower()
@@ -1230,15 +1726,54 @@ def route_luna_message(
     )
 
     invoke_run_id = resolved_run_id or f"luna-chat-{ist_date_str}"
-    try:
-        seat_resp = _invoke_seat_router(
-            router,
-            messages,
-            invoke_run_id,
-        )
-    except SpendGateBlockedError:
-        raise
+    total_cost_usd = 0.0
+    total_latency_ms = 0
+    tool_outcomes: list[str] = []
+    seat_resp: SeatResponse | None = None
 
+    for _ in range(MAX_TOOL_ITERATIONS):
+        try:
+            step_resp, tool_calls = _invoke_seat_router(
+                router,
+                messages,
+                invoke_run_id,
+                tools=LUNA_OPENAI_TOOLS,
+            )
+        except SpendGateBlockedError:
+            raise
+
+        total_cost_usd += float(step_resp.cost_usd)
+        total_latency_ms += int(step_resp.latency_ms)
+        seat_resp = step_resp
+
+        if not tool_calls:
+            break
+
+        messages.append(AIMessage(content=step_resp.text or "", tool_calls=tool_calls))
+        for tc in tool_calls:
+            tool_name = tc["name"]
+            tool_args = tc["args"]
+            tool_result = _execute_luna_tool(
+                name=tool_name,
+                args=tool_args,
+                chat_id=chat_id,
+                ledger=ledger,
+                settings=active_settings,
+            )
+            tool_outcomes.append(f"{tool_name}({json.dumps(tool_args, default=str)})")
+            messages.append(
+                ToolMessage(
+                    content=json.dumps(tool_result, default=str),
+                    tool_call_id=tc["id"],
+                )
+            )
+
+    assert seat_resp is not None
+    seat_resp = replace(
+        seat_resp,
+        latency_ms=max(1, total_latency_ms),
+        cost_usd=round(total_cost_usd, 6),
+    )
     reply_body = seat_resp.text
 
     has_pending_packets = bool(ledger.list_pending_board_packets(limit=1))
@@ -1272,7 +1807,14 @@ def route_luna_message(
         cost_usd=seat_resp.cost_usd,
     )
 
-    prior_session_history = list(session.history[-max_messages:]) if session else []
+    buffer_assistant_text = reply_body
+    if tool_outcomes:
+        buffer_assistant_text = f"{reply_body}\n[tools: {', '.join(tool_outcomes)}]"
+    _append_chat_buffer(chat_id, "user", text)
+    _append_chat_buffer(chat_id, "assistant", buffer_assistant_text)
+
+    session_limit = min(12, max(1, int(active_settings.luna_max_history_turns)) * 2)
+    prior_session_history = list(session.history[-session_limit:]) if session else []
     updated_session_history = [
         *prior_session_history,
         {"role": "user", "content": text, "timestamp": datetime.now(UTC).isoformat()},
@@ -1281,7 +1823,7 @@ def route_luna_message(
             "content": reply_body,
             "timestamp": datetime.now(UTC).isoformat(),
         },
-    ][-max_messages:]
+    ][-session_limit:]
     ledger.upsert_luna_session(
         LunaTelegramSession(
             chat_id=chat_id,
