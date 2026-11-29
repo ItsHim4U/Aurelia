@@ -40,11 +40,11 @@ _MAX_TRADES_RE = re.compile(
     re.IGNORECASE,
 )
 _PO3_ARCHETYPE_RE = re.compile(
-    r"\b(?:po3|ifvg|fvg|ny[_\s-]*po3|09:00\s*-\s*12:00\s*est|14:00\s*-\s*17:00\s*utc|power\s+of\s+3)\b",
+    r"\b(?:po3|ifvg|fvg|ny(?:[_\s-]*po3)?|09:00\s*-\s*12:00\s*est|14:00\s*-\s*17:00\s*utc|power\s+of\s+3)\b",
     re.IGNORECASE,
 )
 _LONDON_ARCHETYPE_RE = re.compile(
-    r"\b(?:london|07:00\s*-\s*10:00\s*utc)\b",
+    r"\b(?:london|opening\s+range|07:00\s*-\s*10:00\s*utc)\b",
     re.IGNORECASE,
 )
 _ASIAN_ARCHETYPE_RE = re.compile(
@@ -60,6 +60,15 @@ _RR_TEXT_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:r\s*:\s*r|rr)\b", re.IGNORECAS
 _RR_PREFIX_RE = re.compile(
     r"\b(?:min(?:imum)?\s+)?(?:r\s*:\s*r|rr|rr_ratio)\s*[:=]?\s*(\d+(?:\.\d+)?)\b",
     re.IGNORECASE,
+)
+_RR_TARGET_RE = re.compile(r"\btarget\s*=\s*(\d+(?:\.\d+)?)\s*r\b", re.IGNORECASE)
+_RR_SINGLE_R_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*r\b", re.IGNORECASE)
+_RR_PATTERNS: tuple[re.Pattern[str], ...] = (
+    _RR_COLON_RE,
+    _RR_TEXT_RE,
+    _RR_PREFIX_RE,
+    _RR_TARGET_RE,
+    _RR_SINGLE_R_RE,
 )
 
 QUANT_SEAT_ID = "4"
@@ -189,28 +198,30 @@ def _extract_archetype(effective_spec: str, raw_archetype: Any) -> str:
     return "asian_breakout"
 
 
+def _normalize_session_window(raw_window: str) -> str:
+    normalized = re.sub(r"\s*-\s*", "-", raw_window.strip())
+    normalized = re.sub(r"\s+", " ", normalized)
+    parts = normalized.rsplit(" ", 1)
+    return f"{parts[0]} {parts[1].upper()}" if len(parts) == 2 else normalized
+
+
 def _extract_session_window(effective_spec: str, raw_session: Any, archetype: str) -> str:
     """Resolve trading session window from effective_spec, Quant output, or archetype default."""
     spec_text = effective_spec or ""
     utc_match = re.search(r"\b(\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\s*UTC)\b", spec_text, re.IGNORECASE)
     if utc_match:
-        normalized = re.sub(r"\s*-\s*", "-", utc_match.group(1).strip())
-        normalized = re.sub(r"\s+", " ", normalized)
-        parts = normalized.rsplit(" ", 1)
-        return f"{parts[0]} {parts[1].upper()}" if len(parts) == 2 else normalized
+        return _normalize_session_window(utc_match.group(1))
 
     spec_match = _SESSION_WINDOW_RE.search(spec_text)
     if spec_match:
-        normalized = re.sub(r"\s*-\s*", "-", spec_match.group(1).strip())
-        normalized = re.sub(r"\s+", " ", normalized)
-        parts = normalized.rsplit(" ", 1)
-        formatted = f"{parts[0]} {parts[1].upper()}" if len(parts) == 2 else normalized
+        formatted = _normalize_session_window(spec_match.group(1))
         if formatted == "09:00-12:00 EST":
             return "14:00-17:00 UTC"
         return formatted
 
     raw_str = str(raw_session or "").strip()
-    if raw_str:
+    is_asian_default = raw_str.upper().startswith("00:00-06:00")
+    if raw_str and not (archetype != "asian_breakout" and is_asian_default):
         return raw_str
     return str(STRATEGY_ARCHETYPES[archetype]["session_window"])
 
@@ -223,17 +234,11 @@ def _extract_rr_ratio(effective_spec: str, raw_rr: Any, archetype: str) -> float
 
     spec_text = effective_spec or ""
     spec_rr: float | None = None
-    colon_match = _RR_COLON_RE.search(spec_text)
-    if colon_match:
-        spec_rr = float(colon_match.group(1))
-    else:
-        text_match = _RR_TEXT_RE.search(spec_text)
-        if text_match:
-            spec_rr = float(text_match.group(1))
-        else:
-            prefix_match = _RR_PREFIX_RE.search(spec_text)
-            if prefix_match:
-                spec_rr = float(prefix_match.group(1))
+    for pattern in _RR_PATTERNS:
+        match = pattern.search(spec_text)
+        if match:
+            spec_rr = float(match.group(1))
+            break
 
     if spec_rr is not None and spec_rr >= min_rr:
         return round(spec_rr, 2)
