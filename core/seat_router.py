@@ -261,12 +261,15 @@ class SeatRouter:
             headers["x-cmd-zdr"] = "1"
 
         effective_max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else int(max_tokens)
-        payload = {
+        payload: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
             "max_tokens": effective_max_tokens,
             "temperature": 0.2,
         }
+        if "luna" in model_id.lower():
+            payload["reasoning_effort"] = "low"
+            payload["max_tokens"] = min(effective_max_tokens, 320)
         response = await client.post(
             f"{self._api_base_url}/chat/completions",
             json=payload,

@@ -137,6 +137,24 @@ class TelegramBridge:
             logger.warning("Telegram Bot API call %s failed", method, exc_info=True)
             return None
 
+    def send_chat_action(
+        self,
+        *,
+        chat_id: str | None = None,
+        action: str = "typing",
+    ) -> dict[str, Any] | None:
+        """Send a Telegram chat action (e.g. 'typing') immediately (no-op when disabled)."""
+        if not self.is_enabled:
+            return None
+        target_chat_id = (chat_id or self.founder_chat_id).strip()
+        if not target_chat_id:
+            return None
+        return self._post_bot_api(
+            "sendChatAction",
+            {"chat_id": target_chat_id, "action": action},
+            timeout=3.0,
+        )
+
     def send_message(
         self,
         text: str,
@@ -686,6 +704,20 @@ class TelegramBridge:
                 "update_type": "message",
                 "action": "command:/status",
                 "reply": reply,
+                "llm_invoked": False,
+            }
+
+        if cmd == "/queue":
+            from bot.luna_fast_lane import format_queue_card
+
+            card = format_queue_card(ledger=self.ledger, settings=self.settings)
+            self.send_message(card.html_text, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/queue",
+                "reply": card.html_text,
                 "llm_invoked": False,
             }
 
@@ -1820,7 +1852,6 @@ class TelegramBridge:
             else None
         )
 
-        live_context = self._build_live_context(chat_id, active_run_id)
         try:
             result = route_luna_message(
                 chat_id=chat_id,
@@ -1828,7 +1859,8 @@ class TelegramBridge:
                 ledger=self.ledger,
                 router=self.router,
                 settings=self.settings,
-                live_context=live_context,
+                live_context=None,
+                live_context_loader=lambda: self._build_live_context(chat_id, active_run_id),
                 reply_to_text=reply_to_text,
                 active_run_id=active_run_id,
                 nova_dispatch_hook=nova_hook,
@@ -1894,6 +1926,7 @@ class TelegramBridge:
                     "update_type": "message",
                     "llm_invoked": False,
                 }
+            self.send_chat_action(chat_id=chat_id_str, action="typing")
             if text.startswith("/"):
                 return self._handle_command(chat_id_str, text)
 

@@ -26,6 +26,7 @@ FALLBACK_HTTP_STATUS_CODES: frozenset[int] = frozenset(
 )
 DEFAULT_MODEL_TIMEOUT_SECONDS = 60.0
 DEFAULT_MODEL_MAX_RETRIES = 0
+DEFAULT_LUNA_MAX_TOKENS = 320
 
 _STATUS_CODE_MESSAGE_RE = re.compile(
     r"(?:"
@@ -100,6 +101,8 @@ def _build_chat_openai(
     default_headers: Mapping[str, str] | None = None,
     timeout: float = DEFAULT_MODEL_TIMEOUT_SECONDS,
     max_retries: int = DEFAULT_MODEL_MAX_RETRIES,
+    reasoning_effort: str | None = None,
+    max_tokens: int | None = None,
 ) -> ChatOpenAI:
     """Instantiate `ChatOpenAI` with an explicit default request timeout and zero SDK retries."""
     kwargs: dict[str, Any] = {
@@ -113,6 +116,10 @@ def _build_chat_openai(
         kwargs["base_url"] = base_url
     if default_headers:
         kwargs["default_headers"] = default_headers
+    if reasoning_effort is not None:
+        kwargs["reasoning_effort"] = reasoning_effort
+    if max_tokens is not None:
+        kwargs["max_tokens"] = max_tokens
     return ChatOpenAI(**kwargs)
 
 
@@ -144,11 +151,14 @@ def _build_goat_model(
         )
 
     if protocol == "openai":
+        is_luna = seat_id == "+1" or "luna" in model_name.lower()
         return _build_chat_openai(
             model_name,
             api_key=api_key,
             base_url=normalized_base,
             default_headers=headers,
+            reasoning_effort="low" if is_luna else None,
+            max_tokens=DEFAULT_LUNA_MAX_TOKENS if is_luna else None,
         )
 
     raise ValueError(f"Unsupported GOAT protocol {protocol!r} for seat {seat_id!r}")
@@ -163,9 +173,12 @@ def build_seat_model(
         return _build_goat_model(spec.model_name, spec.protocol, settings, spec.seat_id)
 
     if spec.provider == "openai":
+        is_luna = spec.seat_id == "+1" or "luna" in spec.model_name.lower()
         return _build_chat_openai(
             spec.model_name,
             api_key=settings.openai_api_key or None,
+            reasoning_effort="low" if is_luna else None,
+            max_tokens=DEFAULT_LUNA_MAX_TOKENS if is_luna else None,
         )
 
     if spec.provider == "anthropic":

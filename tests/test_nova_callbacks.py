@@ -457,8 +457,10 @@ def test_audit_pending_and_background_delivery_send_verdict_cards() -> None:
         )
         assert res["action"] == "command:/audit_pending"
         assert res["audited_count"] == 1
-        assert len(recorded_http) == 1
-        method, payload = recorded_http[0]
+        assert recorded_http[0][0] == "sendChatAction"
+        send_msgs = [(m, p) for m, p in recorded_http if m == "sendMessage"]
+        assert len(send_msgs) == 1
+        method, payload = send_msgs[0]
         assert method == "sendMessage"
         assert payload["chat_id"] == "555000111"
         assert payload["parse_mode"] == "HTML"

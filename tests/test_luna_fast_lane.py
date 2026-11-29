@@ -156,10 +156,22 @@ def test_telegram_fast_lane_status_and_task_intake_zero_llm() -> None:
         http_client=_make_mock_telegram_client(recorded_http),
     )
 
-    intake_res = bridge.handle_update(
+    propose_res = bridge.handle_update(
         {
             "update_id": 1,
             "message": {"message_id": 1, "chat": {"id": 555000111}, "text": "run xau backtest"},
+        }
+    )
+    assert propose_res["intent"] == "task_intake"
+    assert propose_res["llm_invoked"] is False
+    assert propose_res["target_seat"] == "#4"
+    assert "Proposed Action" in propose_res["reply"]
+    assert len(ledger.luna_tasks) == 0
+
+    intake_res = bridge.handle_update(
+        {
+            "update_id": 2,
+            "message": {"message_id": 2, "chat": {"id": 555000111}, "text": "confirm"},
         }
     )
     assert intake_res["intent"] == "task_intake"
@@ -175,8 +187,8 @@ def test_telegram_fast_lane_status_and_task_intake_zero_llm() -> None:
 
     status_res = bridge.handle_update(
         {
-            "update_id": 2,
-            "message": {"message_id": 2, "chat": {"id": 555000111}, "text": "status"},
+            "update_id": 3,
+            "message": {"message_id": 3, "chat": {"id": 555000111}, "text": "status"},
         }
     )
     assert status_res["intent"] == "status"
@@ -185,7 +197,9 @@ def test_telegram_fast_lane_status_and_task_intake_zero_llm() -> None:
     assert "1 queued" in status_res["reply"]
     assert len(fake_luna.calls) == 0
 
-    for _method, payload in recorded_http:
+    send_msgs = [payload for method, payload in recorded_http if method == "sendMessage"]
+    assert len(send_msgs) == 3
+    for payload in send_msgs:
         assert payload.get("parse_mode") == "HTML"
         assert "reply_markup" in payload
 
@@ -474,3 +488,265 @@ def test_multi_clause_po3_strategy_routes_to_seat4_not_status() -> None:
     assert fake_luna.calls == []
     assert "cannot message nova" in LUNA_TELEGRAM_SYSTEM_PROMPT.lower()
     assert "cannot message nova" in FAST_LANE_CHAT_SYSTEM_PROMPT.lower()
+
+
+def test_casual_greetings_fast_path_under_50ms_zero_db_zero_llm() -> None:
+    import time
+
+    from bot.luna_fast_lane import clear_pending_proposal
+
+    clear_pending_proposal("555000111")
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    fake_luna = _CountingRunnable()
+    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides={"+1": fake_luna})
+
+    for phrase in ("hi", "great", "ok", "thanks!", "Got it."):
+        start = time.perf_counter()
+        res = route_luna_message(
+            chat_id="555000111",
+            text=phrase,
+            ledger=ledger,
+            router=router,
+            settings=settings,
+        )
+        elapsed_ms = (time.perf_counter() - start) * 1000.0
+        assert res.llm_invoked is False
+        assert res.action == "fast_lane:casual_ack"
+        assert elapsed_ms < 50.0
+
+    assert len(fake_luna.calls) == 0
+    assert len(ledger.luna_tasks) == 0
+    assert len(ledger.luna_chat_logs) == 0
+
+
+def test_send_chat_action_typing_fires_on_incoming_messages() -> None:
+    from bot.luna_fast_lane import clear_pending_proposal
+
+    clear_pending_proposal("555000111")
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    fake_luna = _CountingRunnable()
+    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides={"+1": fake_luna})
+    recorded_http: list[tuple[str, dict[str, Any]]] = []
+    bridge = TelegramBridge(
+        settings=settings,
+        ledger=ledger,
+        router=router,
+        http_client=_make_mock_telegram_client(recorded_http),
+    )
+
+    bridge.handle_update(
+        {
+            "update_id": 100,
+            "message": {"message_id": 100, "chat": {"id": 555000111}, "text": "hi"},
+        }
+    )
+    assert recorded_http[0][0] == "sendChatAction"
+    assert recorded_http[0][1] == {"chat_id": "555000111", "action": "typing"}
+    assert recorded_http[1][0] == "sendMessage"
+
+    recorded_http.clear()
+    q_res = bridge.handle_update(
+        {
+            "update_id": 101,
+            "message": {"message_id": 101, "chat": {"id": 555000111}, "text": "/queue"},
+        }
+    )
+    assert q_res["action"] == "command:/queue"
+    assert q_res["llm_invoked"] is False
+    assert recorded_http[0][0] == "sendChatAction"
+    assert recorded_http[1][0] == "sendMessage"
+
+
+def test_org_state_injection_shadow_candidates_pod_failures_and_seat_attribution() -> None:
+    from bot.luna_fast_lane import build_luna_org_context, clear_pending_proposal
+
+    clear_pending_proposal("555000111")
+
+    class _MockCursor:
+        def __init__(self, rows: list[Any]) -> None:
+            self._rows = rows
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+    class _MockConn:
+        def execute(self, sql: str, params: Any = None) -> _MockCursor:
+            del params
+            if "FROM paper_candidates" in sql and "shadow_paused = TRUE" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "cand2222-0000-0000-0000-000000000002",
+                            "task2222-0000-0000-0000-000000000002",
+                            "london_breakout",
+                            "5m",
+                            {"archetype": "london_breakout", "rr_target": 1.8},
+                            True,
+                        )
+                    ]
+                )
+            if "FROM paper_candidates" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "cand1111-0000-0000-0000-000000000001",
+                            "task1111-0000-0000-0000-000000000001",
+                            None,
+                            None,
+                            "asian_breakout",
+                            "5m",
+                            {"archetype": "asian_breakout", "rr_target": 2.0},
+                            None,
+                            "promoted",
+                            None,
+                            None,
+                            False,
+                        )
+                    ]
+                )
+            if "FROM paper_trades" in sql:
+                return _MockCursor([])
+            if "FROM luna_tasks t" in sql:
+                return _MockCursor(
+                    [
+                        (
+                            "fail9999-0000-0000-0000-000000000009",
+                            "#4",
+                            "blocked",
+                            "run xau backtest",
+                            None,
+                            "greenlit",
+                            "ok",
+                            "#5",
+                            "asian_breakout",
+                            "ran fallback",
+                            {"fallback_reason": "missing_data_window"},
+                            False,
+                            ["Profit factor < 1.2"],
+                            "Overfit to Q1",
+                        )
+                    ]
+                )
+            return _MockCursor([])
+
+    class _MockPool:
+        @contextmanager
+        def connection(self) -> Any:
+            yield _MockConn()
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    ledger._pool = _MockPool()  # type: ignore[attr-defined]
+
+    org_block = build_luna_org_context(ledger, settings)
+    assert "<org_state>" in org_block
+    assert "#1 Nova" in org_block
+    assert "#6 Veritas" in org_block
+    assert "asian_breakout" in org_block
+    assert "cand1111" in org_block
+    assert "cand2222" in org_block
+    assert "shadow_paused" in org_block
+    assert "fail9999" in org_block
+    assert "Profit factor < 1.2" in org_block
+    assert "Overfit to Q1" in org_block
+
+    fake_luna = _CountingRunnable("• #6 Veritas rejected fail9999: Profit factor < 1.2.")
+    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides={"+1": fake_luna})
+    res = route_luna_message(
+        chat_id="555000111",
+        text="Why did the last run fail QA?",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert res.llm_invoked is True
+    prompt_blob = "\n".join(str(m.content) for m in fake_luna.calls[0])
+    assert "<org_state>" in prompt_blob
+    assert "Profit factor < 1.2" in prompt_blob
+
+    ping_res = route_luna_message(
+        chat_id="555000111",
+        text="ping #1 Nova",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert ping_res.llm_invoked is False
+    assert ping_res.action == "fast_lane:seat_ping"
+    assert ping_res.target_seat == "#1"
+
+
+def test_uncoded_strategy_blocked_and_two_step_confirm_gate() -> None:
+    from bot.luna_fast_lane import clear_pending_proposal, get_pending_proposal
+
+    clear_pending_proposal("555000111")
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    fake_luna = _CountingRunnable()
+    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides={"+1": fake_luna})
+
+    # 1. Uncoded strategy blocked upfront with zero fallback and zero pending_proposal
+    blocked = route_luna_message(
+        chat_id="555000111",
+        text="backtest ICT silver bullet on XAU",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert blocked.llm_invoked is False
+    assert blocked.action == "fast_lane:uncoded_blocked"
+    assert "Uncoded Strategy" in blocked.html_text
+    assert get_pending_proposal("555000111") is None
+    assert len(ledger.luna_tasks) == 0
+
+    # 2. Coded strategy proposes first, then executes on 'confirm'
+    proposed = route_luna_message(
+        chat_id="555000111",
+        text="run london_breakout 5m 1:2.5",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert proposed.llm_invoked is False
+    assert proposed.action == "fast_lane:proposed_action"
+    assert "Proposed Action" in proposed.html_text
+    assert "london_breakout" in proposed.html_text
+    assert "07:00-10:00 UTC" in proposed.html_text
+    assert "2.5" in proposed.html_text
+    assert get_pending_proposal("555000111") is not None
+    assert len(ledger.luna_tasks) == 0
+
+    confirmed = route_luna_message(
+        chat_id="555000111",
+        text="confirm",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert confirmed.llm_invoked is False
+    assert confirmed.action == "fast_lane:task_intake"
+    assert get_pending_proposal("555000111") is None
+    assert len(ledger.luna_tasks) == 1
+
+    # 3. Non-confirmation cancels pending_proposal without executing write
+    route_luna_message(
+        chat_id="555000111",
+        text="run asian_breakout",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert get_pending_proposal("555000111") is not None
+    cancelled = route_luna_message(
+        chat_id="555000111",
+        text="hi",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert cancelled.action == "fast_lane:casual_ack"
+    assert get_pending_proposal("555000111") is None
+    assert len(ledger.luna_tasks) == 1
+    assert len(fake_luna.calls) == 0

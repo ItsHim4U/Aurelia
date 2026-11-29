@@ -352,9 +352,23 @@ async def test_task_intake_hook_dispatches_non_blocking_and_sweeps_queued_task()
     router = SeatModelRouter(ledger=ledger, settings=settings)
 
     dispatched_ids: list[str] = []
-    res = route_luna_message(
+    propose_res = route_luna_message(
         chat_id="555000111",
         text="build a lean healthcheck endpoint",
+        ledger=ledger,
+        router=router,
+        settings=settings,
+        nova_dispatch_hook=lambda row: dispatched_ids.append(str(row["task_id"])),
+    )
+
+    assert propose_res.intent == "task_intake"
+    assert propose_res.llm_invoked is False
+    assert "Proposed Action" in propose_res.html_text
+    assert len(dispatched_ids) == 0
+
+    res = route_luna_message(
+        chat_id="555000111",
+        text="confirm",
         ledger=ledger,
         router=router,
         settings=settings,
