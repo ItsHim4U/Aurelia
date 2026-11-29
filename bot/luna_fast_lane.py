@@ -76,6 +76,12 @@ _ARCHETYPE_ALIASES: dict[str, str] = {
     "volume_profile_va": "volume_profile_va",
     "volume profile va": "volume_profile_va",
     "volume profile": "volume_profile_va",
+    "sma_18_2candle_breakout": "sma_18_2candle_breakout",
+    "sma 18 2candle breakout": "sma_18_2candle_breakout",
+    "sma18 2candle breakout": "sma_18_2candle_breakout",
+    "sma 18 breakout": "sma_18_2candle_breakout",
+    "18 sma breakout": "sma_18_2candle_breakout",
+    "18 sma 2 candle breakout": "sma_18_2candle_breakout",
 }
 
 _SEAT_ALIASES: dict[str, str] = {
@@ -127,7 +133,7 @@ FAST_LANE_CHAT_SYSTEM_PROMPT = (
     "pod task, seat rerun, or #6C shadow pause/resume. Never claim a job was queued or DB "
     "mutated unless Aditya confirms.\n"
     "- Guardrails: XAU/USD | 1 pip = $0.10 | 20:45 UTC daily flat cutoff | >= 100 trades | "
-    "6-month 5m window.\n"
+    "24-month 5m window.\n"
     "- Principal-Only Boundary: Decline root/destructive changes (DDL, .env edits, risk cap "
     "overrides, git/infra changes) cleanly as principal-only.\n"
     "- Only if a PENDING Board packet exists, remind Aditya they can tap Approve / Reject "
@@ -550,7 +556,7 @@ def build_luna_org_context(
         "Coded Archetypes (xau_backtester.py): " + "; ".join(arch_summaries),
         (
             "Guardrails: XAU/USD | 1 pip = $0.10 | 20:45 UTC daily flat cutoff | "
-            ">= 100 trades | 6-month 5m window"
+            ">= 100 trades | 24-month 5m window"
         ),
     ]
 
@@ -1039,7 +1045,7 @@ def tool_propose_write_action(
                 ],
                 "guardrails": (
                     "XAU/USD | 1 pip = $0.10 | 20:45 UTC daily flat cutoff | "
-                    ">= 100 trades | 6-month 5m window"
+                    ">= 100 trades | 24-month 5m window"
                 ),
             }
 
@@ -1056,7 +1062,7 @@ def tool_propose_write_action(
                 "valid": False,
                 "error": (
                     f"Unsupported timeframe {timeframe!r}. "
-                    f"Allowed: {', '.join(TIMEFRAME_PROFILES)} (default 5m, 6-month window)."
+                    f"Allowed: {', '.join(TIMEFRAME_PROFILES)} (default 5m, 24-month window)."
                 ),
             }
 
@@ -1096,7 +1102,7 @@ def tool_propose_write_action(
             "pip_value_usd": 0.10,
             "daily_flat_cutoff_utc": "20:45",
             "min_trades": min_trades,
-            "window": "6-month 5m",
+            "window": "24-month 5m",
             "user_prompt": user_prompt,
         }
         _set_pending_proposal(chat_id, proposal)

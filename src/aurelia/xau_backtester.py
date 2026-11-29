@@ -14,6 +14,7 @@ import random
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -43,6 +44,9 @@ DEFAULT_ACCOUNT_EQUITY: float = 10000.0
 DEFAULT_RISK_PCT: float = 1.0
 DEFAULT_TIMEFRAME: str = "15m"
 DEFAULT_ARCHETYPE: str = "asian_breakout"
+DEFAULT_LOOKBACK_MONTHS: int = 24
+DEFAULT_PARQUET_5M_PATH: Path = Path("data/xauusd_5m.parquet")
+DEFAULT_PARQUET_15M_PATH: Path = Path("data/xauusd_15m.parquet")
 
 
 def price_to_pips(delta: float) -> float:
@@ -105,6 +109,17 @@ STRATEGY_ARCHETYPES: dict[str, dict[str, Any]] = {
         "base_win_rate": 0.46,
         "volatility_mult": 1.05,
         "sl_distance_points": 900.0,
+        "requires_po3_filters": False,
+    },
+    "sma_18_2candle_breakout": {
+        "session_window": "07:00-17:00 UTC",
+        "flat_cutoff": "20:45 UTC",
+        "default_rr": 2.0,
+        "min_rr": 2.0,
+        "signal_prob_mult": 0.90,
+        "base_win_rate": 0.45,
+        "volatility_mult": 1.05,
+        "sl_distance_points": 850.0,
         "requires_po3_filters": False,
     },
 }
@@ -514,6 +529,74 @@ def _parse_custom_5m_bars(
             )
         )
     return bars
+
+
+def load_xau_bars(
+    *,
+    timeframe: str = "5m",
+    lookback_months: int = DEFAULT_LOOKBACK_MONTHS,
+    parquet_path: str | Path | None = None,
+    seed: int = DEFAULT_SEED,
+    spread_points: float = DEFAULT_SPREAD_POINTS,
+    base_price: float = 3500.0,
+    trading_days: int | None = None,
+) -> list[_OhlcBar]:
+    """Load multi-year UTC XAU/USD Parquet cache when present, else fallback to seeded bars."""
+    tf = timeframe.strip().lower()
+    if parquet_path is not None:
+        resolved_path = Path(parquet_path)
+    elif tf == "15m":
+        resolved_path = DEFAULT_PARQUET_15M_PATH
+    else:
+        resolved_path = DEFAULT_PARQUET_5M_PATH
+
+    if resolved_path.exists():
+        try:
+            import pandas as pd
+
+            df = pd.read_parquet(resolved_path)
+            if not df.empty and "ts" in df.columns:
+                df = df.copy()
+                df["ts"] = pd.to_datetime(df["ts"], utc=True)
+                df = df.sort_values("ts").drop_duplicates(subset=["ts"])
+                if lookback_months > 0:
+                    max_ts = df["ts"].max()
+                    cutoff = max_ts - timedelta(days=int(round(lookback_months * 30.4375)))
+                    df = df[df["ts"] >= cutoff]
+                bars: list[_OhlcBar] = []
+                has_spread = "spread" in df.columns
+                has_vol = "volume" in df.columns
+                for row in df.itertuples(index=False):
+                    bars.append(
+                        _OhlcBar(
+                            ts=row.ts.to_pydatetime(),
+                            open=float(row.open),
+                            high=float(row.high),
+                            low=float(row.low),
+                            close=float(row.close),
+                            spread=float(row.spread) if has_spread else spread_points,
+                            volume=float(row.volume) if has_vol else 0.0,
+                        )
+                    )
+                if bars:
+                    return bars
+        except Exception as exc:
+            logger.warning("Parquet cache load failed (%s); falling back to seeded bars.", exc)
+
+    fallback_days = trading_days if trading_days is not None else 130
+    if tf == "15m":
+        return _generate_six_month_15m_bars(
+            seed=seed,
+            spread_points=spread_points,
+            base_price=base_price,
+            trading_days=fallback_days,
+        )
+    return _generate_six_month_5m_bars(
+        seed=seed,
+        spread_points=spread_points,
+        base_price=base_price,
+        trading_days=fallback_days,
+    )
 
 
 def _generate_six_month_5m_bars(
@@ -1182,11 +1265,14 @@ def _simulate_three_candle_with_sensitivity(
     if "bars_5m" in extra:
         bars_5m = _parse_custom_5m_bars(extra["bars_5m"], spread_points)
     else:
-        bars_5m = _generate_six_month_5m_bars(
+        bars_5m = load_xau_bars(
+            timeframe="5m",
+            lookback_months=int(extra.get("lookback_months", DEFAULT_LOOKBACK_MONTHS)),
+            parquet_path=extra.get("parquet_path"),
             seed=seed,
             spread_points=spread_points,
             base_price=float(extra.get("base_price", 3500.0)),
-            trading_days=int(extra.get("trading_days", 130)),
+            trading_days=int(extra["trading_days"]) if "trading_days" in extra else None,
         )
     bars_15m, map_5_to_15 = _aggregate_15m_bars(bars_5m)
     atr_5m = _compute_atr(bars_5m, period=14)
@@ -1827,11 +1913,14 @@ def _simulate_volume_profile_va_with_sensitivity(
     if "bars_15m" in extra:
         bars_15m = _parse_custom_5m_bars(extra["bars_15m"], spread_points)
     else:
-        bars_15m = _generate_six_month_15m_bars(
+        bars_15m = load_xau_bars(
+            timeframe="15m",
+            lookback_months=int(extra.get("lookback_months", DEFAULT_LOOKBACK_MONTHS)),
+            parquet_path=extra.get("parquet_path"),
             seed=seed,
             spread_points=spread_points,
             base_price=float(extra.get("base_price", 3500.0)),
-            trading_days=int(extra.get("trading_days", 130)),
+            trading_days=int(extra["trading_days"]) if "trading_days" in extra else None,
         )
 
     atr_15m = _compute_atr(bars_15m, period=14)
@@ -1905,6 +1994,494 @@ def _simulate_volume_profile_va_with_sensitivity(
     )
 
 
+def _parse_session_window_minutes(session_window: str) -> tuple[int, int]:
+    """Parse ``HH:MM-HH:MM UTC`` into ``(start_minute, end_minute)``."""
+    cleaned = session_window.upper().replace("UTC", "").strip()
+    start_s, end_s = [part.strip() for part in cleaned.split("-", 1)]
+    sh, sm = [int(x) for x in start_s.split(":", 1)]
+    eh, em = [int(x) for x in end_s.split(":", 1)]
+    return sh * 60 + sm, eh * 60 + em
+
+
+def _simulate_sma18_single_run(
+    *,
+    bars_5m: Sequence[_OhlcBar],
+    sma18_values: Sequence[float],
+    last_swing_high: Sequence[float],
+    last_swing_low: Sequence[float],
+    seed: int,
+    rr_target: float,
+    use_sma_exit: bool,
+    spread_points: float,
+    slippage_points: float,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    max_trades: int | None,
+    session_window: str | None,
+) -> BacktestMetrics:
+    """Simulate 5m ``sma_18_2candle_breakout`` with swing SL, SMA18/RR exit, and 20:45 cutoff."""
+    resolved_session = session_window or str(
+        STRATEGY_ARCHETYPES["sma_18_2candle_breakout"]["session_window"]
+    )
+    sess_start_min, sess_end_min = _parse_session_window_minutes(resolved_session)
+    max_risk_usd = account_equity * (risk_pct / 100.0)
+    point_size_usd = XAU_POINT_SIZE
+    point_value_per_lot = 1.0
+    total_cost_points = spread_points + slippage_points
+
+    trades: list[TradeRecord] = []
+    trade_log: list[dict[str, Any]] = []
+    net_rr_samples: list[float] = []
+    peak_equity = account_equity
+    current_equity = account_equity
+    max_drawdown_usd = 0.0
+    total_signals = 0
+    spread_rejected = 0
+    executed_count = 0
+
+    open_pos: dict[str, Any] | None = None
+    pending: dict[str, Any] | None = None
+
+    def _record_close(
+        *,
+        pos: dict[str, Any],
+        bar_idx: int,
+        bar: _OhlcBar,
+        raw_pnl_points: float,
+        exit_reason: str,
+    ) -> None:
+        nonlocal current_equity, peak_equity, max_drawdown_usd, executed_count
+        pnl_points = raw_pnl_points - total_cost_points
+        outcome = "WIN" if pnl_points > 0 else "LOSS"
+        lot_size = float(pos["lot_size"])
+        pnl_usd = round(pnl_points * lot_size * point_value_per_lot, 2)
+        current_equity += pnl_usd
+        peak_equity = max(peak_equity, current_equity)
+        max_drawdown_usd = max(max_drawdown_usd, peak_equity - current_equity)
+
+        sl_pts = float(pos["sl_distance_points"])
+        eff_sl = sl_pts + total_cost_points
+        if eff_sl > 0:
+            net_rr_samples.append(pnl_points / eff_sl)
+
+        rec = TradeRecord(
+            trade_id=len(trades) + 1,
+            bar_index=bar_idx,
+            direction=str(pos["direction"]),
+            entry_price=round(float(pos["entry_price"]), 2),
+            stop_loss=round(float(pos["stop_loss"]), 2),
+            take_profit=round(float(pos["take_profit"]), 2),
+            bar_spread=round(bar.spread, 2),
+            outcome=outcome,
+            pnl_points=round(pnl_points, 4),
+            lot_size=lot_size,
+            pnl_usd=pnl_usd,
+        )
+        trades.append(rec)
+        trade_log.append(
+            {
+                "trade_id": rec.trade_id,
+                "bar_index": rec.bar_index,
+                "timestamp": bar.ts.isoformat(),
+                "direction": rec.direction,
+                "entry_price": rec.entry_price,
+                "stop_loss": rec.stop_loss,
+                "take_profit": rec.take_profit,
+                "sl_distance_points": round(sl_pts, 4),
+                "bar_spread": rec.bar_spread,
+                "outcome": rec.outcome,
+                "exit_reason": exit_reason,
+                "pnl_points": rec.pnl_points,
+                "lot_size": rec.lot_size,
+                "pnl_usd": rec.pnl_usd,
+            }
+        )
+        executed_count += 1
+
+    for i in range(1, len(bars_5m)):
+        if max_trades is not None and executed_count >= max_trades:
+            break
+        bar = bars_5m[i]
+        minute_of_day = bar.ts.hour * 60 + bar.ts.minute
+        cur_sma = sma18_values[i]
+
+        if open_pos is not None:
+            is_flat_cutoff = minute_of_day >= (20 * 60 + 45) or bar.ts.date() > open_pos["date"]
+            direction = str(open_pos["direction"])
+            sl = float(open_pos["stop_loss"])
+            tp = float(open_pos["take_profit"])
+            sl_pts = float(open_pos["sl_distance_points"])
+            tp_pts = sl_pts * rr_target
+
+            if is_flat_cutoff:
+                raw_pts = (
+                    (bar.close - float(open_pos["entry_price"])) / point_size_usd
+                    if direction == "LONG"
+                    else (float(open_pos["entry_price"]) - bar.close) / point_size_usd
+                )
+                _record_close(
+                    pos=open_pos,
+                    bar_idx=i,
+                    bar=bar,
+                    raw_pnl_points=raw_pts,
+                    exit_reason="FLAT_CUTOFF_2045",
+                )
+                open_pos = None
+            elif direction == "LONG":
+                if bar.low <= sl:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=-sl_pts,
+                        exit_reason="SL",
+                    )
+                    open_pos = None
+                elif not use_sma_exit and bar.high >= tp:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=tp_pts,
+                        exit_reason="TP",
+                    )
+                    open_pos = None
+                elif use_sma_exit and math.isfinite(cur_sma) and bar.close < cur_sma:
+                    raw_pts = (bar.close - float(open_pos["entry_price"])) / point_size_usd
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=raw_pts,
+                        exit_reason="SMA18_CROSS",
+                    )
+                    open_pos = None
+            else:
+                if bar.high >= sl:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=-sl_pts,
+                        exit_reason="SL",
+                    )
+                    open_pos = None
+                elif not use_sma_exit and bar.low <= tp:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=tp_pts,
+                        exit_reason="TP",
+                    )
+                    open_pos = None
+                elif use_sma_exit and math.isfinite(cur_sma) and bar.close > cur_sma:
+                    raw_pts = (float(open_pos["entry_price"]) - bar.close) / point_size_usd
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=raw_pts,
+                        exit_reason="SMA18_CROSS",
+                    )
+                    open_pos = None
+            continue
+
+        in_session = sess_start_min <= minute_of_day < sess_end_min
+
+        if pending is not None:
+            if (
+                i > int(pending["expires_at"])
+                or minute_of_day >= (20 * 60 + 45)
+                or not in_session
+            ):
+                pending = None
+            else:
+                direction = str(pending["direction"])
+                trigger = float(pending["trigger_price"])
+                triggered = bar.high > trigger if direction == "LONG" else bar.low < trigger
+                if triggered:
+                    sl = float(pending["stop_loss"])
+                    stop_distance = abs(trigger - sl)
+                    sl_pts = stop_distance / point_size_usd
+                    if sl_pts <= 0:
+                        pending = None
+                        continue
+                    tp_offset = stop_distance * rr_target
+                    tp = trigger + tp_offset if direction == "LONG" else trigger - tp_offset
+                    raw_lot = max_risk_usd / (sl_pts * point_value_per_lot)
+                    lot_size = max(0.01, math.floor(raw_lot * 100) / 100.0)
+                    open_pos = {
+                        "direction": direction,
+                        "entry_price": trigger,
+                        "stop_loss": sl,
+                        "take_profit": tp,
+                        "sl_distance_points": sl_pts,
+                        "lot_size": lot_size,
+                        "date": bar.ts.date(),
+                    }
+                    pending = None
+                    if direction == "LONG" and bar.low <= sl:
+                        _record_close(
+                            pos=open_pos,
+                            bar_idx=i,
+                            bar=bar,
+                            raw_pnl_points=-sl_pts,
+                            exit_reason="SL",
+                        )
+                        open_pos = None
+                    elif direction == "SHORT" and bar.high >= sl:
+                        _record_close(
+                            pos=open_pos,
+                            bar_idx=i,
+                            bar=bar,
+                            raw_pnl_points=-sl_pts,
+                            exit_reason="SL",
+                        )
+                        open_pos = None
+                continue
+
+        if not in_session or minute_of_day >= (20 * 60 + 45):
+            continue
+
+        prev_sma = sma18_values[i - 1]
+        if not (math.isfinite(prev_sma) and math.isfinite(cur_sma)):
+            continue
+
+        c1 = bars_5m[i - 1]
+        c2 = bar
+        direction: str | None = None
+        stop_loss = 0.0
+        trigger_price = 0.0
+
+        if c1.close > prev_sma and c2.close > cur_sma:
+            swing_lo = last_swing_low[i]
+            if math.isfinite(swing_lo) and swing_lo < c2.high:
+                direction = "LONG"
+                trigger_price = c2.high
+                stop_loss = float(swing_lo)
+        elif c1.close < prev_sma and c2.close < cur_sma:
+            swing_hi = last_swing_high[i]
+            if math.isfinite(swing_hi) and swing_hi > c2.low:
+                direction = "SHORT"
+                trigger_price = c2.low
+                stop_loss = float(swing_hi)
+
+        if direction is None:
+            continue
+
+        total_signals += 1
+        if c2.spread > max_spread_points:
+            spread_rejected += 1
+            rec = TradeRecord(
+                trade_id=len(trades) + 1,
+                bar_index=i,
+                direction="NONE",
+                entry_price=round(c2.close, 2),
+                stop_loss=0.0,
+                take_profit=0.0,
+                bar_spread=round(c2.spread, 2),
+                outcome="SPREAD_REJECTED",
+                pnl_points=0.0,
+                lot_size=0.0,
+                pnl_usd=0.0,
+            )
+            trades.append(rec)
+            trade_log.append(
+                {
+                    "trade_id": rec.trade_id,
+                    "bar_index": rec.bar_index,
+                    "timestamp": c2.ts.isoformat(),
+                    "direction": rec.direction,
+                    "entry_price": rec.entry_price,
+                    "stop_loss": rec.stop_loss,
+                    "take_profit": rec.take_profit,
+                    "bar_spread": rec.bar_spread,
+                    "outcome": rec.outcome,
+                    "pnl_points": rec.pnl_points,
+                    "lot_size": rec.lot_size,
+                    "pnl_usd": rec.pnl_usd,
+                }
+            )
+            continue
+
+        pending = {
+            "direction": direction,
+            "trigger_price": trigger_price,
+            "stop_loss": stop_loss,
+            "expires_at": i + 3,
+        }
+
+    executed = [t for t in trades if t.outcome in {"WIN", "LOSS"}]
+    wins = sum(1 for t in executed if t.outcome == "WIN")
+    losses = sum(1 for t in executed if t.outcome == "LOSS")
+    win_rate = wins / len(executed) if executed else 0.0
+    gross_wins = sum(t.pnl_usd for t in executed if t.outcome == "WIN")
+    gross_losses = abs(sum(t.pnl_usd for t in executed if t.outcome == "LOSS"))
+    net_pnl = sum(t.pnl_usd for t in executed)
+    expectancy = net_pnl / len(executed) if executed else 0.0
+    profit_factor = gross_wins / gross_losses if gross_losses > 0 else float("inf")
+    max_dd_pct = (max_drawdown_usd / account_equity * 100) if account_equity > 0 else 0.0
+    default_sl_pts = float(STRATEGY_ARCHETYPES["sma_18_2candle_breakout"]["sl_distance_points"])
+    fallback_net_rr = (default_sl_pts * rr_target - total_cost_points) / (
+        default_sl_pts + total_cost_points
+    )
+    avg_net_rr = sum(net_rr_samples) / len(net_rr_samples) if net_rr_samples else fallback_net_rr
+    executed_sl_pts = [
+        float(t["sl_distance_points"])
+        for t in trade_log
+        if t.get("outcome") in {"WIN", "LOSS"} and t.get("sl_distance_points") is not None
+    ]
+    avg_sl_pts = sum(executed_sl_pts) / len(executed_sl_pts) if executed_sl_pts else default_sl_pts
+
+    return BacktestMetrics(
+        seed=seed,
+        rr_target=rr_target,
+        nominal_rr=rr_target,
+        spread_points=spread_points,
+        slippage_points=slippage_points,
+        net_rr_after_costs=round(avg_net_rr, 4),
+        total_signals=total_signals,
+        spread_rejected_signals=spread_rejected,
+        executed_trades=len(executed),
+        wins=wins,
+        losses=losses,
+        win_rate=round(win_rate, 4),
+        gross_pnl_usd=round(net_pnl, 2),
+        net_pnl_usd=round(net_pnl, 2),
+        expectancy_per_trade_usd=round(expectancy, 4),
+        profit_factor=round(profit_factor, 4) if math.isfinite(profit_factor) else 999.99,
+        max_drawdown_usd=round(max_drawdown_usd, 2),
+        max_drawdown_pct=round(max_dd_pct, 2),
+        account_equity=account_equity,
+        risk_pct=risk_pct,
+        trade_log=trade_log,
+        timeframe="5m",
+        archetype="sma_18_2candle_breakout",
+        session_window=resolved_session,
+        pip_size=XAU_PIP_SIZE,
+        spread_pips=round(price_to_pips(spread_points * XAU_POINT_SIZE), 4),
+        slippage_pips=round(price_to_pips(slippage_points * XAU_POINT_SIZE), 4),
+        avg_stop_pips=round(price_to_pips(avg_sl_pts * XAU_POINT_SIZE), 4),
+    )
+
+
+def _simulate_sma18_with_sensitivity(
+    *,
+    seed: int,
+    rr_target: float,
+    use_sma_exit: bool,
+    spread_points: float,
+    slippage_points: float,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    params: dict[str, Any] | None,
+    max_trades: int | None,
+    session_window: str | None,
+) -> BacktestMetrics:
+    import pandas as pd
+
+    from core.indicators import sma, swing_highs_lows
+
+    extra = params or {}
+    if "bars_5m" in extra:
+        bars_5m = _parse_custom_5m_bars(extra["bars_5m"], spread_points)
+    else:
+        bars_5m = load_xau_bars(
+            timeframe="5m",
+            lookback_months=int(extra.get("lookback_months", DEFAULT_LOOKBACK_MONTHS)),
+            parquet_path=extra.get("parquet_path"),
+            seed=seed,
+            spread_points=spread_points,
+            base_price=float(extra.get("base_price", 3500.0)),
+            trading_days=int(extra["trading_days"]) if "trading_days" in extra else None,
+        )
+
+    df = pd.DataFrame(
+        {
+            "ts": [b.ts for b in bars_5m],
+            "open": [b.open for b in bars_5m],
+            "high": [b.high for b in bars_5m],
+            "low": [b.low for b in bars_5m],
+            "close": [b.close for b in bars_5m],
+            "volume": [b.volume for b in bars_5m],
+        }
+    )
+    sma_period = int(extra.get("sma_period", 18))
+    swing_lookback = int(extra.get("swing_lookback", 5))
+    sma18_values = sma(df["close"], sma_period).tolist()
+    swings = swing_highs_lows(df, lookback=swing_lookback)
+    last_swing_high = swings["last_swing_high"].tolist()
+    last_swing_low = swings["last_swing_low"].tolist()
+
+    shared = {
+        "bars_5m": bars_5m,
+        "sma18_values": sma18_values,
+        "last_swing_high": last_swing_high,
+        "last_swing_low": last_swing_low,
+        "seed": seed,
+        "rr_target": rr_target,
+        "use_sma_exit": use_sma_exit,
+        "spread_points": spread_points,
+        "account_equity": account_equity,
+        "risk_pct": risk_pct,
+        "max_spread_points": max_spread_points,
+        "max_trades": max_trades,
+        "session_window": session_window,
+    }
+    baseline = _simulate_sma18_single_run(slippage_points=slippage_points, **shared)
+    stressed = _simulate_sma18_single_run(slippage_points=slippage_points * 1.5, **shared)
+    severe = _simulate_sma18_single_run(slippage_points=slippage_points * 2.0, **shared)
+
+    sensitivity = {
+        "baseline_slippage_points": round(slippage_points, 4),
+        "stressed_slippage_points": round(slippage_points * 1.5, 4),
+        "severe_slippage_points": round(slippage_points * 2.0, 4),
+        "pf_1x": baseline.profit_factor,
+        "pf_1_5x": stressed.profit_factor,
+        "pf_2x": severe.profit_factor,
+        "exp_1x": baseline.expectancy_per_trade_usd,
+        "exp_1_5x": stressed.expectancy_per_trade_usd,
+        "exp_2x": severe.expectancy_per_trade_usd,
+        "net_pnl_1x": baseline.net_pnl_usd,
+        "net_pnl_1_5x": stressed.net_pnl_usd,
+        "net_pnl_2x": severe.net_pnl_usd,
+    }
+    return BacktestMetrics(
+        seed=baseline.seed,
+        rr_target=baseline.rr_target,
+        nominal_rr=baseline.nominal_rr,
+        spread_points=baseline.spread_points,
+        slippage_points=baseline.slippage_points,
+        net_rr_after_costs=baseline.net_rr_after_costs,
+        total_signals=baseline.total_signals,
+        spread_rejected_signals=baseline.spread_rejected_signals,
+        executed_trades=baseline.executed_trades,
+        wins=baseline.wins,
+        losses=baseline.losses,
+        win_rate=baseline.win_rate,
+        gross_pnl_usd=baseline.gross_pnl_usd,
+        net_pnl_usd=baseline.net_pnl_usd,
+        expectancy_per_trade_usd=baseline.expectancy_per_trade_usd,
+        profit_factor=baseline.profit_factor,
+        max_drawdown_usd=baseline.max_drawdown_usd,
+        max_drawdown_pct=baseline.max_drawdown_pct,
+        account_equity=baseline.account_equity,
+        risk_pct=baseline.risk_pct,
+        trade_log=baseline.trade_log,
+        slippage_sensitivity=sensitivity,
+        timeframe=baseline.timeframe,
+        archetype=baseline.archetype,
+        session_window=baseline.session_window,
+        pip_size=baseline.pip_size,
+        spread_pips=baseline.spread_pips,
+        slippage_pips=baseline.slippage_pips,
+        avg_stop_pips=baseline.avg_stop_pips,
+    )
+
+
 def simulate_xau_rr_strategy(
     *,
     seed: int,
@@ -1962,6 +2539,26 @@ def simulate_xau_rr_strategy(
         return _simulate_volume_profile_va_with_sensitivity(
             seed=seed,
             rr_target=resolved_rr,
+            spread_points=spread_points,
+            slippage_points=slippage_points,
+            account_equity=account_equity,
+            risk_pct=risk_pct,
+            max_spread_points=max_spread_points,
+            params=params,
+            max_trades=max_trades,
+            session_window=session_window,
+        )
+
+    if normalized_arch == "sma_18_2candle_breakout":
+        extra = params or {}
+        if "exit_mode" in extra:
+            use_sma_exit = str(extra["exit_mode"]).strip().lower() == "sma_cross"
+        else:
+            use_sma_exit = rr_target is None
+        return _simulate_sma18_with_sensitivity(
+            seed=seed,
+            rr_target=resolved_rr,
+            use_sma_exit=use_sma_exit,
             spread_points=spread_points,
             slippage_points=slippage_points,
             account_equity=account_equity,
