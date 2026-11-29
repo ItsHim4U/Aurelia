@@ -33,7 +33,13 @@ _QUESTION_START_RE = re.compile(
     re.IGNORECASE,
 )
 _STATUS_INTENT_RE = re.compile(
-    r"\b(spend|budget|status|tasks?|queue|seats?|health)\b",
+    r"\b(spend|budget|status|tasks?|queue|seats?|online|health)\b",
+    re.IGNORECASE,
+)
+_STRATEGY_INTAKE_RE = re.compile(
+    r"\b(?:xau|xauusd|backtest|fvg|ifvg|po3|breakout|atr|ema|vwap|r:r|"
+    r"pass\s+this\s+to\s+nova|ask\s+nova\s+to\s+evaluate|new\s+strategy|new\s+hypothesis)\b"
+    r"|\bstrat_",
     re.IGNORECASE,
 )
 _TASK_INTAKE_RE = re.compile(
@@ -41,7 +47,10 @@ _TASK_INTAKE_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SEAT_4_RE = re.compile(r"\b(xau|backtest|gold|spread|slippage)\b", re.IGNORECASE)
+_SEAT_4_RE = re.compile(
+    r"\b(xau|xauusd|backtest|fvg|ifvg|po3|gold|spread|slippage)\b",
+    re.IGNORECASE,
+)
 _SEAT_2_RE = re.compile(
     r"\b(drill|interview|prep|job|jobs|career|resume|ml|ds)\b",
     re.IGNORECASE,
@@ -63,6 +72,9 @@ FAST_LANE_CHAT_SYSTEM_PROMPT = (
     "- Reply in at most 3-4 concise bullet lines suitable for a mobile card.\n"
     "- Ground every figure, clause, and status strictly in the provided Aurelia context, "
     "chat history, and memory rows.\n"
+    "- You CAN queue strategy evaluations, backtests, and pod tasks for Seat #1 (Nova) and "
+    "Seat #4 (Quant) directly from Telegram chat; never claim you cannot message Nova or "
+    "launch tests from chat.\n"
     "- Only if a PENDING Board packet exists, remind Aditya they can tap Approve / Reject "
     "or use /approve [notes] / /reject <reason>."
 )
@@ -88,9 +100,12 @@ def classify_intent(text: str) -> IntentKind:
     cleaned = (text or "").strip()
     if not cleaned:
         return "chat"
+    if _STRATEGY_INTAKE_RE.search(cleaned):
+        return "task_intake"
     if _QUESTION_START_RE.match(cleaned) or cleaned.endswith("?"):
         return "chat"
-    if _STATUS_INTENT_RE.search(cleaned):
+    word_count = len(cleaned.split())
+    if word_count <= 8 and _STATUS_INTENT_RE.search(cleaned):
         return "status"
     if _TASK_INTAKE_RE.search(cleaned):
         return "task_intake"

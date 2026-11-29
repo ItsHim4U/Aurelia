@@ -605,3 +605,97 @@ async def test_seat4_1m_spec_honors_timeframe_and_trade_cap(
     assert engine5_payload["timeframe"] == "1m"
     assert engine5_payload["backtest_metrics"]["timeframe"] == "1m"
     assert "XAU/USD 1m" in result.summary_text
+
+
+@pytest.mark.anyio
+async def test_execute_quant_pipeline_po3_archetype_and_slippage_sensitivity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.pod_dispatcher as pod_dispatcher_mod
+
+    db = _FakeDbPool()
+    now = datetime.now(UTC)
+    task_id = str(uuid4())
+    spec_po3 = (
+        "STRAT_PO3_15M_IFVG_V1: XAU/USD 15m NY session 14:00-17:00 UTC, "
+        "1H bias, compression <= 0.6x ATR, sweep + IFVG, >= 100 trades, 1:1.5 R:R"
+    )
+    db.luna_tasks[task_id] = {
+        "task_id": task_id,
+        "user_prompt": spec_po3,
+        "intent_lane": "task_intake",
+        "target_seat": "#4",
+        "status": "approved",
+        "metadata": {},
+        "created_at": now,
+    }
+    claimed = claim_next_approved_task(db)
+    assert claimed is not None
+
+    sim_calls: list[dict[str, Any]] = []
+    real_sim = pod_dispatcher_mod.simulate_xau_rr_strategy
+
+    def _spy_sim(**kwargs: Any) -> Any:
+        sim_calls.append(kwargs)
+        return real_sim(**kwargs)
+
+    monkeypatch.setattr(pod_dispatcher_mod, "simulate_xau_rr_strategy", _spy_sim)
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        if model == "deepseek/deepseek-v4-pro":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "symbol": "XAU/USD",
+                                        "timeframe": "15m",
+                                        "min_trades": 100,
+                                        "spread_points": 18.0,
+                                        "slippage_points": 3.0,
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 150, "completion_tokens": 60},
+                },
+            )
+        if model == "deepseek/deepseek-v4-flash":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": ""}}],
+                    "usage": {"prompt_tokens": 180, "completion_tokens": 10},
+                },
+            )
+        raise AssertionError(f"Unexpected model invoked: {model}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            settings=_offline_settings(),
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        result = await execute_claimed_task(claimed, db, router)
+
+    assert len(sim_calls) == 1
+    assert sim_calls[0]["archetype"] == "ny_po3_ifvg"
+    assert sim_calls[0]["session_window"] == "14:00-17:00 UTC"
+    assert sim_calls[0]["rr_target"] == 1.5
+
+    assert result.artifact_json["archetype"] == "ny_po3_ifvg"
+    assert result.artifact_json["session_window"] == "14:00-17:00 UTC"
+    assert result.artifact_json["rr_ratio"] == 1.5
+    ss = result.artifact_json["slippage_sensitivity"]
+    for key in ("pf_1x", "pf_1_5x", "pf_2x", "exp_1x", "exp_2x"):
+        assert key in ss
+    assert "1x/1.5x/2x" in result.summary_text
+    assert "PF" in result.summary_text

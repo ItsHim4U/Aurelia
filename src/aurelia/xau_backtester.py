@@ -11,7 +11,7 @@ import json
 import logging
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
@@ -38,6 +38,40 @@ DEFAULT_NUM_BARS: int = 500
 DEFAULT_ACCOUNT_EQUITY: float = 10000.0
 DEFAULT_RISK_PCT: float = 1.0
 DEFAULT_TIMEFRAME: str = "15m"
+DEFAULT_ARCHETYPE: str = "asian_breakout"
+
+STRATEGY_ARCHETYPES: dict[str, dict[str, Any]] = {
+    "asian_breakout": {
+        "session_window": "00:00-06:00 UTC",
+        "default_rr": 2.0,
+        "min_rr": 2.0,
+        "signal_prob_mult": 1.0,
+        "base_win_rate": 0.42,
+        "volatility_mult": 1.0,
+        "sl_distance_points": 1000.0,
+        "requires_po3_filters": False,
+    },
+    "ny_po3_ifvg": {
+        "session_window": "14:00-17:00 UTC",
+        "default_rr": 1.5,
+        "min_rr": 1.1,
+        "signal_prob_mult": 0.65,
+        "base_win_rate": 0.56,
+        "volatility_mult": 1.25,
+        "sl_distance_points": 850.0,
+        "requires_po3_filters": True,
+    },
+    "london_breakout": {
+        "session_window": "07:00-10:00 UTC",
+        "default_rr": 1.8,
+        "min_rr": 1.1,
+        "signal_prob_mult": 0.82,
+        "base_win_rate": 0.48,
+        "volatility_mult": 1.15,
+        "sl_distance_points": 950.0,
+        "requires_po3_filters": False,
+    },
+}
 
 TIMEFRAME_PROFILES: dict[str, dict[str, float]] = {
     "1m": {"volatility_scale": math.sqrt(1.0 / 15.0), "bar_scale": 15.0, "signal_scale": 0.25},
@@ -93,6 +127,9 @@ class BacktestMetrics:
     risk_pct: float
     trade_log: list[dict[str, Any]]
     timeframe: str = DEFAULT_TIMEFRAME
+    archetype: str = DEFAULT_ARCHETYPE
+    session_window: str = "00:00-06:00 UTC"
+    slippage_sensitivity: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,22 +149,42 @@ class BatchBacktestResult:
     status: str
 
 
+def _normalize_archetype(archetype: str) -> str:
+    """Validate and normalize strategy archetype name."""
+    arch = (archetype or DEFAULT_ARCHETYPE).strip().lower()
+    if arch not in STRATEGY_ARCHETYPES:
+        raise ValueError(
+            f"Unsupported archetype={archetype!r}; expected one of {sorted(STRATEGY_ARCHETYPES)}."
+        )
+    return arch
+
+
 def _validate_params(
     *,
     rr_target: float,
     spread_points: float,
     slippage_points: float,
+    archetype: str | None = None,
 ) -> None:
-    """Validate deterministic parameter schema per Charter guardrails."""
-    if rr_target < MIN_RR_TARGET:
-        raise ValueError(
-            f"rr_target={rr_target} rejected: minimum allowed is {MIN_RR_TARGET} "
-            f"(Charter requires >= 1:2 R:R)."
-        )
-    if rr_target not in ALLOWED_RR_TARGETS:
-        raise ValueError(
-            f"rr_target={rr_target} not in allowed set {sorted(ALLOWED_RR_TARGETS)}."
-        )
+    """Validate deterministic parameter schema per Charter or archetype guardrails."""
+    if archetype is None:
+        if rr_target < MIN_RR_TARGET:
+            raise ValueError(
+                f"rr_target={rr_target} rejected: minimum allowed is {MIN_RR_TARGET} "
+                f"(Charter requires >= 1:2 R:R)."
+            )
+        if rr_target not in ALLOWED_RR_TARGETS:
+            raise ValueError(
+                f"rr_target={rr_target} not in allowed set {sorted(ALLOWED_RR_TARGETS)}."
+            )
+    else:
+        arch_cfg = STRATEGY_ARCHETYPES[_normalize_archetype(archetype)]
+        min_rr = float(arch_cfg["min_rr"])
+        if rr_target < min_rr:
+            raise ValueError(
+                f"rr_target={rr_target} rejected for archetype={archetype}: "
+                f"minimum allowed is {min_rr}."
+            )
     if spread_points > MAX_SPREAD_POINTS:
         raise ValueError(
             f"spread_points={spread_points} exceeds MAX_SPREAD_POINTS={MAX_SPREAD_POINTS}."
@@ -148,33 +205,30 @@ def _normalize_timeframe(timeframe: str) -> str:
     return tf
 
 
-def simulate_xau_rr_strategy(
+def _simulate_single_run(
     *,
     seed: int,
     rr_target: float,
-    spread_points: float = DEFAULT_SPREAD_POINTS,
-    slippage_points: float = DEFAULT_SLIPPAGE_POINTS,
-    num_bars: int = DEFAULT_NUM_BARS,
-    account_equity: float = DEFAULT_ACCOUNT_EQUITY,
-    risk_pct: float = DEFAULT_RISK_PCT,
-    max_spread_points: float = MAX_SPREAD_POINTS,
-    params: dict[str, Any] | None = None,
-    timeframe: str = DEFAULT_TIMEFRAME,
-    max_trades: int | None = None,
+    spread_points: float,
+    slippage_points: float,
+    num_bars: int,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    params: dict[str, Any] | None,
+    timeframe: str,
+    max_trades: int | None,
+    archetype: str | None,
+    session_window: str | None,
 ) -> BacktestMetrics:
-    """Run a deterministic seeded XAU bar simulation for a single R:R tier.
-
-    Identical (seed, rr_target, spread_points, slippage_points, timeframe, max_trades, params)
-    produce bit-for-bit identical results across all platforms.
-    """
-    _validate_params(
-        rr_target=rr_target,
-        spread_points=spread_points,
-        slippage_points=slippage_points,
-    )
+    """Execute a single deterministic simulation pass for a fixed slippage level."""
     normalized_tf = _normalize_timeframe(timeframe)
-    if max_trades is not None and max_trades < 1:
-        raise ValueError(f"max_trades must be >= 1 when specified, got {max_trades}.")
+    normalized_arch = _normalize_archetype(archetype) if archetype is not None else None
+    arch_cfg = STRATEGY_ARCHETYPES[normalized_arch] if normalized_arch is not None else None
+    resolved_session = (
+        session_window
+        or (arch_cfg["session_window"] if arch_cfg is not None else "00:00-06:00 UTC")
+    )
 
     profile = TIMEFRAME_PROFILES[normalized_tf]
     effective_num_bars = max(1, int(round(num_bars * profile["bar_scale"])))
@@ -184,11 +238,16 @@ def simulate_xau_rr_strategy(
 
     # Deterministic bar generation parameters (XAU/USD around 3500.00, 1.00 USD = 100 points)
     base_price = float(extra.get("base_price", 3500.0))
-    volatility = float(extra.get("volatility", 0.008)) * profile["volatility_scale"]
+    vol_mult = float(arch_cfg["volatility_mult"]) if arch_cfg is not None else 1.0
+    sig_mult = float(arch_cfg["signal_prob_mult"]) if arch_cfg is not None else 1.0
+    default_wr = float(arch_cfg["base_win_rate"]) if arch_cfg is not None else 0.42
+    default_sl = float(arch_cfg["sl_distance_points"]) if arch_cfg is not None else 1000.0
+
+    volatility = float(extra.get("volatility", 0.008)) * profile["volatility_scale"] * vol_mult
     signal_probability = min(
-        0.95, float(extra.get("signal_probability", 0.15)) * profile["signal_scale"]
+        0.95, float(extra.get("signal_probability", 0.15)) * profile["signal_scale"] * sig_mult
     )
-    base_win_rate = float(extra.get("base_win_rate", 0.42))
+    base_win_rate = float(extra.get("base_win_rate", default_wr))
 
     # Risk/sizing: $100 max risk (1% of $10,000), round down to 0.01 lots
     # 1 standard lot = 100 oz; 1 point = $0.01/oz => $1.00 per point per standard lot
@@ -197,7 +256,7 @@ def simulate_xau_rr_strategy(
     point_value_per_lot = 1.0
 
     # Risk per trade in points (SL distance calibrated to realistic 500-1500 pts = $5-$15/oz)
-    sl_distance_points = float(extra.get("sl_distance_points", 1000.0))
+    sl_distance_points = float(extra.get("sl_distance_points", default_sl))
     tp_distance_points = sl_distance_points * rr_target
     sl_price_offset = sl_distance_points * point_size_usd
     tp_price_offset = tp_distance_points * point_size_usd
@@ -236,6 +295,14 @@ def simulate_xau_rr_strategy(
         if not has_signal:
             continue
 
+        if arch_cfg is not None and arch_cfg.get("requires_po3_filters"):
+            # NY PO3 + IFVG confirmation: 1H bias, compression <= 0.6x ATR, sweep + IFVG
+            bias_aligned = rng.random() < 0.72
+            compression_atr_ratio = rng.uniform(0.25, 0.95)
+            sweep_ifvg_confirmed = rng.random() < 0.78
+            if not (bias_aligned and compression_atr_ratio <= 0.60 and sweep_ifvg_confirmed):
+                continue
+
         total_signals += 1
 
         # Spread filter: reject if bar spread > max_spread_points
@@ -271,7 +338,7 @@ def simulate_xau_rr_strategy(
         # Win/loss outcome (deterministic from seed)
         # Adjust win rate slightly based on R:R (higher R:R → lower win rate)
         adjusted_win_rate = base_win_rate * (2.0 / rr_target) ** 0.3
-        adjusted_win_rate = min(adjusted_win_rate, 0.65)
+        adjusted_win_rate = min(adjusted_win_rate, 0.72 if normalized_arch else 0.65)
         is_win = rng.random() < adjusted_win_rate
 
         if is_win:
@@ -359,6 +426,105 @@ def simulate_xau_rr_strategy(
         risk_pct=risk_pct,
         trade_log=trade_log,
         timeframe=normalized_tf,
+        archetype=normalized_arch or DEFAULT_ARCHETYPE,
+        session_window=resolved_session,
+    )
+
+
+def simulate_xau_rr_strategy(
+    *,
+    seed: int,
+    rr_target: float | None = None,
+    spread_points: float = DEFAULT_SPREAD_POINTS,
+    slippage_points: float = DEFAULT_SLIPPAGE_POINTS,
+    num_bars: int = DEFAULT_NUM_BARS,
+    account_equity: float = DEFAULT_ACCOUNT_EQUITY,
+    risk_pct: float = DEFAULT_RISK_PCT,
+    max_spread_points: float = MAX_SPREAD_POINTS,
+    params: dict[str, Any] | None = None,
+    timeframe: str = DEFAULT_TIMEFRAME,
+    max_trades: int | None = None,
+    archetype: str | None = None,
+    session_window: str | None = None,
+) -> BacktestMetrics:
+    """Run a deterministic seeded XAU bar simulation with 3-tier slippage sensitivity.
+
+    Evaluates baseline (1.0x), stressed (1.5x), and severe (2.0x) slippage tiers.
+    Identical inputs produce bit-for-bit identical results across all platforms.
+    """
+    normalized_arch = _normalize_archetype(archetype) if archetype is not None else None
+    resolved_rr = (
+        float(rr_target)
+        if rr_target is not None
+        else float(STRATEGY_ARCHETYPES[normalized_arch]["default_rr"])
+        if normalized_arch is not None
+        else 2.0
+    )
+    _validate_params(
+        rr_target=resolved_rr,
+        spread_points=spread_points,
+        slippage_points=slippage_points,
+        archetype=normalized_arch,
+    )
+    _normalize_timeframe(timeframe)
+    if max_trades is not None and max_trades < 1:
+        raise ValueError(f"max_trades must be >= 1 when specified, got {max_trades}.")
+
+    common_kwargs: dict[str, Any] = {
+        "seed": seed,
+        "rr_target": resolved_rr,
+        "spread_points": spread_points,
+        "num_bars": num_bars,
+        "account_equity": account_equity,
+        "risk_pct": risk_pct,
+        "max_spread_points": max_spread_points,
+        "params": params,
+        "timeframe": timeframe,
+        "max_trades": max_trades,
+        "archetype": normalized_arch,
+        "session_window": session_window,
+    }
+    baseline = _simulate_single_run(slippage_points=slippage_points, **common_kwargs)
+    stressed = _simulate_single_run(slippage_points=slippage_points * 1.5, **common_kwargs)
+    severe = _simulate_single_run(slippage_points=slippage_points * 2.0, **common_kwargs)
+
+    sensitivity = {
+        "baseline_slippage_points": round(slippage_points, 4),
+        "stressed_slippage_points": round(slippage_points * 1.5, 4),
+        "severe_slippage_points": round(slippage_points * 2.0, 4),
+        "pf_1x": baseline.profit_factor,
+        "pf_1_5x": stressed.profit_factor,
+        "pf_2x": severe.profit_factor,
+        "exp_1x": baseline.expectancy_per_trade_usd,
+        "exp_1_5x": stressed.expectancy_per_trade_usd,
+        "exp_2x": severe.expectancy_per_trade_usd,
+    }
+    return BacktestMetrics(
+        seed=baseline.seed,
+        rr_target=baseline.rr_target,
+        nominal_rr=baseline.nominal_rr,
+        spread_points=baseline.spread_points,
+        slippage_points=baseline.slippage_points,
+        net_rr_after_costs=baseline.net_rr_after_costs,
+        total_signals=baseline.total_signals,
+        spread_rejected_signals=baseline.spread_rejected_signals,
+        executed_trades=baseline.executed_trades,
+        wins=baseline.wins,
+        losses=baseline.losses,
+        win_rate=baseline.win_rate,
+        gross_pnl_usd=baseline.gross_pnl_usd,
+        net_pnl_usd=baseline.net_pnl_usd,
+        expectancy_per_trade_usd=baseline.expectancy_per_trade_usd,
+        profit_factor=baseline.profit_factor,
+        max_drawdown_usd=baseline.max_drawdown_usd,
+        max_drawdown_pct=baseline.max_drawdown_pct,
+        account_equity=baseline.account_equity,
+        risk_pct=baseline.risk_pct,
+        trade_log=baseline.trade_log,
+        timeframe=baseline.timeframe,
+        archetype=baseline.archetype,
+        session_window=baseline.session_window,
+        slippage_sensitivity=sensitivity,
     )
 
 

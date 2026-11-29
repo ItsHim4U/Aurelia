@@ -432,3 +432,45 @@ def test_fast_lane_with_core_seat_router_and_standby_failover() -> None:
     assert res.html_text.startswith("<b>✨ [Standby: Pixie]</b>")
     assert ledger.luna_chat_logs[-1]["persona_used"] == "Pixie"
     assert ledger.luna_chat_logs[-1]["is_standby"] is True
+
+
+def test_multi_clause_po3_strategy_routes_to_seat4_not_status() -> None:
+    from aurelia.telegram_bridge import LUNA_TELEGRAM_SYSTEM_PROMPT
+    from bot.luna_fast_lane import FAST_LANE_CHAT_SYSTEM_PROMPT
+
+    msg = (
+        "STRAT_PO3_15M_IFVG_V1: Evaluate XAUUSD 15m NY PO3 (09:00-12:00 EST / 14:00-17:00 UTC), "
+        "1H bias, compression <= 0.6x ATR, sweep + IFVG, 1:1.5 R:R. "
+        "Pass this to Nova (Seat #1) and queue for Seat #4."
+    )
+    assert classify_intent(msg) == "task_intake"
+    assert infer_target_seat(msg) == "#4"
+
+    # Short status queries still route to status; long messages with Seat #1 / Queue do not
+    assert classify_intent("seats online") == "status"
+    assert classify_intent("spend health") == "status"
+    assert (
+        classify_intent(
+            "Please evaluate this new strategy idea and put it in the queue for Seat #1 Nova review"
+        )
+        == "task_intake"
+    )
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    fake_luna = _CountingRunnable()
+    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides={"+1": fake_luna})
+
+    res = route_luna_message(
+        chat_id="555000111",
+        text=msg,
+        ledger=ledger,
+        router=router,
+        settings=settings,
+    )
+    assert res.intent == "task_intake"
+    assert res.target_seat == "#4"
+    assert res.llm_invoked is False
+    assert fake_luna.calls == []
+    assert "cannot message nova" in LUNA_TELEGRAM_SYSTEM_PROMPT.lower()
+    assert "cannot message nova" in FAST_LANE_CHAT_SYSTEM_PROMPT.lower()

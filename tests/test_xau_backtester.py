@@ -584,3 +584,52 @@ class TestTelegramApiAndCli:
             assert "Task #004 XAU/USD R:R Batch Backtest" in out
         finally:
             cli_mod.execute_task_004 = orig
+
+
+class TestSlippageSensitivityAndArchetypes:
+    def test_slippage_sensitivity_three_tiers(self) -> None:
+        m = simulate_xau_rr_strategy(
+            seed=42,
+            rr_target=2.0,
+            spread_points=18.0,
+            slippage_points=5.0,
+            num_bars=1500,
+        )
+        ss = m.slippage_sensitivity
+        for key in ("pf_1x", "pf_1_5x", "pf_2x", "exp_1x", "exp_2x"):
+            assert key in ss
+        assert ss["pf_1x"] >= ss["pf_1_5x"] >= ss["pf_2x"]
+        assert ss["exp_1x"] >= ss["exp_2x"]
+
+    def test_strategy_archetypes_diverge(self) -> None:
+        asian = simulate_xau_rr_strategy(
+            seed=42,
+            archetype="asian_breakout",
+            num_bars=2000,
+        )
+        ny_po3 = simulate_xau_rr_strategy(
+            seed=42,
+            archetype="ny_po3_ifvg",
+            num_bars=2000,
+        )
+        london = simulate_xau_rr_strategy(
+            seed=42,
+            archetype="london_breakout",
+            num_bars=2000,
+        )
+
+        assert asian.archetype == "asian_breakout"
+        assert asian.session_window == "00:00-06:00 UTC"
+        assert asian.rr_target == 2.0
+
+        assert ny_po3.archetype == "ny_po3_ifvg"
+        assert ny_po3.session_window == "14:00-17:00 UTC"
+        assert ny_po3.rr_target == 1.5
+
+        assert london.archetype == "london_breakout"
+        assert london.session_window == "07:00-10:00 UTC"
+        assert london.rr_target == 1.8
+
+        assert ny_po3.executed_trades != asian.executed_trades
+        assert ny_po3.win_rate != asian.win_rate
+        assert ny_po3.max_drawdown_usd != asian.max_drawdown_usd

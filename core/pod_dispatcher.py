@@ -20,6 +20,7 @@ from aurelia.xau_backtester import (
     DEFAULT_SLIPPAGE_POINTS,
     DEFAULT_SPREAD_POINTS,
     MAX_SPREAD_POINTS,
+    STRATEGY_ARCHETYPES,
     simulate_xau_rr_strategy,
 )
 from core.seat_router import SeatResponse, SeatRouter
@@ -38,6 +39,24 @@ _MAX_TRADES_RE = re.compile(
     r"(?:<=|max(?:_trades)?\s*[:=]?\s*|at\s+most\s+|cap(?:ped\s+at)?\s+)(\d+)\s*trades?",
     re.IGNORECASE,
 )
+_PO3_ARCHETYPE_RE = re.compile(
+    r"\b(?:po3|ifvg|fvg|ny[_\s-]*po3|09:00\s*-\s*12:00\s*est|14:00\s*-\s*17:00\s*utc|power\s+of\s+3)\b",
+    re.IGNORECASE,
+)
+_LONDON_ARCHETYPE_RE = re.compile(
+    r"\b(?:london|07:00\s*-\s*10:00\s*utc)\b",
+    re.IGNORECASE,
+)
+_ASIAN_ARCHETYPE_RE = re.compile(
+    r"\b(?:asian?|asia|00:00\s*-\s*06:00\s*utc)\b",
+    re.IGNORECASE,
+)
+_SESSION_WINDOW_RE = re.compile(
+    r"\b(\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\s*(?:UTC|EST|EDT|IST))\b",
+    re.IGNORECASE,
+)
+_RR_COLON_RE = re.compile(r"\b1\s*:\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+_RR_TEXT_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:r\s*:\s*r|rr)\b", re.IGNORECASE)
 
 QUANT_SEAT_ID = "4"
 ENGINE5_SEAT_ID = "5"
@@ -45,31 +64,34 @@ SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
 
 QUANT_SYSTEM_PROMPT = """You are Seat #4 (Quant, XAU/USD Strategist) for Aurelia.
 Compile the approved specification into deterministic XAU/USD strategy parameters.
-Extract the exact bar timeframe (`1m`, `5m`, `15m`, `30m`, or `1h`) and any trade floor/cap
-(`min_trades`, optional `max_trades`) from the specification—do NOT default to 15m when
-another timeframe is requested.
+Extract the exact bar timeframe (`1m`, `5m`, `15m`, `30m`, or `1h`), strategy archetype
+(`asian_breakout`, `ny_po3_ifvg`, or `london_breakout`), session window, R:R ratio, and any
+trade floor/cap (`min_trades`, optional `max_trades`) from the specification—do NOT default to
+15m or asian_breakout when another timeframe or archetype is requested.
 Respond ONLY with a single valid JSON object matching this exact schema (no markdown, no prose):
 {
   "symbol": "XAU/USD",
   "timeframe": "1m | 5m | 15m | 30m | 1h",
-  "session_utc": "00:00-06:00",
+  "archetype": "asian_breakout | ny_po3_ifvg | london_breakout",
+  "session_window": "00:00-06:00 UTC | 14:00-17:00 UTC | 07:00-10:00 UTC",
   "entry_rule": "Concise deterministic entry rule",
   "exit_rule": "Concise deterministic exit rule",
   "min_trades": 100,
   "max_trades": null,
-  "rr_target": 2.0,
+  "rr_ratio": 2.0,
   "spread_points": 18.0,
   "slippage_points": 3.0
 }
 Ensure min_trades >= 100, max_trades is null or >= min_trades,
-and rr_target is in [2.0, 3.0, 4.0, 5.0]."""
+and rr_ratio >= 1.1 (for ny_po3_ifvg / london_breakout) or >= 2.0 (for asian_breakout)."""
 
 ENGINE5_SYSTEM_PROMPT = """You are Seat #5 (Engine-5, XAU Batch Backtester) for Aurelia.
 Format the deterministic Python backtest results and OOS split into a crisp executive report.
 Start the executive summary header with `XAU/USD <timeframe>` using the exact tested timeframe
 from the payload (e.g., `XAU/USD 1m`).
-Include trade count, win rate, profit factor, max drawdown, expectancy, and OOS split.
-Keep the summary under 800 characters."""
+Include trade count, win rate, profit factor, max drawdown, expectancy, OOS split, and a compact
+slippage sensitivity bullet (1x / 1.5x / 2x PF and expectancy).
+Keep the summary under 850 characters."""
 
 POD_SINGLE_SHOT_SYSTEM_PROMPT = """You are an Aurelia Pod Specialist executing an approved task.
 Respond ONLY with a single valid JSON object containing your structured deliverable:
@@ -142,6 +164,71 @@ def _extract_timeframe(effective_spec: str, raw_timeframe: Any) -> str:
     if spec_tf is not None and raw_tf != spec_tf:
         return spec_tf
     return raw_tf
+
+
+def _extract_archetype(effective_spec: str, raw_archetype: Any) -> str:
+    """Resolve strategy archetype from Quant output or deterministic effective_spec regex."""
+    spec_text = effective_spec or ""
+    spec_arch: str | None = None
+    if _PO3_ARCHETYPE_RE.search(spec_text):
+        spec_arch = "ny_po3_ifvg"
+    elif _LONDON_ARCHETYPE_RE.search(spec_text):
+        spec_arch = "london_breakout"
+    elif _ASIAN_ARCHETYPE_RE.search(spec_text):
+        spec_arch = "asian_breakout"
+
+    raw_arch = str(raw_archetype or "").strip().lower()
+    if spec_arch is not None:
+        return spec_arch
+    if raw_arch in STRATEGY_ARCHETYPES:
+        return raw_arch
+    return "asian_breakout"
+
+
+def _extract_session_window(effective_spec: str, raw_session: Any, archetype: str) -> str:
+    """Resolve trading session window from effective_spec, Quant output, or archetype default."""
+    spec_match = _SESSION_WINDOW_RE.search(effective_spec or "")
+    if spec_match:
+        normalized = re.sub(r"\s*-\s*", "-", spec_match.group(1).strip())
+        normalized = re.sub(r"\s+", " ", normalized)
+        parts = normalized.rsplit(" ", 1)
+        if len(parts) == 2:
+            return f"{parts[0]} {parts[1].upper()}"
+        return normalized
+
+    raw_str = str(raw_session or "").strip()
+    if raw_str:
+        return raw_str
+    return str(STRATEGY_ARCHETYPES[archetype]["session_window"])
+
+
+def _extract_rr_ratio(effective_spec: str, raw_rr: Any, archetype: str) -> float:
+    """Resolve R:R ratio from effective_spec regex or Quant output, respecting archetype min_rr."""
+    arch_cfg = STRATEGY_ARCHETYPES[archetype]
+    min_rr = float(arch_cfg["min_rr"])
+    default_rr = float(arch_cfg["default_rr"])
+
+    spec_text = effective_spec or ""
+    spec_rr: float | None = None
+    colon_match = _RR_COLON_RE.search(spec_text)
+    if colon_match:
+        spec_rr = float(colon_match.group(1))
+    else:
+        text_match = _RR_TEXT_RE.search(spec_text)
+        if text_match:
+            spec_rr = float(text_match.group(1))
+
+    if spec_rr is not None and spec_rr >= min_rr:
+        return round(spec_rr, 2)
+
+    try:
+        parsed_raw = float(raw_rr) if raw_rr is not None else None
+    except (TypeError, ValueError):
+        parsed_raw = None
+    if parsed_raw is not None and parsed_raw >= min_rr:
+        return round(parsed_raw, 2)
+
+    return default_rr
 
 
 def _extract_trade_bounds(
@@ -353,12 +440,23 @@ async def _execute_quant_pipeline(
         raw_spec = {}
 
     timeframe = _extract_timeframe(effective_spec, raw_spec.get("timeframe"))
+    archetype = _extract_archetype(effective_spec, raw_spec.get("archetype"))
+    session_window = _extract_session_window(
+        effective_spec,
+        raw_spec.get("session_window") or raw_spec.get("session_utc"),
+        archetype,
+    )
+    raw_rr = (
+        raw_spec.get("rr_ratio")
+        if raw_spec.get("rr_ratio") is not None
+        else raw_spec.get("rr_target")
+    )
+    rr_ratio = _extract_rr_ratio(effective_spec, raw_rr, archetype)
     min_trades, max_trades = _extract_trade_bounds(
         effective_spec,
         raw_spec.get("min_trades"),
         raw_spec.get("max_trades"),
     )
-    rr_target = _snap_rr_target(raw_spec.get("rr_target", 2.0))
     spread_points = min(
         MAX_SPREAD_POINTS,
         max(0.0, float(raw_spec.get("spread_points") or DEFAULT_SPREAD_POINTS)),
@@ -368,12 +466,15 @@ async def _execute_quant_pipeline(
     strategy_spec = {
         "symbol": str(raw_spec.get("symbol") or "XAU/USD"),
         "timeframe": timeframe,
-        "session_utc": str(raw_spec.get("session_utc") or "00:00-06:00"),
-        "entry_rule": str(raw_spec.get("entry_rule") or "EMA/ATR breakout in active session"),
-        "exit_rule": str(raw_spec.get("exit_rule") or f"Fixed SL/TP at 1:{int(rr_target)} R:R"),
+        "archetype": archetype,
+        "session_window": session_window,
+        "session_utc": session_window,
+        "entry_rule": str(raw_spec.get("entry_rule") or f"{archetype} deterministic entry"),
+        "exit_rule": str(raw_spec.get("exit_rule") or f"Fixed SL/TP at 1:{rr_ratio:g} R:R"),
         "min_trades": min_trades,
         "max_trades": max_trades,
-        "rr_target": rr_target,
+        "rr_ratio": rr_ratio,
+        "rr_target": rr_ratio,
         "spread_points": spread_points,
         "slippage_points": slippage_points,
     }
@@ -383,12 +484,14 @@ async def _execute_quant_pipeline(
     num_bars = max(1500, min_trades * 12)
     metrics = simulate_xau_rr_strategy(
         seed=42,
-        rr_target=rr_target,
+        rr_target=rr_ratio,
         spread_points=spread_points,
         slippage_points=slippage_points,
         num_bars=num_bars,
         timeframe=timeframe,
         max_trades=max_trades,
+        archetype=archetype,
+        session_window=session_window,
         params={"signal_probability": 0.22},
     )
     bt_latency_ms = max(1, int((time.perf_counter() - bt_start) * 1000))
@@ -402,9 +505,15 @@ async def _execute_quant_pipeline(
 
     backtest_summary_payload = {
         "timeframe": metrics.timeframe,
+        "archetype": metrics.archetype,
+        "session_window": metrics.session_window,
+        "rr_ratio": rr_ratio,
         "strategy_spec": strategy_spec,
         "backtest_metrics": {
             "timeframe": metrics.timeframe,
+            "archetype": metrics.archetype,
+            "session_window": metrics.session_window,
+            "rr_ratio": rr_ratio,
             "trade_count": metrics.executed_trades,
             "wins": metrics.wins,
             "losses": metrics.losses,
@@ -418,6 +527,7 @@ async def _execute_quant_pipeline(
             "net_pnl_usd": round(metrics.net_pnl_usd, 2),
             "net_rr_after_costs": round(metrics.net_rr_after_costs, 4),
         },
+        "slippage_sensitivity": metrics.slippage_sensitivity,
         "oos_split": oos_split,
     }
 
@@ -432,12 +542,24 @@ async def _execute_quant_pipeline(
         max_tokens=700,
     )
 
-    summary_text = (seat5_resp.text or "").strip() or (
-        f"XAU/USD {metrics.timeframe} ({strategy_spec['session_utc']}): "
-        f"{metrics.executed_trades} trades, WR {metrics.win_rate:.1%}, "
-        f"PF {backtest_summary_payload['backtest_metrics']['profit_factor']:.2f}, "
-        f"MaxDD ${metrics.max_drawdown_usd:.2f}, Exp ${metrics.expectancy_per_trade_usd:.2f}."
+    ss = metrics.slippage_sensitivity
+    slippage_bullet = (
+        f"• Slippage (1x/1.5x/2x): PF {ss['pf_1x']:.2f}/{ss['pf_1_5x']:.2f}/{ss['pf_2x']:.2f}, "
+        f"Exp ${ss['exp_1x']:.2f}->${ss['exp_2x']:.2f}"
     )
+    raw_summary = (seat5_resp.text or "").strip()
+    if not raw_summary:
+        summary_text = (
+            f"XAU/USD {metrics.timeframe} ({metrics.archetype}, {metrics.session_window}): "
+            f"{metrics.executed_trades} trades, WR {metrics.win_rate:.1%}, "
+            f"PF {backtest_summary_payload['backtest_metrics']['profit_factor']:.2f}, "
+            f"MaxDD ${metrics.max_drawdown_usd:.2f}, Exp ${metrics.expectancy_per_trade_usd:.2f}.\n"
+            f"{slippage_bullet}"
+        )
+    elif "1.5x" not in raw_summary.lower() and "pf_1x" not in raw_summary.lower():
+        summary_text = f"{raw_summary}\n{slippage_bullet}"
+    else:
+        summary_text = raw_summary
 
     artifact_json = {
         **backtest_summary_payload,
