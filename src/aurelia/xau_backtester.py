@@ -7,6 +7,7 @@ blind QA — honoring Aurelia's Institutional Charter and guardrails.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -133,6 +134,7 @@ TIMEFRAME_PROFILES: dict[str, dict[str, float]] = {
 }
 
 IST_TZ = ZoneInfo("Asia/Kolkata")
+NY_TZ = ZoneInfo("America/New_York")
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +188,7 @@ class BacktestMetrics:
     spread_pips: float = 0.0
     slippage_pips: float = 0.0
     avg_stop_pips: float = 0.0
+    audit_hash: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -555,8 +558,17 @@ def load_xau_bars(
             import pandas as pd
 
             df = pd.read_parquet(resolved_path)
-            if not df.empty and "ts" in df.columns:
+            if not df.empty:
                 df = df.copy()
+                if "ts" not in df.columns:
+                    if "timestamp" in df.columns:
+                        df["ts"] = df["timestamp"]
+                    elif isinstance(df.index, pd.DatetimeIndex) or df.index.name in (
+                        "ts",
+                        "timestamp",
+                    ):
+                        df["ts"] = df.index
+            if not df.empty and "ts" in df.columns:
                 df["ts"] = pd.to_datetime(df["ts"], utc=True)
                 df = df.sort_values("ts").drop_duplicates(subset=["ts"])
                 if lookback_months > 0:
@@ -2482,6 +2494,627 @@ def _simulate_sma18_with_sensitivity(
     )
 
 
+def _compute_audit_hash(payload: Mapping[str, Any]) -> str:
+    """Compute a deterministic SHA-256 audit hash for Veritas QA verification."""
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _detect_fvg(
+    b0: _OhlcBar,
+    b1: _OhlcBar,
+    b2: _OhlcBar,
+) -> tuple[str, float, float] | None:
+    """Detect a 3-candle Fair Value Gap: returns ('BULL'|'BEAR', bottom, top) or None."""
+    if b0.high < b2.low:
+        return ("BULL", b0.high, b2.low)
+    if b0.low > b2.high:
+        return ("BEAR", b2.high, b0.low)
+    return None
+
+
+def _simulate_ny_po3_single_run(
+    *,
+    bars_5m: Sequence[_OhlcBar],
+    bars_15m: Sequence[_OhlcBar],
+    atr_15m: Sequence[float],
+    seed: int,
+    rr_target: float,
+    spread_points: float,
+    slippage_points: float,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    max_trades: int | None,
+    session_window: str | None,
+) -> BacktestMetrics:
+    """Simulate STRAT_PO3_15M_IFVG_V1 (ny_po3_ifvg) across real 5m+15m OHLC bars."""
+    resolved_session = session_window or str(
+        STRATEGY_ARCHETYPES["ny_po3_ifvg"]["session_window"]
+    )
+    max_risk_usd = account_equity * (risk_pct / 100.0)
+    point_size_usd = XAU_POINT_SIZE
+    point_value_per_lot = 1.0
+    total_cost_points = spread_points + slippage_points
+
+    trades: list[TradeRecord] = []
+    trade_log: list[dict[str, Any]] = []
+    net_rr_samples: list[float] = []
+    peak_equity = account_equity
+    current_equity = account_equity
+    max_drawdown_usd = 0.0
+    total_signals = 0
+    spread_rejected = 0
+    executed_count = 0
+
+    open_pos: dict[str, Any] | None = None
+
+    def _record_close(
+        *,
+        pos: dict[str, Any],
+        bar_idx: int,
+        bar: _OhlcBar,
+        raw_pnl_points: float,
+        exit_reason: str,
+    ) -> None:
+        nonlocal current_equity, peak_equity, max_drawdown_usd, executed_count
+        pnl_points = raw_pnl_points - total_cost_points
+        outcome = "WIN" if pnl_points > 0 else "LOSS"
+        lot_size = float(pos["lot_size"])
+        pnl_usd = round(pnl_points * lot_size * point_value_per_lot, 2)
+        current_equity += pnl_usd
+        peak_equity = max(peak_equity, current_equity)
+        max_drawdown_usd = max(max_drawdown_usd, peak_equity - current_equity)
+
+        sl_pts = float(pos["sl_distance_points"])
+        tp_pts = sl_pts * rr_target
+        eff_sl = sl_pts + total_cost_points
+        eff_tp = tp_pts - total_cost_points
+        if eff_sl > 0:
+            net_rr_samples.append(eff_tp / eff_sl)
+
+        rec = TradeRecord(
+            trade_id=len(trades) + 1,
+            bar_index=bar_idx,
+            direction=str(pos["direction"]),
+            entry_price=round(float(pos["entry_price"]), 2),
+            stop_loss=round(float(pos["stop_loss"]), 2),
+            take_profit=round(float(pos["take_profit"]), 2),
+            bar_spread=round(bar.spread, 2),
+            outcome=outcome,
+            pnl_points=round(pnl_points, 4),
+            lot_size=lot_size,
+            pnl_usd=pnl_usd,
+        )
+        trades.append(rec)
+        trade_log.append(
+            {
+                "trade_id": rec.trade_id,
+                "bar_index": rec.bar_index,
+                "timestamp": bar.ts.isoformat(),
+                "direction": rec.direction,
+                "entry_price": rec.entry_price,
+                "stop_loss": rec.stop_loss,
+                "take_profit": rec.take_profit,
+                "bar_spread": rec.bar_spread,
+                "outcome": rec.outcome,
+                "exit_reason": exit_reason,
+                "sl_distance_points": round(sl_pts, 4),
+                "pnl_points": rec.pnl_points,
+                "lot_size": rec.lot_size,
+                "pnl_usd": rec.pnl_usd,
+            }
+        )
+        executed_count += 1
+
+    # Zero-lookahead 15m FVG & ATR state
+    idx_15 = 0
+    n_15 = len(bars_15m)
+    cur_atr_15m = 0.0
+    unmitigated_15m_bull: list[tuple[float, float]] = []
+    unmitigated_15m_bear: list[tuple[float, float]] = []
+
+    # 5m FVG state (for IFVG inversion triggers)
+    active_5m_bull: list[tuple[float, float]] = []
+    active_5m_bear: list[tuple[float, float]] = []
+
+    # NY session state machine
+    cur_ny_date = None
+    accum_open: float | None = None
+    accum_close: float | None = None
+    accum_high = -math.inf
+    accum_low = math.inf
+    bias_locked = False
+    bias: str | None = None
+    accum_valid = False
+    swept_range = False
+    tapped_15m_fvg = False
+    sweep_extreme: float | None = None
+    traded_today = False
+
+    for i, bar in enumerate(bars_5m):
+        if max_trades is not None and executed_count >= max_trades:
+            break
+
+        # Advance closed 15m bars up to current 5m bar open timestamp (zero lookahead)
+        while idx_15 < n_15 and (bars_15m[idx_15].ts + timedelta(minutes=15)) <= bar.ts:
+            b15 = bars_15m[idx_15]
+            cur_atr_15m = atr_15m[idx_15] if idx_15 < len(atr_15m) else cur_atr_15m
+            unmitigated_15m_bull = [
+                (lo, hi) for lo, hi in unmitigated_15m_bull if b15.close >= lo
+            ]
+            unmitigated_15m_bear = [
+                (lo, hi) for lo, hi in unmitigated_15m_bear if b15.close <= hi
+            ]
+            if idx_15 >= 2:
+                fvg15 = _detect_fvg(bars_15m[idx_15 - 2], bars_15m[idx_15 - 1], b15)
+                if fvg15 is not None:
+                    kind, f_lo, f_hi = fvg15
+                    if kind == "BULL":
+                        unmitigated_15m_bull.append((f_lo, f_hi))
+                        if len(unmitigated_15m_bull) > 64:
+                            unmitigated_15m_bull = unmitigated_15m_bull[-64:]
+                    else:
+                        unmitigated_15m_bear.append((f_lo, f_hi))
+                        if len(unmitigated_15m_bear) > 64:
+                            unmitigated_15m_bear = unmitigated_15m_bear[-64:]
+            idx_15 += 1
+
+        utc_minute = bar.ts.hour * 60 + bar.ts.minute
+
+        # Manage open position (SL/TP or hard 20:45 UTC flatten)
+        if open_pos is not None:
+            is_flat_cutoff = utc_minute >= (20 * 60 + 45) or bar.ts.date() > open_pos["date"]
+            direction = str(open_pos["direction"])
+            sl = float(open_pos["stop_loss"])
+            tp = float(open_pos["take_profit"])
+            sl_pts = float(open_pos["sl_distance_points"])
+            tp_pts = sl_pts * rr_target
+
+            if is_flat_cutoff:
+                raw_pts = (
+                    (bar.close - float(open_pos["entry_price"])) / point_size_usd
+                    if direction == "LONG"
+                    else (float(open_pos["entry_price"]) - bar.close) / point_size_usd
+                )
+                _record_close(
+                    pos=open_pos,
+                    bar_idx=i,
+                    bar=bar,
+                    raw_pnl_points=raw_pts,
+                    exit_reason="FLAT_CUTOFF_2045",
+                )
+                open_pos = None
+            elif direction == "LONG":
+                if bar.low <= sl:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=-sl_pts,
+                        exit_reason="SL",
+                    )
+                    open_pos = None
+                elif bar.high >= tp:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=tp_pts,
+                        exit_reason="TP",
+                    )
+                    open_pos = None
+            else:
+                if bar.high >= sl:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=-sl_pts,
+                        exit_reason="SL",
+                    )
+                    open_pos = None
+                elif bar.low <= tp:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=tp_pts,
+                        exit_reason="TP",
+                    )
+                    open_pos = None
+
+        ts_ny = bar.ts.astimezone(NY_TZ)
+        ny_date = ts_ny.date()
+        ny_min = ts_ny.hour * 60 + ts_ny.minute
+
+        if ny_date != cur_ny_date:
+            cur_ny_date = ny_date
+            accum_open = None
+            accum_close = None
+            accum_high = -math.inf
+            accum_low = math.inf
+            bias_locked = False
+            bias = None
+            accum_valid = False
+            swept_range = False
+            tapped_15m_fvg = False
+            sweep_extreme = None
+            traded_today = False
+            active_5m_bull = []
+            active_5m_bear = []
+
+        # Phase 1: 09:00-10:00 NY accumulation range
+        if 9 * 60 <= ny_min < 10 * 60:
+            if accum_open is None:
+                accum_open = bar.open
+            accum_close = bar.close
+            accum_high = max(accum_high, bar.high)
+            accum_low = min(accum_low, bar.low)
+        elif ny_min >= 10 * 60 and not bias_locked and accum_open is not None:
+            bias_locked = True
+            bias = "LONG" if (accum_close or accum_open) >= accum_open else "SHORT"
+            accum_range = accum_high - accum_low
+            accum_valid = (
+                cur_atr_15m > 0
+                and accum_range > 0
+                and accum_range <= 0.60 * cur_atr_15m
+            )
+
+        # Phase 2: 10:00-12:00 NY manipulation sweep into 15m FVG + 5m IFVG entry
+        if (
+            10 * 60 <= ny_min < 12 * 60
+            and bias_locked
+            and accum_valid
+            and not traded_today
+            and open_pos is None
+        ):
+            if bias == "LONG":
+                if bar.low < accum_low:
+                    swept_range = True
+                    sweep_extreme = (
+                        bar.low if sweep_extreme is None else min(sweep_extreme, bar.low)
+                    )
+                if swept_range and not tapped_15m_fvg:
+                    if any(
+                        bar.low <= f_hi and bar.high >= f_lo
+                        for f_lo, f_hi in unmitigated_15m_bull
+                    ):
+                        tapped_15m_fvg = True
+                if swept_range and tapped_15m_fvg and sweep_extreme is not None:
+                    if bar.close > bar.open and any(
+                        bar.close > f_hi for _f_lo, f_hi in active_5m_bear
+                    ):
+                        total_signals += 1
+                        traded_today = True
+                        if bar.spread > max_spread_points:
+                            spread_rejected += 1
+                            rec = TradeRecord(
+                                trade_id=len(trades) + 1,
+                                bar_index=i,
+                                direction="NONE",
+                                entry_price=round(bar.close, 2),
+                                stop_loss=0.0,
+                                take_profit=0.0,
+                                bar_spread=round(bar.spread, 2),
+                                outcome="SPREAD_REJECTED",
+                                pnl_points=0.0,
+                                lot_size=0.0,
+                                pnl_usd=0.0,
+                            )
+                            trades.append(rec)
+                            trade_log.append(
+                                {
+                                    "trade_id": rec.trade_id,
+                                    "bar_index": rec.bar_index,
+                                    "timestamp": bar.ts.isoformat(),
+                                    "direction": rec.direction,
+                                    "entry_price": rec.entry_price,
+                                    "stop_loss": rec.stop_loss,
+                                    "take_profit": rec.take_profit,
+                                    "bar_spread": rec.bar_spread,
+                                    "outcome": rec.outcome,
+                                    "pnl_points": rec.pnl_points,
+                                    "lot_size": rec.lot_size,
+                                    "pnl_usd": rec.pnl_usd,
+                                }
+                            )
+                        else:
+                            entry_price = bar.close
+                            raw_sl = sweep_extreme - 5.0 * point_size_usd
+                            sl_pts = max(30.0, (entry_price - raw_sl) / point_size_usd)
+                            sl = entry_price - sl_pts * point_size_usd
+                            tp = entry_price + (sl_pts * rr_target) * point_size_usd
+                            raw_lot = (
+                                max_risk_usd / (sl_pts * point_value_per_lot)
+                                if sl_pts > 0
+                                else 0.01
+                            )
+                            lot_size = max(0.01, math.floor(raw_lot * 100) / 100.0)
+                            open_pos = {
+                                "direction": "LONG",
+                                "entry_price": entry_price,
+                                "stop_loss": sl,
+                                "take_profit": tp,
+                                "sl_distance_points": sl_pts,
+                                "lot_size": lot_size,
+                                "date": bar.ts.date(),
+                            }
+            elif bias == "SHORT":
+                if bar.high > accum_high:
+                    swept_range = True
+                    sweep_extreme = (
+                        bar.high if sweep_extreme is None else max(sweep_extreme, bar.high)
+                    )
+                if swept_range and not tapped_15m_fvg:
+                    if any(
+                        bar.low <= f_hi and bar.high >= f_lo
+                        for f_lo, f_hi in unmitigated_15m_bear
+                    ):
+                        tapped_15m_fvg = True
+                if swept_range and tapped_15m_fvg and sweep_extreme is not None:
+                    if bar.close < bar.open and any(
+                        bar.close < f_lo for f_lo, _f_hi in active_5m_bull
+                    ):
+                        total_signals += 1
+                        traded_today = True
+                        if bar.spread > max_spread_points:
+                            spread_rejected += 1
+                            rec = TradeRecord(
+                                trade_id=len(trades) + 1,
+                                bar_index=i,
+                                direction="NONE",
+                                entry_price=round(bar.close, 2),
+                                stop_loss=0.0,
+                                take_profit=0.0,
+                                bar_spread=round(bar.spread, 2),
+                                outcome="SPREAD_REJECTED",
+                                pnl_points=0.0,
+                                lot_size=0.0,
+                                pnl_usd=0.0,
+                            )
+                            trades.append(rec)
+                            trade_log.append(
+                                {
+                                    "trade_id": rec.trade_id,
+                                    "bar_index": rec.bar_index,
+                                    "timestamp": bar.ts.isoformat(),
+                                    "direction": rec.direction,
+                                    "entry_price": rec.entry_price,
+                                    "stop_loss": rec.stop_loss,
+                                    "take_profit": rec.take_profit,
+                                    "bar_spread": rec.bar_spread,
+                                    "outcome": rec.outcome,
+                                    "pnl_points": rec.pnl_points,
+                                    "lot_size": rec.lot_size,
+                                    "pnl_usd": rec.pnl_usd,
+                                }
+                            )
+                        else:
+                            entry_price = bar.close
+                            raw_sl = sweep_extreme + 5.0 * point_size_usd
+                            sl_pts = max(30.0, (raw_sl - entry_price) / point_size_usd)
+                            sl = entry_price + sl_pts * point_size_usd
+                            tp = entry_price - (sl_pts * rr_target) * point_size_usd
+                            raw_lot = (
+                                max_risk_usd / (sl_pts * point_value_per_lot)
+                                if sl_pts > 0
+                                else 0.01
+                            )
+                            lot_size = max(0.01, math.floor(raw_lot * 100) / 100.0)
+                            open_pos = {
+                                "direction": "SHORT",
+                                "entry_price": entry_price,
+                                "stop_loss": sl,
+                                "take_profit": tp,
+                                "sl_distance_points": sl_pts,
+                                "lot_size": lot_size,
+                                "date": bar.ts.date(),
+                            }
+
+        # Update 5m FVGs after bar close (zero lookahead for subsequent bars)
+        active_5m_bull = [(lo, hi) for lo, hi in active_5m_bull if bar.close >= lo]
+        active_5m_bear = [(lo, hi) for lo, hi in active_5m_bear if bar.close <= hi]
+        if i >= 2:
+            fvg5 = _detect_fvg(bars_5m[i - 2], bars_5m[i - 1], bar)
+            if fvg5 is not None:
+                kind5, f5_lo, f5_hi = fvg5
+                if kind5 == "BULL":
+                    active_5m_bull.append((f5_lo, f5_hi))
+                    if len(active_5m_bull) > 32:
+                        active_5m_bull = active_5m_bull[-32:]
+                else:
+                    active_5m_bear.append((f5_lo, f5_hi))
+                    if len(active_5m_bear) > 32:
+                        active_5m_bear = active_5m_bear[-32:]
+
+    executed = [t for t in trades if t.outcome in {"WIN", "LOSS"}]
+    wins = sum(1 for t in executed if t.outcome == "WIN")
+    losses = sum(1 for t in executed if t.outcome == "LOSS")
+    win_rate = wins / len(executed) if executed else 0.0
+    gross_wins = sum(t.pnl_usd for t in executed if t.outcome == "WIN")
+    gross_losses = abs(sum(t.pnl_usd for t in executed if t.outcome == "LOSS"))
+    net_pnl = sum(t.pnl_usd for t in executed)
+    expectancy = net_pnl / len(executed) if executed else 0.0
+    profit_factor = gross_wins / gross_losses if gross_losses > 0 else float("inf")
+    max_dd_pct = (max_drawdown_usd / account_equity * 100) if account_equity > 0 else 0.0
+    default_sl_pts = float(STRATEGY_ARCHETYPES["ny_po3_ifvg"]["sl_distance_points"])
+    fallback_net_rr = (default_sl_pts * rr_target - total_cost_points) / (
+        default_sl_pts + total_cost_points
+    )
+    avg_net_rr = sum(net_rr_samples) / len(net_rr_samples) if net_rr_samples else fallback_net_rr
+    executed_sl_pts = [
+        float(t["sl_distance_points"])
+        for t in trade_log
+        if t.get("outcome") in {"WIN", "LOSS"} and t.get("sl_distance_points") is not None
+    ]
+    avg_sl_pts = sum(executed_sl_pts) / len(executed_sl_pts) if executed_sl_pts else default_sl_pts
+    pf_val = round(profit_factor, 4) if math.isfinite(profit_factor) else 999.99
+
+    audit_hash = _compute_audit_hash(
+        {
+            "archetype": "ny_po3_ifvg",
+            "timeframe": "5m+15m",
+            "seed": seed,
+            "rr_target": rr_target,
+            "spread_points": spread_points,
+            "slippage_points": slippage_points,
+            "executed_trades": len(executed),
+            "wins": wins,
+            "losses": losses,
+            "net_pnl_usd": round(net_pnl, 2),
+            "profit_factor": pf_val,
+            "max_drawdown_usd": round(max_drawdown_usd, 2),
+            "trade_log": trade_log,
+        }
+    )
+
+    return BacktestMetrics(
+        seed=seed,
+        rr_target=rr_target,
+        nominal_rr=rr_target,
+        spread_points=spread_points,
+        slippage_points=slippage_points,
+        net_rr_after_costs=round(avg_net_rr, 4),
+        total_signals=total_signals,
+        spread_rejected_signals=spread_rejected,
+        executed_trades=len(executed),
+        wins=wins,
+        losses=losses,
+        win_rate=round(win_rate, 4),
+        gross_pnl_usd=round(net_pnl, 2),
+        net_pnl_usd=round(net_pnl, 2),
+        expectancy_per_trade_usd=round(expectancy, 4),
+        profit_factor=pf_val,
+        max_drawdown_usd=round(max_drawdown_usd, 2),
+        max_drawdown_pct=round(max_dd_pct, 2),
+        account_equity=account_equity,
+        risk_pct=risk_pct,
+        trade_log=trade_log,
+        timeframe="5m+15m",
+        archetype="ny_po3_ifvg",
+        session_window=resolved_session,
+        pip_size=XAU_PIP_SIZE,
+        spread_pips=round(price_to_pips(spread_points * XAU_POINT_SIZE), 4),
+        slippage_pips=round(price_to_pips(slippage_points * XAU_POINT_SIZE), 4),
+        avg_stop_pips=round(price_to_pips(avg_sl_pts * XAU_POINT_SIZE), 4),
+        audit_hash=audit_hash,
+    )
+
+
+def _simulate_ny_po3_with_sensitivity(
+    *,
+    seed: int,
+    rr_target: float,
+    spread_points: float,
+    slippage_points: float,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    params: dict[str, Any] | None,
+    max_trades: int | None,
+    session_window: str | None,
+) -> BacktestMetrics:
+    """Run real-bar ny_po3_ifvg simulation with 1.0x/1.5x/2.0x slippage sensitivity."""
+    extra = params or {}
+    lookback_months = int(extra.get("lookback_months", DEFAULT_LOOKBACK_MONTHS))
+    base_price = float(extra.get("base_price", 3500.0))
+    trading_days = int(extra["trading_days"]) if "trading_days" in extra else None
+
+    if "bars_5m" in extra:
+        bars_5m = _parse_custom_5m_bars(extra["bars_5m"], spread_points)
+    else:
+        bars_5m = load_xau_bars(
+            timeframe="5m",
+            lookback_months=lookback_months,
+            parquet_path=extra.get("parquet_path_5m") or extra.get("parquet_path"),
+            seed=seed,
+            spread_points=spread_points,
+            base_price=base_price,
+            trading_days=trading_days,
+        )
+
+    if "bars_15m" in extra:
+        bars_15m = _parse_custom_5m_bars(extra["bars_15m"], spread_points)
+    elif "bars_5m" in extra:
+        bars_15m, _ = _aggregate_15m_bars(bars_5m)
+    else:
+        bars_15m = load_xau_bars(
+            timeframe="15m",
+            lookback_months=lookback_months,
+            parquet_path=extra.get("parquet_path_15m"),
+            seed=seed,
+            spread_points=spread_points,
+            base_price=base_price,
+            trading_days=trading_days,
+        )
+
+    atr_15m = _compute_atr(bars_15m, period=14)
+    shared = {
+        "bars_5m": bars_5m,
+        "bars_15m": bars_15m,
+        "atr_15m": atr_15m,
+        "seed": seed,
+        "rr_target": rr_target,
+        "spread_points": spread_points,
+        "account_equity": account_equity,
+        "risk_pct": risk_pct,
+        "max_spread_points": max_spread_points,
+        "max_trades": max_trades,
+        "session_window": session_window,
+    }
+    baseline = _simulate_ny_po3_single_run(slippage_points=slippage_points, **shared)
+    stressed = _simulate_ny_po3_single_run(slippage_points=slippage_points * 1.5, **shared)
+    severe = _simulate_ny_po3_single_run(slippage_points=slippage_points * 2.0, **shared)
+
+    sensitivity = {
+        "baseline_slippage_points": round(slippage_points, 4),
+        "stressed_slippage_points": round(slippage_points * 1.5, 4),
+        "severe_slippage_points": round(slippage_points * 2.0, 4),
+        "pf_1x": baseline.profit_factor,
+        "pf_1_5x": stressed.profit_factor,
+        "pf_2x": severe.profit_factor,
+        "exp_1x": baseline.expectancy_per_trade_usd,
+        "exp_1_5x": stressed.expectancy_per_trade_usd,
+        "exp_2x": severe.expectancy_per_trade_usd,
+        "net_pnl_1x": baseline.net_pnl_usd,
+        "net_pnl_1_5x": stressed.net_pnl_usd,
+        "net_pnl_2x": severe.net_pnl_usd,
+    }
+    return BacktestMetrics(
+        seed=baseline.seed,
+        rr_target=baseline.rr_target,
+        nominal_rr=baseline.nominal_rr,
+        spread_points=baseline.spread_points,
+        slippage_points=baseline.slippage_points,
+        net_rr_after_costs=baseline.net_rr_after_costs,
+        total_signals=baseline.total_signals,
+        spread_rejected_signals=baseline.spread_rejected_signals,
+        executed_trades=baseline.executed_trades,
+        wins=baseline.wins,
+        losses=baseline.losses,
+        win_rate=baseline.win_rate,
+        gross_pnl_usd=baseline.gross_pnl_usd,
+        net_pnl_usd=baseline.net_pnl_usd,
+        expectancy_per_trade_usd=baseline.expectancy_per_trade_usd,
+        profit_factor=baseline.profit_factor,
+        max_drawdown_usd=baseline.max_drawdown_usd,
+        max_drawdown_pct=baseline.max_drawdown_pct,
+        account_equity=baseline.account_equity,
+        risk_pct=baseline.risk_pct,
+        trade_log=baseline.trade_log,
+        slippage_sensitivity=sensitivity,
+        timeframe=baseline.timeframe,
+        archetype=baseline.archetype,
+        session_window=baseline.session_window,
+        pip_size=baseline.pip_size,
+        spread_pips=baseline.spread_pips,
+        slippage_pips=baseline.slippage_pips,
+        avg_stop_pips=baseline.avg_stop_pips,
+        audit_hash=baseline.audit_hash,
+    )
+
+
 def simulate_xau_rr_strategy(
     *,
     seed: int,
@@ -2520,6 +3153,20 @@ def simulate_xau_rr_strategy(
     _normalize_timeframe(timeframe)
     if max_trades is not None and max_trades < 1:
         raise ValueError(f"max_trades must be >= 1 when specified, got {max_trades}.")
+
+    if normalized_arch == "ny_po3_ifvg":
+        return _simulate_ny_po3_with_sensitivity(
+            seed=seed,
+            rr_target=resolved_rr,
+            spread_points=spread_points,
+            slippage_points=slippage_points,
+            account_equity=account_equity,
+            risk_pct=risk_pct,
+            max_spread_points=max_spread_points,
+            params=params,
+            max_trades=max_trades,
+            session_window=session_window,
+        )
 
     if normalized_arch == "three_candle_breakout":
         return _simulate_three_candle_with_sensitivity(
@@ -2763,6 +3410,7 @@ def _seat6_blind_qa(
             "executed_trades": m.executed_trades,
             "spread_rejected_signals": m.spread_rejected_signals,
             "timeframe": m.timeframe,
+            **({"audit_hash": m.audit_hash} if m.audit_hash else {}),
         }
 
     proposal: dict[str, Any] = {
@@ -3005,6 +3653,7 @@ def run_xau_backtest_batch(
             "executed_trades": m.executed_trades,
             "spread_rejected_signals": m.spread_rejected_signals,
             "timeframe": m.timeframe,
+            **({"audit_hash": m.audit_hash} if m.audit_hash else {}),
         }
         for k, m in rr_results.items()
     }
