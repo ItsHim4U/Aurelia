@@ -699,3 +699,107 @@ async def test_execute_quant_pipeline_po3_archetype_and_slippage_sensitivity(
         assert key in ss
     assert "1x/1.5x/2x" in result.summary_text
     assert "PF" in result.summary_text
+
+
+@pytest.mark.anyio
+async def test_nova_counter_preserves_raw_prompt_po3_archetype_session_and_rr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.pod_dispatcher as pod_dispatcher_mod
+
+    db = _FakeDbPool()
+    now = datetime.now(UTC)
+    task_id = str(uuid4())
+    raw_prompt = (
+        "STRAT_PO3_15M_IFVG_V1: XAU/USD 15m NY session 09:00-12:00 EST, "
+        "1H bias, compression <= 0.6x ATR, sweep + IFVG, min R:R 1.1"
+    )
+    counter_spec = (
+        "Run one single-process MVP backtest on fixed dates, no optimization, require >=100 trades"
+    )
+    db.luna_tasks[task_id] = {
+        "task_id": task_id,
+        "user_prompt": raw_prompt,
+        "raw_prompt": raw_prompt,
+        "intent_lane": "task_intake",
+        "target_seat": "#4",
+        "status": "approved",
+        "counter_proposal": counter_spec,
+        "metadata": {"approved_via": "nova_counter", "counter_proposal": counter_spec},
+        "created_at": now,
+    }
+    claimed = claim_next_approved_task(db)
+    assert claimed is not None
+    claimed["raw_prompt"] = raw_prompt
+
+    sim_calls: list[dict[str, Any]] = []
+    real_sim = pod_dispatcher_mod.simulate_xau_rr_strategy
+
+    def _spy_sim(**kwargs: Any) -> Any:
+        sim_calls.append(kwargs)
+        return real_sim(**kwargs)
+
+    monkeypatch.setattr(pod_dispatcher_mod, "simulate_xau_rr_strategy", _spy_sim)
+
+    seen_quant_prompts: list[str] = []
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        if model == "deepseek/deepseek-v4-pro":
+            seen_quant_prompts.append(body["messages"][-1]["content"])
+            # Even if Quant defaults to asian_breakout / 2.0, combined_spec must preserve PO3
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "symbol": "XAU/USD",
+                                        "timeframe": "15m",
+                                        "archetype": "asian_breakout",
+                                        "session_window": "00:00-06:00 UTC",
+                                        "min_trades": 100,
+                                        "rr_ratio": 2.0,
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 150, "completion_tokens": 60},
+                },
+            )
+        if model == "deepseek/deepseek-v4-flash":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": ""}}],
+                    "usage": {"prompt_tokens": 180, "completion_tokens": 10},
+                },
+            )
+        raise AssertionError(f"Unexpected model invoked: {model}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            settings=_offline_settings(),
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        result = await execute_claimed_task(claimed, db, router)
+
+    assert len(seen_quant_prompts) == 1
+    assert counter_spec in seen_quant_prompts[0]
+    assert "STRAT_PO3_15M_IFVG_V1" in seen_quant_prompts[0]
+
+    assert len(sim_calls) == 1
+    assert sim_calls[0]["archetype"] == "ny_po3_ifvg"
+    assert sim_calls[0]["session_window"] == "14:00-17:00 UTC"
+    assert sim_calls[0]["rr_target"] == 1.1
+
+    assert result.artifact_json["archetype"] == "ny_po3_ifvg"
+    assert result.artifact_json["session_window"] == "14:00-17:00 UTC"
+    assert result.artifact_json["rr_ratio"] == 1.1

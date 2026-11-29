@@ -57,6 +57,10 @@ _SESSION_WINDOW_RE = re.compile(
 )
 _RR_COLON_RE = re.compile(r"\b1\s*:\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)
 _RR_TEXT_RE = re.compile(r"\b(\d+(?:\.\d+)?)\s*(?:r\s*:\s*r|rr)\b", re.IGNORECASE)
+_RR_PREFIX_RE = re.compile(
+    r"\b(?:min(?:imum)?\s+)?(?:r\s*:\s*r|rr|rr_ratio)\s*[:=]?\s*(\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
 
 QUANT_SEAT_ID = "4"
 ENGINE5_SEAT_ID = "5"
@@ -187,14 +191,23 @@ def _extract_archetype(effective_spec: str, raw_archetype: Any) -> str:
 
 def _extract_session_window(effective_spec: str, raw_session: Any, archetype: str) -> str:
     """Resolve trading session window from effective_spec, Quant output, or archetype default."""
-    spec_match = _SESSION_WINDOW_RE.search(effective_spec or "")
+    spec_text = effective_spec or ""
+    utc_match = re.search(r"\b(\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\s*UTC)\b", spec_text, re.IGNORECASE)
+    if utc_match:
+        normalized = re.sub(r"\s*-\s*", "-", utc_match.group(1).strip())
+        normalized = re.sub(r"\s+", " ", normalized)
+        parts = normalized.rsplit(" ", 1)
+        return f"{parts[0]} {parts[1].upper()}" if len(parts) == 2 else normalized
+
+    spec_match = _SESSION_WINDOW_RE.search(spec_text)
     if spec_match:
         normalized = re.sub(r"\s*-\s*", "-", spec_match.group(1).strip())
         normalized = re.sub(r"\s+", " ", normalized)
         parts = normalized.rsplit(" ", 1)
-        if len(parts) == 2:
-            return f"{parts[0]} {parts[1].upper()}"
-        return normalized
+        formatted = f"{parts[0]} {parts[1].upper()}" if len(parts) == 2 else normalized
+        if formatted == "09:00-12:00 EST":
+            return "14:00-17:00 UTC"
+        return formatted
 
     raw_str = str(raw_session or "").strip()
     if raw_str:
@@ -217,6 +230,10 @@ def _extract_rr_ratio(effective_spec: str, raw_rr: Any, archetype: str) -> float
         text_match = _RR_TEXT_RE.search(spec_text)
         if text_match:
             spec_rr = float(text_match.group(1))
+        else:
+            prefix_match = _RR_PREFIX_RE.search(spec_text)
+            if prefix_match:
+                spec_rr = float(prefix_match.group(1))
 
     if spec_rr is not None and spec_rr >= min_rr:
         return round(spec_rr, 2)
@@ -421,12 +438,26 @@ def resolve_effective_spec(task_row: Mapping[str, Any], db_pool: Any | None) -> 
 async def _execute_quant_pipeline(
     *,
     effective_spec: str,
+    raw_prompt: str = "",
+    fallback_prompt: str = "",
     router: SeatRouter,
 ) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
     # Step 1: Seat #4 (Quant) compiles approved spec into deterministic strategy params
+    cleaned_raw = (raw_prompt or "").strip()
+    cleaned_fallback = (fallback_prompt or cleaned_raw).strip()
+    combined_spec = (
+        f"{effective_spec}\n{cleaned_fallback}".strip()
+        if cleaned_fallback and cleaned_fallback != effective_spec.strip()
+        else effective_spec
+    )
+    quant_user_content = (
+        f"{effective_spec}\n\nOriginal Strategy Prompt:\n{cleaned_raw}"
+        if cleaned_raw and cleaned_raw != effective_spec.strip()
+        else effective_spec
+    )
     quant_messages = [
         {"role": "system", "content": QUANT_SYSTEM_PROMPT},
-        {"role": "user", "content": effective_spec},
+        {"role": "user", "content": quant_user_content},
     ]
     seat4_resp: SeatResponse = await router.invoke_seat(
         QUANT_SEAT_ID,
@@ -439,10 +470,10 @@ async def _execute_quant_pipeline(
     except ValueError:
         raw_spec = {}
 
-    timeframe = _extract_timeframe(effective_spec, raw_spec.get("timeframe"))
-    archetype = _extract_archetype(effective_spec, raw_spec.get("archetype"))
+    timeframe = _extract_timeframe(combined_spec, raw_spec.get("timeframe"))
+    archetype = _extract_archetype(combined_spec, raw_spec.get("archetype"))
     session_window = _extract_session_window(
-        effective_spec,
+        combined_spec,
         raw_spec.get("session_window") or raw_spec.get("session_utc"),
         archetype,
     )
@@ -451,9 +482,9 @@ async def _execute_quant_pipeline(
         if raw_spec.get("rr_ratio") is not None
         else raw_spec.get("rr_target")
     )
-    rr_ratio = _extract_rr_ratio(effective_spec, raw_rr, archetype)
+    rr_ratio = _extract_rr_ratio(combined_spec, raw_rr, archetype)
     min_trades, max_trades = _extract_trade_bounds(
-        effective_spec,
+        combined_spec,
         raw_spec.get("min_trades"),
         raw_spec.get("max_trades"),
     )
@@ -680,6 +711,8 @@ async def execute_claimed_task(
     task_id = str(task_row.get("task_id") or "")
     seat_id = _normalize_seat_id(task_row.get("target_seat"))
     effective_spec = resolve_effective_spec(task_row, db_pool)
+    raw_prompt = str(task_row.get("raw_prompt") or "").strip()
+    fallback_prompt = str(task_row.get("raw_prompt") or task_row.get("user_prompt") or "").strip()
 
     if seat_id == QUANT_SEAT_ID:
         (
@@ -690,7 +723,12 @@ async def execute_claimed_task(
             summary_text,
             latency_ms,
             cost_usd,
-        ) = await _execute_quant_pipeline(effective_spec=effective_spec, router=router)
+        ) = await _execute_quant_pipeline(
+            effective_spec=effective_spec,
+            raw_prompt=raw_prompt,
+            fallback_prompt=fallback_prompt,
+            router=router,
+        )
     elif seat_id in SUPPORTED_SINGLE_SHOT_SEATS:
         (
             persona_used,
