@@ -47,6 +47,7 @@ LUNA_TELEGRAM_SYSTEM_PROMPT = (
     "(active Board packet, QA notes, CEO notes, charter violations, IST spend ledger, and recent "
     "Daily Scrum / EOD rollups).\n"
     "- Never invent clauses, figures, statuses, or run IDs not present in the provided context.\n"
+    "- XAU/USD pip definition: 1 pip = $0.10 (100 pips = $10.00).\n"
     "- When asked to explain a clause, compare options, or summarize QA risks, answer clearly "
     "using bullet points or brief paragraphs.\n"
     "- You CAN queue strategy evaluations, backtests, and pod tasks for Seat #1 (Nova) and "

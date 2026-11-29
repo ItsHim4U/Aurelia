@@ -2,14 +2,23 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
+from collections.abc import Coroutine
 from typing import Any
 
 import httpx
 import pytest
 
 from core.seat_router import SeatConfig, SeatResponse, SeatRouter
+
+
+def _run_coro[T](coro: Coroutine[Any, Any, T]) -> T:
+    """Drive a pure-Python coroutine without spawning a Windows ProactorEventLoop."""
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as exc:
+        return exc.value
 
 
 def _luna_seat_config() -> SeatConfig:
@@ -78,7 +87,7 @@ def test_seat_router_primary_execution_and_ttl_cache() -> None:
         assert captured_requests[0]["model"] == "gpt-5.6-luna"
         assert "IDENTITY GUARD" not in json.dumps(captured_requests[0])
 
-    asyncio.run(_run())
+    _run_coro(_run())
 
 
 def test_seat_router_timeout_triggers_pixie_standby_with_identity_guard() -> None:
@@ -121,7 +130,7 @@ def test_seat_router_timeout_triggers_pixie_standby_with_identity_guard() -> Non
         assert "You are Pixie" in standby_req["messages"][0]["content"]
         assert "never claim to be Luna" in standby_req["messages"][0]["content"]
 
-    asyncio.run(_run())
+    _run_coro(_run())
 
 
 def test_seat_router_quota_exhaustion_routes_directly_to_pixie() -> None:
@@ -156,7 +165,7 @@ def test_seat_router_quota_exhaustion_routes_directly_to_pixie() -> None:
         assert resp.persona_name == "Pixie"
         assert resp.badge == "[Standby: Pixie]"
 
-    asyncio.run(_run())
+    _run_coro(_run())
 
 
 def test_seat_router_http_400_logs_body_and_fails_over_to_standby(
@@ -196,7 +205,7 @@ def test_seat_router_http_400_logs_body_and_fails_over_to_standby(
         assert resp.text == "Pixie recovered from HTTP 400."
         assert "invalid model slug" in caplog.text
 
-    asyncio.run(_run())
+    _run_coro(_run())
 
 
 def test_seat_router_strips_python_prefix_for_hybrid_seat() -> None:
@@ -240,7 +249,7 @@ def test_seat_router_strips_python_prefix_for_hybrid_seat() -> None:
         assert resp.model_id == "MiniMaxAI/MiniMax-M3"
         assert resp.is_standby is False
 
-    asyncio.run(_run())
+    _run_coro(_run())
 
 
 def test_seat_router_uses_45s_read_timeout_for_reasoning_and_12s_for_fast(
@@ -321,4 +330,4 @@ def test_seat_router_uses_45s_read_timeout_for_reasoning_and_12s_for_fast(
             "pool": 5.0,
         }
 
-    asyncio.run(_run())
+    _run_coro(_run())

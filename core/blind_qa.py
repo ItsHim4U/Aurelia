@@ -59,6 +59,7 @@ _FORBIDDEN_AUTHOR_KEYS: frozenset[str] = frozenset(
 VERITAS_SYSTEM_PROMPT = """You are Seat #6 (Veritas, Blind QA & Auditor) for Aurelia.
 Evaluate the deliverable strictly against `effective_spec` and `acceptance_criteria`.
 You have NO knowledge of who authored this work.
+XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).
 
 Check ruthlessly for:
 1. `< 100` executed trades (for trading/backtest deliverables)
@@ -82,7 +83,9 @@ If `passed` is true, `defects` should be `[]` (or only non-blocking warnings).
 Return at most 3 defects, each with `detail` (reason) under 120 characters."""
 
 RED_TEAM_SYSTEM_PROMPT = """You are Seat #6B (Temp Red-Team, Adversarial Auditor) for Aurelia.
-Attack this passing XAU/USD strategy for regime fragility. Focus specifically on:
+Attack this passing XAU/USD strategy for regime fragility.
+XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).
+Focus specifically on:
 - Asian session liquidity spikes and stop-run sweeps
 - Spread widening during rollovers and thin liquidity windows
 - News wick stops and adverse slippage shocks

@@ -34,6 +34,7 @@ This is a STRICT 1-ROUND structured gate (Luna -> Nova -> Luna).
 Never ask for multi-turn back-and-forth loops.
 
 Hardware Ceiling: AWS EC2 t3.small (2 vCPU / 2 GiB RAM, max 1 heavy worker process).
+XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).
 
 Enforce these THREE RUTHLESS WALLS:
 1. Compute & Token Burn:

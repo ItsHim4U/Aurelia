@@ -1082,3 +1082,97 @@ async def test_volume_profile_va_routes_strat_dat_va_15m_07_18_and_2r(
     assert result.artifact_json["session_window"] == "07:00-18:00 UTC"
     assert result.artifact_json["rr_ratio"] == 2.0
     assert "volume_profile_va" in result.summary_text
+
+
+def test_seat_and_chat_prompts_include_xau_pip_convention() -> None:
+    from aurelia.telegram_bridge import LUNA_TELEGRAM_SYSTEM_PROMPT
+    from bot.luna_fast_lane import FAST_LANE_CHAT_SYSTEM_PROMPT
+    from core.blind_qa import RED_TEAM_SYSTEM_PROMPT, VERITAS_SYSTEM_PROMPT
+    from core.nova_gate import NOVA_SYSTEM_PROMPT
+    from core.pod_dispatcher import ENGINE5_SYSTEM_PROMPT, QUANT_SYSTEM_PROMPT
+
+    for prompt in (
+        NOVA_SYSTEM_PROMPT,
+        QUANT_SYSTEM_PROMPT,
+        ENGINE5_SYSTEM_PROMPT,
+        VERITAS_SYSTEM_PROMPT,
+        RED_TEAM_SYSTEM_PROMPT,
+    ):
+        assert "1 pip = $0.10" in prompt
+        assert "100 pips = $10.00" in prompt
+
+    for chat_prompt in (LUNA_TELEGRAM_SYSTEM_PROMPT, FAST_LANE_CHAT_SYSTEM_PROMPT):
+        assert "1 pip = $0.10 (100 pips = $10.00)" in chat_prompt
+
+
+@pytest.mark.anyio
+async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary() -> None:
+    from core.pod_dispatcher import _execute_quant_pipeline, _extract_pip_bounds
+
+    bounds = _extract_pip_bounds("Run 15m asian_breakout with stop 100 pips and max spread 3 pips")
+    assert bounds["sl_pips"] == 100.0
+    assert bounds["sl_usd"] == 10.0
+    assert bounds["sl_distance_points"] == 1000.0
+    assert bounds["spread_pips"] == 3.0
+    assert bounds["spread_usd"] == 0.30
+    assert bounds["spread_points"] == 30.0
+
+    db = _FakeDbPool()
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body.get("model")
+        if model == "deepseek/deepseek-v4-pro":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "symbol": "XAU/USD",
+                                        "timeframe": "15m",
+                                        "archetype": "asian_breakout",
+                                        "session_window": "00:00-06:00 UTC",
+                                        "min_trades": 100,
+                                        "rr_ratio": 2.0,
+                                        "spread_points": 18.0,
+                                        "slippage_points": 3.0,
+                                    }
+                                )
+                            }
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 40},
+                },
+            )
+        if model == "deepseek/deepseek-v4-flash":
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": ""}}],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 10},
+                },
+            )
+        raise AssertionError(f"Unexpected model invoked: {model}")
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            settings=_offline_settings(),
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        _, _, _, artifact_json, summary_text, _, _ = await _execute_quant_pipeline(
+            effective_spec="15m asian_breakout 1:2 R:R",
+            router=router,
+        )
+
+    bt = artifact_json["backtest_metrics"]
+    assert bt["pip_size"] == 0.10
+    assert bt["spread_pips"] == 1.8
+    assert bt["slippage_pips"] == 0.3
+    assert bt["avg_stop_pips"] == 100.0
+    assert "1.8 pips ($0.18) spread, 0.3 pips ($0.03) slippage" in summary_text

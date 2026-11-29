@@ -28,6 +28,9 @@ from aurelia.models import SeatModelRouter
 logger = logging.getLogger(__name__)
 
 # ── Constants aligned with XAU copilot guardrails ──────────────────────────
+XAU_POINT_SIZE: float = 0.01
+XAU_PIP_SIZE: float = 0.10
+POINTS_PER_PIP: int = 10
 ALLOWED_RR_TARGETS: frozenset[float] = frozenset({2.0, 3.0, 4.0, 5.0})
 MIN_RR_TARGET: float = 2.0
 DEFAULT_RR_TARGETS: list[float] = [2.0, 3.0, 4.0, 5.0]
@@ -40,6 +43,16 @@ DEFAULT_ACCOUNT_EQUITY: float = 10000.0
 DEFAULT_RISK_PCT: float = 1.0
 DEFAULT_TIMEFRAME: str = "15m"
 DEFAULT_ARCHETYPE: str = "asian_breakout"
+
+
+def price_to_pips(delta: float) -> float:
+    """Convert a XAU/USD price delta in USD to pips (1 pip = $0.10)."""
+    return round(delta / XAU_PIP_SIZE, 10)
+
+
+def pips_to_price(pips: float) -> float:
+    """Convert XAU/USD pips to a USD price delta (1 pip = $0.10)."""
+    return round(pips * XAU_PIP_SIZE, 10)
 
 STRATEGY_ARCHETYPES: dict[str, dict[str, Any]] = {
     "asian_breakout": {
@@ -154,6 +167,10 @@ class BacktestMetrics:
     session_window: str = "00:00-06:00 UTC"
     slippage_sensitivity: dict[str, Any] = field(default_factory=dict)
     secondary_rr_comparison: dict[str, Any] = field(default_factory=dict)
+    pip_size: float = XAU_PIP_SIZE
+    spread_pips: float = 0.0
+    slippage_pips: float = 0.0
+    avg_stop_pips: float = 0.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -276,7 +293,7 @@ def _simulate_single_run(
     # Risk/sizing: $100 max risk (1% of $10,000), round down to 0.01 lots
     # 1 standard lot = 100 oz; 1 point = $0.01/oz => $1.00 per point per standard lot
     max_risk_usd = account_equity * (risk_pct / 100.0)
-    point_size_usd = 0.01
+    point_size_usd = XAU_POINT_SIZE
     point_value_per_lot = 1.0
 
     # Risk per trade in points (SL distance calibrated to realistic 500-1500 pts = $5-$15/oz)
@@ -452,6 +469,10 @@ def _simulate_single_run(
         timeframe=normalized_tf,
         archetype=normalized_arch or DEFAULT_ARCHETYPE,
         session_window=resolved_session,
+        pip_size=XAU_PIP_SIZE,
+        spread_pips=round(price_to_pips(spread_points * XAU_POINT_SIZE), 4),
+        slippage_pips=round(price_to_pips(slippage_points * XAU_POINT_SIZE), 4),
+        avg_stop_pips=round(price_to_pips(sl_distance_points * XAU_POINT_SIZE), 4),
     )
 
 
@@ -837,7 +858,7 @@ def _simulate_three_candle_single_run(
         STRATEGY_ARCHETYPES["three_candle_breakout"]["session_window"]
     )
     max_risk_usd = account_equity * (risk_pct / 100.0)
-    point_size_usd = 0.01
+    point_size_usd = XAU_POINT_SIZE
     point_value_per_lot = 1.0
     total_cost_points = spread_points + slippage_points
 
@@ -1104,6 +1125,12 @@ def _simulate_three_candle_single_run(
         default_sl_pts + total_cost_points
     )
     avg_net_rr = sum(net_rr_samples) / len(net_rr_samples) if net_rr_samples else fallback_net_rr
+    executed_sl_pts = [
+        float(t["sl_distance_points"])
+        for t in trade_log
+        if t.get("outcome") in {"WIN", "LOSS"} and t.get("sl_distance_points") is not None
+    ]
+    avg_sl_pts = sum(executed_sl_pts) / len(executed_sl_pts) if executed_sl_pts else default_sl_pts
 
     return BacktestMetrics(
         seed=seed,
@@ -1130,6 +1157,10 @@ def _simulate_three_candle_single_run(
         timeframe="5m",
         archetype="three_candle_breakout",
         session_window=resolved_session,
+        pip_size=XAU_PIP_SIZE,
+        spread_pips=round(price_to_pips(spread_points * XAU_POINT_SIZE), 4),
+        slippage_pips=round(price_to_pips(slippage_points * XAU_POINT_SIZE), 4),
+        avg_stop_pips=round(price_to_pips(avg_sl_pts * XAU_POINT_SIZE), 4),
     )
 
 
@@ -1262,6 +1293,10 @@ def _simulate_three_candle_with_sensitivity(
         session_window=baseline.session_window,
         slippage_sensitivity=sensitivity,
         secondary_rr_comparison=secondary_block,
+        pip_size=baseline.pip_size,
+        spread_pips=baseline.spread_pips,
+        slippage_pips=baseline.slippage_pips,
+        avg_stop_pips=baseline.avg_stop_pips,
     )
 
 
@@ -1472,7 +1507,7 @@ def _simulate_volume_profile_va_single_run(
         STRATEGY_ARCHETYPES["volume_profile_va"]["session_window"]
     )
     max_risk_usd = account_equity * (risk_pct / 100.0)
-    point_size_usd = 0.01
+    point_size_usd = XAU_POINT_SIZE
     point_value_per_lot = 1.0
     total_cost_points = spread_points + slippage_points
 
@@ -1736,6 +1771,12 @@ def _simulate_volume_profile_va_single_run(
         default_sl_pts + total_cost_points
     )
     avg_net_rr = sum(net_rr_samples) / len(net_rr_samples) if net_rr_samples else fallback_net_rr
+    executed_sl_pts = [
+        float(t["sl_distance_points"])
+        for t in trade_log
+        if t.get("outcome") in {"WIN", "LOSS"} and t.get("sl_distance_points") is not None
+    ]
+    avg_sl_pts = sum(executed_sl_pts) / len(executed_sl_pts) if executed_sl_pts else default_sl_pts
 
     return BacktestMetrics(
         seed=seed,
@@ -1762,6 +1803,10 @@ def _simulate_volume_profile_va_single_run(
         timeframe="15m",
         archetype="volume_profile_va",
         session_window=resolved_session,
+        pip_size=XAU_PIP_SIZE,
+        spread_pips=round(price_to_pips(spread_points * XAU_POINT_SIZE), 4),
+        slippage_pips=round(price_to_pips(slippage_points * XAU_POINT_SIZE), 4),
+        avg_stop_pips=round(price_to_pips(avg_sl_pts * XAU_POINT_SIZE), 4),
     )
 
 
@@ -1853,6 +1898,10 @@ def _simulate_volume_profile_va_with_sensitivity(
         archetype=baseline.archetype,
         session_window=baseline.session_window,
         slippage_sensitivity=sensitivity,
+        pip_size=baseline.pip_size,
+        spread_pips=baseline.spread_pips,
+        slippage_pips=baseline.slippage_pips,
+        avg_stop_pips=baseline.avg_stop_pips,
     )
 
 
@@ -1978,6 +2027,10 @@ def simulate_xau_rr_strategy(
         archetype=baseline.archetype,
         session_window=baseline.session_window,
         slippage_sensitivity=sensitivity,
+        pip_size=baseline.pip_size,
+        spread_pips=baseline.spread_pips,
+        slippage_pips=baseline.slippage_pips,
+        avg_stop_pips=baseline.avg_stop_pips,
     )
 
 
@@ -2102,6 +2155,10 @@ def _seat6_blind_qa(
             "net_rr_after_costs": m.net_rr_after_costs,
             "spread_points": m.spread_points,
             "slippage_points": m.slippage_points,
+            "pip_size": m.pip_size,
+            "spread_pips": m.spread_pips,
+            "slippage_pips": m.slippage_pips,
+            "avg_stop_pips": m.avg_stop_pips,
             "win_rate": m.win_rate,
             "expectancy_per_trade_usd": m.expectancy_per_trade_usd,
             "profit_factor": m.profit_factor,
@@ -2338,6 +2395,10 @@ def run_xau_backtest_batch(
             "net_rr_after_costs": m.net_rr_after_costs,
             "spread_points": m.spread_points,
             "slippage_points": m.slippage_points,
+            "pip_size": m.pip_size,
+            "spread_pips": m.spread_pips,
+            "slippage_pips": m.slippage_pips,
+            "avg_stop_pips": m.avg_stop_pips,
             "seed": m.seed,
             "win_rate": m.win_rate,
             "expectancy_per_trade_usd": m.expectancy_per_trade_usd,

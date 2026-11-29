@@ -1077,3 +1077,43 @@ class TestVolumeProfileValueArea:
         assert m.executed_trades > 0
         for key in ("pf_1x", "pf_1_5x", "pf_2x", "exp_1x", "exp_1_5x", "exp_2x"):
             assert key in m.slippage_sensitivity
+
+
+class TestPipConvention:
+    def test_pip_constants_and_conversions(self) -> None:
+        from aurelia.xau_backtester import (
+            POINTS_PER_PIP,
+            XAU_PIP_SIZE,
+            XAU_POINT_SIZE,
+            pips_to_price,
+            price_to_pips,
+        )
+
+        assert XAU_POINT_SIZE == 0.01
+        assert XAU_PIP_SIZE == 0.10
+        assert POINTS_PER_PIP == 10
+        assert pips_to_price(100.0) == 10.00
+        assert price_to_pips(10.00) == 100.0
+        assert price_to_pips(18.0 * XAU_POINT_SIZE) == 1.8
+        assert price_to_pips(3.0 * XAU_POINT_SIZE) == 0.3
+        assert pips_to_price(1.8) == 0.18
+
+    def test_backtest_metrics_and_ledger_include_pip_metadata(self) -> None:
+        m = simulate_xau_rr_strategy(seed=42, rr_target=2.0)
+        assert m.pip_size == 0.10
+        assert m.spread_pips == 1.8
+        assert m.slippage_pips == 0.3
+        assert m.avg_stop_pips == 100.0
+
+        ledger = InMemoryLedgerRepository()
+        run_xau_backtest_batch(
+            seed=42,
+            rr_targets=[2.0],
+            ledger=ledger,
+            dispatch_telegram=False,
+        )
+        saved = ledger.list_backtest_runs(limit=10)[0].metrics_payload
+        assert saved["pip_size"] == 0.10
+        assert saved["spread_pips"] == 1.8
+        assert saved["slippage_pips"] == 0.3
+        assert saved["avg_stop_pips"] == 100.0

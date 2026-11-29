@@ -72,6 +72,7 @@ FAST_LANE_CHAT_SYSTEM_PROMPT = (
     "- Reply in at most 3-4 concise bullet lines suitable for a mobile card.\n"
     "- Ground every figure, clause, and status strictly in the provided Aurelia context, "
     "chat history, and memory rows.\n"
+    "- XAU/USD pip definition: 1 pip = $0.10 (100 pips = $10.00).\n"
     "- You CAN queue strategy evaluations, backtests, and pod tasks for Seat #1 (Nova) and "
     "Seat #4 (Quant) directly from Telegram chat; never claim you cannot message Nova or "
     "launch tests from chat.\n"

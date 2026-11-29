@@ -20,7 +20,12 @@ from aurelia.xau_backtester import (
     DEFAULT_SLIPPAGE_POINTS,
     DEFAULT_SPREAD_POINTS,
     MAX_SPREAD_POINTS,
+    POINTS_PER_PIP,
     STRATEGY_ARCHETYPES,
+    XAU_PIP_SIZE,
+    XAU_POINT_SIZE,
+    pips_to_price,
+    price_to_pips,
     simulate_xau_rr_strategy,
 )
 from core.seat_router import SeatResponse, SeatRouter
@@ -78,12 +83,31 @@ _RR_PATTERNS: tuple[re.Pattern[str], ...] = (
     _RR_TARGET_RE,
     _RR_SINGLE_R_RE,
 )
+_SPREAD_PIPS_RE = re.compile(
+    r"(?:max(?:imum)?\s+)?spread\s*(?:<=|>=|<|>|:|=|of|at)?\s*(\d+(?:\.\d+)?)\s*pips?\b",
+    re.IGNORECASE,
+)
+_SLIPPAGE_PIPS_RE = re.compile(
+    r"(?:max(?:imum)?\s+)?slippage\s*(?:<=|>=|<|>|:|=|of|at)?\s*(\d+(?:\.\d+)?)\s*pips?\b",
+    re.IGNORECASE,
+)
+_SL_PIPS_RE = re.compile(
+    r"(?:(?:sl|stop(?:[\s_-]?loss)?)\s*(?:<=|>=|<|>|:|=|of|at)?\s*(\d+(?:\.\d+)?)\s*pips?\b"
+    r"|(\d+(?:\.\d+)?)\s*pips?\s*(?:sl|stop(?:[\s_-]?loss)?)\b)",
+    re.IGNORECASE,
+)
+_TP_PIPS_RE = re.compile(
+    r"(?:(?:tp|take[\s_-]?profit|target)\s*(?:<=|>=|<|>|:|=|of|at)?\s*(\d+(?:\.\d+)?)\s*pips?\b"
+    r"|(\d+(?:\.\d+)?)\s*pips?\s*(?:tp|take[\s_-]?profit|target)\b)",
+    re.IGNORECASE,
+)
 
 QUANT_SEAT_ID = "4"
 ENGINE5_SEAT_ID = "5"
 SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
 
 QUANT_SYSTEM_PROMPT = """You are Seat #4 (Quant, XAU/USD Strategist) for Aurelia.
+XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).
 Compile the approved specification into deterministic XAU/USD strategy parameters.
 Extract the exact bar timeframe (`1m`, `5m`, `15m`, `30m`, or `1h`), strategy archetype
 (`asian_breakout`, `ny_po3_ifvg`, `london_breakout`, `three_candle_breakout`, or
@@ -114,10 +138,12 @@ Ensure min_trades >= 100, max_trades is null or >= min_trades,
 and rr_ratio >= 1.1 (for ny_po3_ifvg / london_breakout) or >= 2.0 (for asian_breakout)."""
 
 ENGINE5_SYSTEM_PROMPT = """You are Seat #5 (Engine-5, XAU Batch Backtester) for Aurelia.
+XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).
 Format the deterministic Python backtest results and OOS split into a crisp executive report.
 Start the executive summary header with `XAU/USD <timeframe>` using the exact tested timeframe
 from the payload (e.g., `XAU/USD 1m`).
-Include trade count, win rate, profit factor, max drawdown, expectancy, OOS split, and a compact
+Include trade count, win rate, profit factor, max drawdown, expectancy, OOS split, spread/slippage
+in pips alongside USD (e.g., `1.8 pips ($0.18) spread, 0.3 pips ($0.03) slippage`), and a compact
 slippage sensitivity bullet (1x / 1.5x / 2x PF and expectancy).
 Keep the summary under 850 characters."""
 
@@ -349,6 +375,44 @@ def _extract_trade_bounds(
     return min_trades, max_trades
 
 
+def _extract_pip_bounds(spec_text: str) -> dict[str, float]:
+    """Parse pip-denominated spread, slippage, SL, or TP bounds (1 pip = $0.10 = 10 pts)."""
+    text = spec_text or ""
+    bounds: dict[str, float] = {}
+
+    spread_match = _SPREAD_PIPS_RE.search(text)
+    if spread_match:
+        spread_pips = max(0.0, float(spread_match.group(1)))
+        bounds["spread_pips"] = spread_pips
+        bounds["spread_usd"] = pips_to_price(spread_pips)
+        bounds["spread_points"] = round(spread_pips * POINTS_PER_PIP, 4)
+
+    slippage_match = _SLIPPAGE_PIPS_RE.search(text)
+    if slippage_match:
+        slippage_pips = max(0.0, float(slippage_match.group(1)))
+        bounds["slippage_pips"] = slippage_pips
+        bounds["slippage_usd"] = pips_to_price(slippage_pips)
+        bounds["slippage_points"] = round(slippage_pips * POINTS_PER_PIP, 4)
+
+    sl_match = _SL_PIPS_RE.search(text)
+    if sl_match:
+        sl_pips = max(0.0, float(sl_match.group(1) or sl_match.group(2)))
+        if sl_pips > 0:
+            bounds["sl_pips"] = sl_pips
+            bounds["sl_usd"] = pips_to_price(sl_pips)
+            bounds["sl_distance_points"] = round(sl_pips * POINTS_PER_PIP, 4)
+
+    tp_match = _TP_PIPS_RE.search(text)
+    if tp_match:
+        tp_pips = max(0.0, float(tp_match.group(1) or tp_match.group(2)))
+        if tp_pips > 0:
+            bounds["tp_pips"] = tp_pips
+            bounds["tp_usd"] = pips_to_price(tp_pips)
+            bounds["tp_distance_points"] = round(tp_pips * POINTS_PER_PIP, 4)
+
+    return bounds
+
+
 def _compute_split_metrics(trades: list[dict[str, Any]]) -> dict[str, Any]:
     executed = [t for t in trades if t.get("outcome") in {"WIN", "LOSS"}]
     if not executed:
@@ -550,11 +614,19 @@ async def _execute_quant_pipeline(
         raw_spec.get("min_trades"),
         raw_spec.get("max_trades"),
     )
-    spread_points = min(
-        MAX_SPREAD_POINTS,
-        max(0.0, float(raw_spec.get("spread_points") or DEFAULT_SPREAD_POINTS)),
-    )
-    slippage_points = max(0.0, float(raw_spec.get("slippage_points") or DEFAULT_SLIPPAGE_POINTS))
+    pip_bounds = _extract_pip_bounds(combined_spec)
+    raw_spread_points = pip_bounds.get("spread_points")
+    if raw_spread_points is None:
+        raw_spread_points = float(raw_spec.get("spread_points") or DEFAULT_SPREAD_POINTS)
+    spread_points = min(MAX_SPREAD_POINTS, max(0.0, float(raw_spread_points)))
+
+    raw_slippage_points = pip_bounds.get("slippage_points")
+    if raw_slippage_points is None:
+        raw_slippage_points = float(raw_spec.get("slippage_points") or DEFAULT_SLIPPAGE_POINTS)
+    slippage_points = max(0.0, float(raw_slippage_points))
+
+    spread_pips = round(price_to_pips(spread_points * XAU_POINT_SIZE), 4)
+    slippage_pips = round(price_to_pips(slippage_points * XAU_POINT_SIZE), 4)
 
     strategy_spec = {
         "symbol": str(raw_spec.get("symbol") or "XAU/USD"),
@@ -568,13 +640,22 @@ async def _execute_quant_pipeline(
         "max_trades": max_trades,
         "rr_ratio": rr_ratio,
         "rr_target": rr_ratio,
+        "pip_size": XAU_PIP_SIZE,
         "spread_points": spread_points,
+        "spread_pips": spread_pips,
         "slippage_points": slippage_points,
+        "slippage_pips": slippage_pips,
     }
+    if "sl_distance_points" in pip_bounds:
+        strategy_spec["sl_distance_points"] = pip_bounds["sl_distance_points"]
+        strategy_spec["sl_pips"] = pip_bounds["sl_pips"]
 
     # Step 2: Seat #5 Engine-5 deterministic Python backtest runner
     bt_start = time.perf_counter()
     num_bars = max(1500, min_trades * 12)
+    sim_params: dict[str, Any] = {"signal_probability": 0.22}
+    if "sl_distance_points" in pip_bounds:
+        sim_params["sl_distance_points"] = pip_bounds["sl_distance_points"]
     metrics = simulate_xau_rr_strategy(
         seed=42,
         rr_target=rr_ratio,
@@ -585,7 +666,7 @@ async def _execute_quant_pipeline(
         max_trades=max_trades,
         archetype=archetype,
         session_window=session_window,
-        params={"signal_probability": 0.22},
+        params=sim_params,
     )
     bt_latency_ms = max(1, int((time.perf_counter() - bt_start) * 1000))
 
@@ -619,6 +700,12 @@ async def _execute_quant_pipeline(
             "expectancy_usd": round(metrics.expectancy_per_trade_usd, 2),
             "net_pnl_usd": round(metrics.net_pnl_usd, 2),
             "net_rr_after_costs": round(metrics.net_rr_after_costs, 4),
+            "pip_size": metrics.pip_size,
+            "spread_points": metrics.spread_points,
+            "spread_pips": metrics.spread_pips,
+            "slippage_points": metrics.slippage_points,
+            "slippage_pips": metrics.slippage_pips,
+            "avg_stop_pips": metrics.avg_stop_pips,
         },
         "slippage_sensitivity": metrics.slippage_sensitivity,
         "oos_split": oos_split,
@@ -645,6 +732,12 @@ async def _execute_quant_pipeline(
         f"• Slippage (1x/1.5x/2x): PF {ss['pf_1x']:.2f}/{ss['pf_1_5x']:.2f}/{ss['pf_2x']:.2f}, "
         f"Exp ${ss['exp_1x']:.2f}->${ss['exp_2x']:.2f}"
     )
+    spread_usd = metrics.spread_points * XAU_POINT_SIZE
+    slippage_usd = metrics.slippage_points * XAU_POINT_SIZE
+    cost_bullet = (
+        f"• Costs: {metrics.spread_pips:.1f} pips (${spread_usd:.2f}) spread, "
+        f"{metrics.slippage_pips:.1f} pips (${slippage_usd:.2f}) slippage"
+    )
     sec = metrics.secondary_rr_comparison
     sec_bullet = ""
     if sec:
@@ -661,12 +754,15 @@ async def _execute_quant_pipeline(
             f"{metrics.executed_trades} trades, WR {metrics.win_rate:.1%}, "
             f"PF {backtest_summary_payload['backtest_metrics']['profit_factor']:.2f}, "
             f"MaxDD ${metrics.max_drawdown_usd:.2f}, Exp ${metrics.expectancy_per_trade_usd:.2f}.\n"
+            f"{cost_bullet}\n"
             f"{slippage_bullet}"
         )
         if sec_bullet:
             summary_text = f"{summary_text}\n{sec_bullet}"
     else:
         summary_text = raw_summary
+        if "pips" not in summary_text.lower():
+            summary_text = f"{summary_text}\n{cost_bullet}"
         if "1.5x" not in summary_text.lower() and "pf_1x" not in summary_text.lower():
             summary_text = f"{summary_text}\n{slippage_bullet}"
         if sec_bullet and f"{sec.get('rr_target', 3.0):.1f}r" not in summary_text.lower():
