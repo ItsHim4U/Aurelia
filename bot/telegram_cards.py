@@ -327,3 +327,131 @@ def format_paper_candidates_card(candidates: list[dict[str, Any]]) -> str:
             f"DD {dd_pct:.2f}% | <b>{html.escape(status.upper(), quote=False)}</b>"
         )
     return "\n".join(lines)
+
+
+def format_shadow_trade_alert(trade: dict[str, Any], *, event: str = "OPENED") -> str:
+    """Format a concise HTML Telegram alert when a shadow paper trade opens or closes."""
+    short_cid = html.escape(str(trade.get("candidate_id") or "")[:8] or "unknown", quote=False)
+    archetype = html.escape(str(trade.get("archetype") or "xau"), quote=False)
+    direction = html.escape(str(trade.get("direction") or "LONG").upper(), quote=False)
+    entry_price = float(trade.get("entry_price") or 0.0)
+    sl = float(trade.get("stop_loss") or 0.0)
+    tp = float(trade.get("take_profit") or 0.0)
+    stop_pips = float(trade.get("stop_pips") or 0.0)
+    rr_target = float(trade.get("rr_target") or 0.0)
+
+    if event.upper() == "OPENED":
+        return "\n".join(
+            [
+                f"<b>📈 Shadow #6C OPENED ({direction})</b>",
+                (
+                    f"• <b>Cand:</b> <code>{short_cid}</code> | "
+                    f"<code>{archetype}</code> (1:{rr_target:.1f})"
+                ),
+                (
+                    f"• <b>Fill:</b> ${entry_price:.2f} | "
+                    f"SL ${sl:.2f} ({stop_pips:.1f}p) | TP ${tp:.2f}"
+                ),
+            ]
+        )
+
+    reason = html.escape(str(trade.get("exit_reason") or "CLOSED").upper(), quote=False)
+    exit_price = float(trade.get("exit_price") or 0.0)
+    pnl_pips = float(trade.get("pnl_pips") or 0.0)
+    pnl_usd = float(trade.get("pnl_usd") or 0.0)
+    icon = "✅" if pnl_usd > 0 else "🛑"
+    return "\n".join(
+        [
+            f"<b>{icon} Shadow #6C CLOSED [{reason}] ({direction})</b>",
+            f"• <b>Cand:</b> <code>{short_cid}</code> | <code>{archetype}</code>",
+            f"• <b>Exit:</b> ${exit_price:.2f} (from ${entry_price:.2f})",
+            f"• <b>PnL:</b> {pnl_pips:+.1f} pips | <b>${pnl_usd:+.2f}</b>",
+        ]
+    )
+
+
+def format_shadow_status_card(status_data: dict[str, Any]) -> str:
+    """Format /shadow status card: active #6C bench, open positions, and closed stats."""
+    candidates = status_data.get("active_candidates") or []
+    open_trades = status_data.get("open_trades") or []
+    stats = status_data.get("stats") or {}
+
+    lines = ["<b>🌙 Luna → 📈 Shadow #6C Live Bench</b>"]
+    if not candidates:
+        lines.append("• <b>Bench:</b> No active promoted candidates.")
+    else:
+        lines.append(f"• <b>Active Bench ({len(candidates)}):</b>")
+        for cand in candidates[:6]:
+            short_id = html.escape(str(cand.get("task_id") or cand.get("candidate_id") or "")[:8])
+            name = html.escape(
+                _single_line(str(cand.get("strategy_name") or "XAU Strategy"), max_len=45),
+                quote=False,
+            )
+            tf = html.escape(str(cand.get("timeframe") or "15m"), quote=False)
+            lines.append(f"  🚀 <code>{short_id}</code> ({tf}) — {name}")
+
+    if not open_trades:
+        lines.append("• <b>Open Positions:</b> None")
+    else:
+        lines.append(f"• <b>Open Positions ({len(open_trades)}):</b>")
+        for trade in open_trades[:6]:
+            short_cid = html.escape(str(trade.get("candidate_id") or "")[:8])
+            direction = html.escape(str(trade.get("direction") or ""), quote=False)
+            entry = float(trade.get("entry_price") or 0.0)
+            sl = float(trade.get("stop_loss") or 0.0)
+            tp = float(trade.get("take_profit") or 0.0)
+            lines.append(
+                f"  🟢 <code>{short_cid}</code> {direction} @ ${entry:.2f} "
+                f"(SL ${sl:.2f} | TP ${tp:.2f})"
+            )
+
+    closed_count = int(stats.get("closed_count") or 0)
+    win_rate = float(stats.get("win_rate_pct") or 0.0)
+    pf = float(stats.get("profit_factor") or 0.0)
+    net_pips = float(stats.get("net_pnl_pips") or 0.0)
+    net_usd = float(stats.get("net_pnl_usd") or 0.0)
+    lines.append(
+        f"• <b>Closed Stats:</b> {closed_count}t | WR {win_rate:.1f}% | PF {pf:.2f} | "
+        f"{net_pips:+.1f}p (<b>${net_usd:+.2f}</b>)"
+    )
+    return "\n".join(lines)
+
+
+def format_shadow_daily_summary_card(status_data: dict[str, Any], *, utc_date: str) -> str:
+    """Format 20:50 UTC daily summary card comparing live shadow vs backtest metrics."""
+    candidates = status_data.get("active_candidates") or []
+    closed_trades = status_data.get("closed_trades") or []
+    stats = status_data.get("stats") or {}
+
+    closed_count = int(stats.get("closed_count") or 0)
+    win_rate = float(stats.get("win_rate_pct") or 0.0)
+    pf = float(stats.get("profit_factor") or 0.0)
+    net_usd = float(stats.get("net_pnl_usd") or 0.0)
+
+    lines = [
+        f"<b>🌙 Luna → 📊 Shadow #6C Daily Summary ({html.escape(utc_date, quote=False)} UTC)</b>",
+        f"• <b>Live Aggregate:</b> {closed_count}t | WR {win_rate:.1f}% | "
+        f"PF {pf:.2f} | <b>${net_usd:+.2f}</b>",
+    ]
+    for cand in candidates[:5]:
+        cid = str(cand.get("candidate_id") or "")
+        short_id = html.escape(str(cand.get("task_id") or cid)[:8], quote=False)
+        metrics = cand.get("metrics_json") or {}
+        bt_wr = float(metrics.get("win_rate") or 0.0)
+        if bt_wr <= 1.0 and bt_wr > 0.0:
+            bt_wr *= 100.0
+        bt_pf = float(metrics.get("profit_factor") or 0.0)
+        bt_pnl = float(metrics.get("net_pnl_usd") or 0.0)
+
+        c_trades = [t for t in closed_trades if str(t.get("candidate_id") or "") == cid]
+        c_wins = sum(1 for t in c_trades if (t.get("pnl_usd") or 0.0) > 0)
+        c_wr = (c_wins / len(c_trades) * 100.0) if c_trades else 0.0
+        c_gp = sum(float(t["pnl_usd"]) for t in c_trades if (t.get("pnl_usd") or 0.0) > 0)
+        c_gl = abs(sum(float(t["pnl_usd"]) for t in c_trades if (t.get("pnl_usd") or 0.0) < 0))
+        c_pf = (c_gp / c_gl) if c_gl > 0 else (99.99 if c_gp > 0 else 0.0)
+        c_pnl = sum(float(t.get("pnl_usd") or 0.0) for t in c_trades)
+        lines.append(
+            f"• <code>{short_id}</code> Live: {len(c_trades)}t WR {c_wr:.1f}% PF {c_pf:.2f} "
+            f"${c_pnl:+.2f} | BT: WR {bt_wr:.1f}% PF {bt_pf:.2f} ${bt_pnl:+.2f}"
+        )
+    return "\n".join(lines)

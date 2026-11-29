@@ -33,7 +33,7 @@ _QUESTION_START_RE = re.compile(
     re.IGNORECASE,
 )
 _STATUS_INTENT_RE = re.compile(
-    r"\b(spend|budget|status|tasks?|queue|seats?|online|health)\b",
+    r"\b(spend|budget|status|tasks?|queue|seats?|online|health|shadow)\b",
     re.IGNORECASE,
 )
 _STRATEGY_INTAKE_RE = re.compile(

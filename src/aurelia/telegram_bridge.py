@@ -1121,6 +1121,9 @@ class TelegramBridge:
         if cmd == "/paper_candidates":
             return self._handle_paper_candidates_command(chat_id)
 
+        if cmd == "/shadow":
+            return self._handle_shadow_command(chat_id, args_text)
+
         reply = (
             "Available commands:\n"
             "/status — IST time, spend, caps, freeze & active run\n"
@@ -1129,6 +1132,7 @@ class TelegramBridge:
             "/dispatch_pending — Execute next approved/overridden task via Pod & Blind QA\n"
             "/promote <task_id> — Promote qualified XAU strategy to Paper-Sim (#6C)\n"
             "/paper_candidates — List eligible & promoted Paper-Sim (#6C) strategies\n"
+            "/shadow [pause|resume <id>] — Live #6C shadow bench, positions & controls\n"
             "/daily_report — Generate & send Ledger-7 daily IST governance scorecard\n"
             "/approve [run_id] [feedback] — Approve active or specified run\n"
             "/reject [run_id] <feedback> — Reject active or specified run\n"
@@ -1662,6 +1666,104 @@ class TelegramBridge:
             "update_type": "message",
             "action": "command:/paper_candidates",
             "count": len(candidates),
+            "reply": reply,
+            "llm_invoked": False,
+        }
+
+    def _handle_shadow_command(self, chat_id: str, args_text: str) -> dict[str, Any]:
+        import html as _html
+
+        from aurelia.shadow_tracker import ShadowTracker
+        from bot.telegram_cards import format_shadow_status_card
+
+        db_pool = getattr(self.ledger, "_pool", None)
+        if db_pool is None:
+            reply = (
+                "<b>🌙 Luna → 📈 Shadow #6C</b>\n"
+                "• No database pool configured for live shadow tracking."
+            )
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": "command:/shadow",
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        tracker = ShadowTracker(db_pool=db_pool, settings=self.settings)
+        parts = args_text.strip().split(maxsplit=1)
+        subcmd = parts[0].lower() if parts else ""
+        target_id = parts[1].strip() if len(parts) > 1 else ""
+
+        if subcmd in {"pause", "resume"}:
+            if not target_id:
+                reply = (
+                    "<b>🌙 Luna → 📈 Shadow #6C</b>\n"
+                    f"• Usage: <code>/shadow {subcmd} &lt;candidate_or_task_id&gt;</code>"
+                )
+                self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": f"command:/shadow_{subcmd}",
+                    "updated": False,
+                    "reply": reply,
+                    "llm_invoked": False,
+                }
+            updated = (
+                tracker.pause_candidate(target_id)
+                if subcmd == "pause"
+                else tracker.resume_candidate(target_id)
+            )
+            if updated is None:
+                safe_id = _html.escape(target_id[:12], quote=False)
+                reply = (
+                    "<b>🌙 Luna → 📈 Shadow #6C</b>\n"
+                    f"• No active candidate found matching <code>{safe_id}</code>."
+                )
+                self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+                return {
+                    "ok": True,
+                    "authorized": True,
+                    "update_type": "message",
+                    "action": f"command:/shadow_{subcmd}",
+                    "updated": False,
+                    "reply": reply,
+                    "llm_invoked": False,
+                }
+            verb = "PAUSED" if subcmd == "pause" else "RESUMED"
+            icon = "⏸️" if subcmd == "pause" else "▶️"
+            safe_id = _html.escape(str(updated["task_id"])[:8], quote=False)
+            safe_name = _html.escape(str(updated["strategy_name"])[:60], quote=False)
+            reply = (
+                "<b>🌙 Luna → 📈 Shadow #6C</b>\n"
+                f"{icon} <b>{verb}:</b> <code>{safe_id}</code> — {safe_name}"
+            )
+            self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+            return {
+                "ok": True,
+                "authorized": True,
+                "update_type": "message",
+                "action": f"command:/shadow_{subcmd}",
+                "updated": True,
+                "candidate_id": updated["candidate_id"],
+                "shadow_paused": updated["shadow_paused"],
+                "reply": reply,
+                "llm_invoked": False,
+            }
+
+        status_data = tracker.get_shadow_status()
+        reply = format_shadow_status_card(status_data)
+        self.send_message(reply, chat_id=chat_id, parse_mode="HTML")
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "message",
+            "action": "command:/shadow",
+            "status_data": status_data,
             "reply": reply,
             "llm_invoked": False,
         }

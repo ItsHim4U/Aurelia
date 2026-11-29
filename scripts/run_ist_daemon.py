@@ -10,7 +10,7 @@ import sys
 import time
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -172,6 +172,7 @@ def run_daemon_tick(
     nova_worker_hook: Callable[[], Any] | None = None,
     pod_worker_hook: Callable[[], Any] | None = None,
     daily_report_hook: Callable[[datetime], Any] | None = None,
+    shadow_tracker_hook: Callable[[datetime], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one IST schedule evaluation + Telegram poll tick."""
     ist_date_str = now_ist.date().isoformat()
@@ -218,12 +219,19 @@ def run_daemon_tick(
             daily_report_result = daily_report_hook(now_ist)
         except Exception as exc:  # pragma: no cover - defensive background sweep
             logger.warning("Daily Ledger-7 report hook failed: %s", exc)
+    shadow_tick_result: Any = None
+    if shadow_tracker_hook is not None:
+        try:
+            shadow_tick_result = shadow_tracker_hook(now_ist)
+        except Exception as exc:  # pragma: no cover - defensive background sweep
+            logger.warning("ShadowTracker tick hook failed: %s", exc)
     return {
         "ist_date": ist_date_str,
         "executed_jobs": executed_jobs,
         "polled_updates": len(poll_results),
         "pod_cycle": pod_cycle_result,
         "daily_report": daily_report_result,
+        "shadow_tick": shadow_tick_result,
     }
 
 
@@ -263,7 +271,9 @@ def run_daemon(
         nova_worker_hook: Callable[[], Any] | None = None
         pod_worker_hook: Callable[[], Any] | None = None
         daily_report_hook: Callable[[datetime], Any] | None = None
+        shadow_tracker_hook: Callable[[datetime], Any] | None = None
         if db_pool is not None:
+            from aurelia.shadow_tracker import ShadowTracker
             from bot.luna_fast_lane import _run_awaitable_sync
             from core.daily_ledger_report import run_scheduled_daily_report
             from core.nova_gate import process_queued_luna_tasks
@@ -271,6 +281,12 @@ def run_daemon(
             from core.seat_router import SeatRouter
 
             pod_seat_router = SeatRouter(db_pool=db_pool, settings=active_settings)
+            shadow_tracker = ShadowTracker(
+                db_pool=db_pool,
+                settings=active_settings,
+                send_telegram_fn=active_bridge.send_message,
+            )
+            last_shadow_tick_utc: datetime | None = None
 
             async def _nova_sweep_async() -> Any:
                 try:
@@ -303,9 +319,21 @@ def run_daemon(
                     force=False,
                 )
 
+            def _run_shadow_tick(current_ist: datetime) -> Any:
+                nonlocal last_shadow_tick_utc
+                current_utc = current_ist.astimezone(UTC)
+                if (
+                    last_shadow_tick_utc is not None
+                    and (current_utc - last_shadow_tick_utc).total_seconds() < 60.0
+                ):
+                    return None
+                last_shadow_tick_utc = current_utc
+                return shadow_tracker.tick(now_utc=current_utc)
+
             nova_worker_hook = _run_nova_sweep
             pod_worker_hook = _run_pod_sweep
             daily_report_hook = _run_daily_report
+            shadow_tracker_hook = _run_shadow_tick
 
         try:
             while max_iterations is None or iteration < max_iterations:
@@ -326,6 +354,7 @@ def run_daemon(
                     nova_worker_hook=nova_worker_hook,
                     pod_worker_hook=pod_worker_hook,
                     daily_report_hook=daily_report_hook,
+                    shadow_tracker_hook=shadow_tracker_hook,
                 )
                 tick_summaries.append(tick_result)
 

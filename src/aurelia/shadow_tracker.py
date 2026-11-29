@@ -1,0 +1,1071 @@
+"""Phase 5 Live Forward Shadow-Tracking (Paper-Sim #6C) for XAU/USD (1 pip = $0.10)."""
+
+from __future__ import annotations
+
+import logging
+import math
+from collections import deque
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from uuid import uuid4
+
+import httpx
+
+from aurelia.config import Settings, get_settings
+from aurelia.xau_backtester import (
+    DEFAULT_ACCOUNT_EQUITY,
+    DEFAULT_RISK_PCT,
+    STRATEGY_ARCHETYPES,
+    _build_htf_levels_per_15m,
+    _compute_1h_ema_alignment,
+    _compute_atr,
+    _compute_atr_percentile_20d,
+    _compute_prior_day_value_area,
+    _detect_three_candle_signal,
+    _has_htf_context_confluence,
+    _OhlcBar,
+    pips_to_price,
+    price_to_pips,
+)
+
+logger = logging.getLogger(__name__)
+
+MAX_BUFFER_BARS: int = 300
+SHADOW_SPREAD_PIPS: float = 1.8
+SHADOW_SLIPPAGE_PIPS: float = 0.3
+SHADOW_TOTAL_COST_PIPS: float = SHADOW_SPREAD_PIPS + SHADOW_SLIPPAGE_PIPS  # 2.1 pips = $0.21
+FLAT_CUTOFF_HOUR_UTC: int = 20
+FLAT_CUTOFF_MINUTE_UTC: int = 45
+DAILY_SUMMARY_HOUR_UTC: int = 20
+DAILY_SUMMARY_MINUTE_UTC: int = 50
+MIN_STOP_PIPS: float = 25.0
+MAX_STOP_PIPS: float = 150.0
+DEFAULT_STOP_PIPS: float = 80.0
+
+_PAPER_TRADE_COLUMNS: tuple[str, ...] = (
+    "trade_id",
+    "candidate_id",
+    "archetype",
+    "direction",
+    "status",
+    "entry_time_utc",
+    "entry_price",
+    "stop_loss",
+    "take_profit",
+    "stop_pips",
+    "rr_target",
+    "exit_time_utc",
+    "exit_price",
+    "exit_reason",
+    "pnl_pips",
+    "pnl_usd",
+    "bar_timestamp_utc",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class OhlcBar:
+    """Completed XAU/USD OHLCV bar normalized to UTC."""
+
+    ts: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    volume: float = 0.0
+    timeframe: str = "5m"
+
+
+def _ensure_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def is_market_closed_utc(now_utc: datetime) -> bool:
+    """Return True during XAU/USD weekend closure (Fri 22:00 UTC - Sun 22:00 UTC)."""
+    utc_dt = _ensure_utc(now_utc)
+    weekday = utc_dt.weekday()
+    if weekday == 5:  # Saturday
+        return True
+    if weekday == 6 and utc_dt.hour < 22:  # Sunday before 22:00 UTC
+        return True
+    if weekday == 4 and utc_dt.hour >= 22:  # Friday from 22:00 UTC
+        return True
+    return False
+
+
+def is_flat_cutoff_utc(ts_utc: datetime) -> bool:
+    """Return True when bar timestamp is at or past the 20:45 UTC daily flat cutoff."""
+    utc_dt = _ensure_utc(ts_utc)
+    minute_of_day = utc_dt.hour * 60 + utc_dt.minute
+    return minute_of_day >= (FLAT_CUTOFF_HOUR_UTC * 60 + FLAT_CUTOFF_MINUTE_UTC)
+
+
+def compute_risk_normalized_lot_size(
+    stop_pips: float,
+    *,
+    account_equity: float = DEFAULT_ACCOUNT_EQUITY,
+    risk_pct: float = DEFAULT_RISK_PCT,
+) -> float:
+    """Compute 1% risk-normalized lot size matching xau_backtester.py (floor to 0.01)."""
+    if stop_pips <= 0:
+        return 0.01
+    max_risk_usd = account_equity * (risk_pct / 100.0)
+    # 1 standard lot = 100 oz; 1 pip ($0.10/oz) = $10.00/pip/lot
+    raw_lots = max_risk_usd / (stop_pips * 10.0)
+    return max(0.01, math.floor(raw_lots * 100.0) / 100.0)
+
+
+def compute_shadow_pnl_usd(
+    pnl_pips: float,
+    stop_pips: float,
+    *,
+    account_equity: float = DEFAULT_ACCOUNT_EQUITY,
+    risk_pct: float = DEFAULT_RISK_PCT,
+) -> float:
+    """Compute USD PnL using risk-normalized lot sizing (1 pip = $0.10 price move)."""
+    lot_size = compute_risk_normalized_lot_size(
+        stop_pips,
+        account_equity=account_equity,
+        risk_pct=risk_pct,
+    )
+    return round(pnl_pips * 10.0 * lot_size, 2)
+
+
+def _timeframe_minutes(timeframe: str) -> int:
+    tf = (timeframe or "5m").strip().lower()
+    if tf in {"5m", "5min"}:
+        return 5
+    if tf in {"15m", "15min"}:
+        return 15
+    raise ValueError(f"Unsupported shadow timeframe: {timeframe!r}")
+
+
+def _twelvedata_interval(timeframe: str) -> str:
+    return "5min" if _timeframe_minutes(timeframe) == 5 else "15min"
+
+
+def fetch_twelvedata_bars(
+    timeframe: str,
+    api_key: str,
+    *,
+    outputsize: int = MAX_BUFFER_BARS,
+    now_utc: datetime | None = None,
+    http_client: httpx.Client | None = None,
+) -> list[OhlcBar]:
+    """Fetch completed XAU/USD bars in UTC from Twelve Data /time_series."""
+    tf_minutes = _timeframe_minutes(timeframe)
+    interval = _twelvedata_interval(timeframe)
+    cutoff = _ensure_utc(now_utc or datetime.now(UTC))
+    owns_client = http_client is None
+    client = http_client or httpx.Client(timeout=15.0)
+    try:
+        resp = client.get(
+            "https://api.twelvedata.com/time_series",
+            params={
+                "symbol": "XAU/USD",
+                "interval": interval,
+                "outputsize": min(MAX_BUFFER_BARS, max(10, int(outputsize))),
+                "timezone": "UTC",
+                "apikey": api_key,
+            },
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+    finally:
+        if owns_client:
+            client.close()
+
+    values = payload.get("values") if isinstance(payload, Mapping) else None
+    if not isinstance(values, list):
+        return []
+
+    bars: list[OhlcBar] = []
+    for row in values:
+        if not isinstance(row, Mapping):
+            continue
+        raw_dt = row.get("datetime")
+        if not raw_dt:
+            continue
+        ts = _ensure_utc(datetime.fromisoformat(str(raw_dt).replace("Z", "+00:00")))
+        if ts + timedelta(minutes=tf_minutes) > cutoff:
+            continue
+        bars.append(
+            OhlcBar(
+                ts=ts,
+                open=float(row["open"]),
+                high=float(row["high"]),
+                low=float(row["low"]),
+                close=float(row["close"]),
+                volume=float(row.get("volume") or 0.0),
+                timeframe="5m" if tf_minutes == 5 else "15m",
+            )
+        )
+    bars.sort(key=lambda b: b.ts)
+    return bars[-MAX_BUFFER_BARS:]
+
+
+def fetch_yfinance_bars(
+    timeframe: str,
+    *,
+    now_utc: datetime | None = None,
+) -> list[OhlcBar]:
+    """Fallback bar fetcher using yfinance (XAUUSD=X / GC=F) normalized to UTC."""
+    try:
+        import yfinance as yf  # type: ignore[import-not-found]
+    except ImportError:
+        logger.warning("yfinance not installed; cannot fetch fallback XAU/USD bars.")
+        return []
+
+    tf_minutes = _timeframe_minutes(timeframe)
+    tf_label = "5m" if tf_minutes == 5 else "15m"
+    cutoff = _ensure_utc(now_utc or datetime.now(UTC))
+
+    df = None
+    for symbol in ("XAUUSD=X", "GC=F"):
+        try:
+            hist = yf.Ticker(symbol).history(period="5d", interval=tf_label, auto_adjust=False)
+            if hist is not None and not hist.empty:
+                df = hist
+                break
+        except Exception:
+            logger.debug("yfinance fetch failed for %s", symbol, exc_info=True)
+            continue
+
+    if df is None or df.empty:
+        return []
+
+    idx = df.index
+    if getattr(idx, "tz", None) is None:
+        df.index = idx.tz_localize("UTC")
+    else:
+        df.index = idx.tz_convert("UTC")
+
+    bars: list[OhlcBar] = []
+    for ts_raw, row in df.iterrows():
+        ts = _ensure_utc(ts_raw.to_pydatetime())
+        if ts + timedelta(minutes=tf_minutes) > cutoff:
+            continue
+        bars.append(
+            OhlcBar(
+                ts=ts,
+                open=float(row["Open"]),
+                high=float(row["High"]),
+                low=float(row["Low"]),
+                close=float(row["Close"]),
+                volume=float(row.get("Volume") or 0.0),
+                timeframe=tf_label,
+            )
+        )
+    bars.sort(key=lambda b: b.ts)
+    return bars[-MAX_BUFFER_BARS:]
+
+
+def fetch_completed_bars(
+    timeframe: str,
+    *,
+    settings: Settings | None = None,
+    now_utc: datetime | None = None,
+    http_client: httpx.Client | None = None,
+) -> list[OhlcBar]:
+    """Fetch completed 5m/15m XAU/USD bars using Twelve Data primary or yfinance fallback."""
+    active_settings = settings or get_settings()
+    api_key = (active_settings.twelvedata_api_key or "").strip()
+    if api_key:
+        try:
+            bars = fetch_twelvedata_bars(
+                timeframe,
+                api_key,
+                now_utc=now_utc,
+                http_client=http_client,
+            )
+            if bars:
+                return bars
+        except Exception:
+            logger.warning(
+                "Twelve Data fetch failed for %s; falling back to yfinance",
+                timeframe,
+                exc_info=True,
+            )
+    return fetch_yfinance_bars(timeframe, now_utc=now_utc)
+
+
+def compute_session_range(
+    bars: Sequence[OhlcBar],
+    target_date: date,
+    start_hour_utc: int,
+    end_hour_utc: int,
+) -> tuple[float, float] | None:
+    """Compute (high, low) for a UTC hour window [start_hour_utc, end_hour_utc) on target_date."""
+    session_bars = [
+        b
+        for b in bars
+        if _ensure_utc(b.ts).date() == target_date
+        and start_hour_utc <= _ensure_utc(b.ts).hour < end_hour_utc
+    ]
+    if not session_bars:
+        return None
+    hi = max(b.high for b in session_bars)
+    lo = min(b.low for b in session_bars)
+    if hi <= lo:
+        return None
+    return hi, lo
+
+
+def resolve_candidate_config(candidate: Mapping[str, Any]) -> tuple[str, str, float]:
+    """Resolve (archetype, timeframe, rr_target) for a paper_candidates row."""
+    metrics = candidate.get("metrics_json")
+    metrics_map = metrics if isinstance(metrics, Mapping) else {}
+
+    raw_arch = str(metrics_map.get("archetype") or "").strip().lower()
+    if raw_arch in STRATEGY_ARCHETYPES:
+        archetype = raw_arch
+    else:
+        name = str(candidate.get("strategy_name") or "").lower()
+        if "london" in name:
+            archetype = "london_breakout"
+        elif "three_candle" in name or "3-candle" in name or "three candle" in name:
+            archetype = "three_candle_breakout"
+        elif "volume_profile" in name or "value_area" in name or "va" in name.split():
+            archetype = "volume_profile_va"
+        elif "po3" in name or "ifvg" in name:
+            archetype = "ny_po3_ifvg"
+        else:
+            archetype = "asian_breakout"
+
+    raw_tf = str(
+        candidate.get("timeframe") or metrics_map.get("timeframe") or "15m"
+    ).strip().lower()
+    timeframe = "5m" if raw_tf in {"5m", "5min"} else "15m"
+
+    default_rr = float(STRATEGY_ARCHETYPES[archetype]["default_rr"])
+    raw_rr = metrics_map.get("rr_target", metrics_map.get("best_rr", default_rr))
+    try:
+        rr_target = max(1.1, float(raw_rr))
+    except (TypeError, ValueError):
+        rr_target = default_rr
+
+    return archetype, timeframe, rr_target
+
+
+def _to_internal_bars(bars: Sequence[OhlcBar]) -> list[_OhlcBar]:
+    return [
+        _OhlcBar(
+            ts=_ensure_utc(b.ts),
+            open=b.open,
+            high=b.high,
+            low=b.low,
+            close=b.close,
+            volume=b.volume,
+        )
+        for b in bars
+    ]
+
+
+def _clamp_stop_pips(raw_pips: float) -> float:
+    return round(max(MIN_STOP_PIPS, min(MAX_STOP_PIPS, raw_pips)), 2)
+
+
+def _signal_payload(
+    archetype: str,
+    direction: str,
+    stop_pips: float,
+    rr_target: float,
+) -> dict[str, Any]:
+    return {
+        "archetype": archetype,
+        "direction": direction,
+        "stop_pips": stop_pips,
+        "rr_target": rr_target,
+    }
+
+
+def evaluate_candidate_signal(
+    candidate: Mapping[str, Any],
+    bars_5m: Sequence[OhlcBar],
+    bars_15m: Sequence[OhlcBar],
+    current_bar: OhlcBar,
+) -> dict[str, Any] | None:
+    """Evaluate deterministic entry signal on a newly closed bar."""
+    bar_ts = _ensure_utc(current_bar.ts)
+    if is_flat_cutoff_utc(bar_ts):
+        return None
+
+    archetype, timeframe, rr_target = resolve_candidate_config(candidate)
+    tf_bars = bars_5m if timeframe == "5m" else bars_15m
+    if not tf_bars:
+        return None
+
+    prev_bar = tf_bars[-2] if len(tf_bars) >= 2 else None
+    internal_tf = _to_internal_bars(tf_bars)
+    atr_series = _compute_atr(internal_tf, period=14)
+    cur_atr = atr_series[-1] if atr_series else 0.0
+    atr_pips = price_to_pips(cur_atr) if cur_atr > 0 else DEFAULT_STOP_PIPS
+
+    if archetype == "asian_breakout":
+        # Session range 00:00-06:00 UTC; breakout evaluated 06:00-20:45 UTC
+        if bar_ts.hour < 6:
+            return None
+        rng = compute_session_range(tf_bars, bar_ts.date(), 0, 6)
+        if rng is None:
+            return None
+        asian_hi, asian_lo = rng
+        stop_pips = _clamp_stop_pips(max(price_to_pips(asian_hi - asian_lo) * 0.5, atr_pips * 1.5))
+        if current_bar.close > asian_hi and (prev_bar is None or prev_bar.close <= asian_hi):
+            return _signal_payload(archetype, "LONG", stop_pips, rr_target)
+        if current_bar.close < asian_lo and (prev_bar is None or prev_bar.close >= asian_lo):
+            return _signal_payload(archetype, "SHORT", stop_pips, rr_target)
+        return None
+
+    if archetype == "london_breakout":
+        # Session range 07:00-10:00 UTC; breakout evaluated 10:00-20:45 UTC
+        if bar_ts.hour < 10:
+            return None
+        rng = compute_session_range(tf_bars, bar_ts.date(), 7, 10)
+        if rng is None:
+            return None
+        lon_hi, lon_lo = rng
+        stop_pips = _clamp_stop_pips(max(price_to_pips(lon_hi - lon_lo) * 0.5, atr_pips * 1.5))
+        if current_bar.close > lon_hi and (prev_bar is None or prev_bar.close <= lon_hi):
+            return _signal_payload(archetype, "LONG", stop_pips, rr_target)
+        if current_bar.close < lon_lo and (prev_bar is None or prev_bar.close >= lon_lo):
+            return _signal_payload(archetype, "SHORT", stop_pips, rr_target)
+        return None
+
+    if archetype == "three_candle_breakout":
+        if len(internal_tf) < 3 or len(bars_15m) < 5:
+            return None
+        c1, c2, c3 = internal_tf[-3], internal_tf[-2], internal_tf[-1]
+        direction = _detect_three_candle_signal(c1, c2, c3)
+        if direction is None:
+            return None
+        internal_15m = _to_internal_bars(bars_15m)
+        atr_15m_series = _compute_atr(internal_15m, period=14)
+        htf_levels = _build_htf_levels_per_15m(internal_15m)
+        cur_15m_atr = atr_15m_series[-1] if atr_15m_series else cur_atr
+        cur_levels = htf_levels[-1] if htf_levels else []
+        cluster_lo = min(c1.low, c2.low, c3.low)
+        cluster_hi = max(c1.high, c2.high, c3.high)
+        if cur_levels and not _has_htf_context_confluence(
+            cluster_low=cluster_lo,
+            cluster_high=cluster_hi,
+            htf_levels=cur_levels,
+            atr_15m=cur_15m_atr,
+        ):
+            return None
+        stop_pips = _clamp_stop_pips(atr_pips * 1.5)
+        return _signal_payload(archetype, direction, stop_pips, rr_target)
+
+    if archetype == "volume_profile_va":
+        if not (7 <= bar_ts.hour < 18) or len(bars_15m) < 20:
+            return None
+        internal_15m = _to_internal_bars(bars_15m)
+        atr_15m_series = _compute_atr(internal_15m, period=14)
+        atr_pct = _compute_atr_percentile_20d(atr_15m_series)
+        if atr_pct and atr_pct[-1] < 0.20:
+            return None
+        ema_align = _compute_1h_ema_alignment(internal_15m)
+        bull_ok, bear_ok = ema_align[-1] if ema_align else (False, False)
+        prior_bars = [b for b in internal_15m if b.ts.date() < bar_ts.date()]
+        if not prior_bars:
+            return None
+        prev_day = prior_bars[-1].ts.date()
+        prev_day_bars = [b for b in prior_bars if b.ts.date() == prev_day]
+        val, vah, _ = _compute_prior_day_value_area(prev_day_bars)
+        atr_val = atr_15m_series[-1] if atr_15m_series else 0.0
+        raw_stop = price_to_pips(atr_val * 1.5) if atr_val > 0 else DEFAULT_STOP_PIPS
+        stop_pips = _clamp_stop_pips(raw_stop)
+        if bull_ok and current_bar.close > vah and (prev_bar is None or prev_bar.close <= vah):
+            return _signal_payload(archetype, "LONG", stop_pips, rr_target)
+        if bear_ok and current_bar.close < val and (prev_bar is None or prev_bar.close >= val):
+            return _signal_payload(archetype, "SHORT", stop_pips, rr_target)
+        return None
+
+    if archetype == "ny_po3_ifvg":
+        if not (14 <= bar_ts.hour < 17):
+            return None
+        rng = compute_session_range(tf_bars, bar_ts.date(), 0, 6)
+        if rng is None:
+            return None
+        asian_hi, asian_lo = rng
+        stop_pips = _clamp_stop_pips(atr_pips * 1.5)
+        if current_bar.low < asian_lo and current_bar.close > asian_lo:
+            return _signal_payload(archetype, "LONG", stop_pips, rr_target)
+        if current_bar.high > asian_hi and current_bar.close < asian_hi:
+            return _signal_payload(archetype, "SHORT", stop_pips, rr_target)
+        return None
+
+    return None
+
+
+def _row_to_trade(row: Any) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    if isinstance(row, Mapping):
+        data = dict(row)
+    else:
+        data = {
+            col: (row[idx] if idx < len(row) else None)
+            for idx, col in enumerate(_PAPER_TRADE_COLUMNS)
+        }
+    return {
+        "trade_id": str(data.get("trade_id") or ""),
+        "candidate_id": str(data.get("candidate_id") or ""),
+        "archetype": str(data.get("archetype") or ""),
+        "direction": str(data.get("direction") or ""),
+        "status": str(data.get("status") or "OPEN"),
+        "entry_time_utc": data.get("entry_time_utc"),
+        "entry_price": float(data["entry_price"]) if data.get("entry_price") is not None else 0.0,
+        "stop_loss": float(data["stop_loss"]) if data.get("stop_loss") is not None else 0.0,
+        "take_profit": float(data["take_profit"]) if data.get("take_profit") is not None else 0.0,
+        "stop_pips": float(data["stop_pips"]) if data.get("stop_pips") is not None else 0.0,
+        "rr_target": float(data["rr_target"]) if data.get("rr_target") is not None else 0.0,
+        "exit_time_utc": data.get("exit_time_utc"),
+        "exit_price": float(data["exit_price"]) if data.get("exit_price") is not None else None,
+        "exit_reason": data.get("exit_reason"),
+        "pnl_pips": float(data["pnl_pips"]) if data.get("pnl_pips") is not None else None,
+        "pnl_usd": float(data["pnl_usd"]) if data.get("pnl_usd") is not None else None,
+        "bar_timestamp_utc": data.get("bar_timestamp_utc"),
+    }
+
+
+def ensure_shadow_schema(db_pool: Any) -> None:
+    """Create paper_trades table & indexes idempotently."""
+    if db_pool is None:
+        return
+    statements = (
+        """
+        CREATE TABLE IF NOT EXISTS paper_trades (
+            trade_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+            candidate_id UUID NOT NULL,
+            archetype TEXT NOT NULL,
+            direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+            status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED')),
+            entry_time_utc TIMESTAMPTZ NOT NULL,
+            entry_price DOUBLE PRECISION NOT NULL,
+            stop_loss DOUBLE PRECISION NOT NULL,
+            take_profit DOUBLE PRECISION NOT NULL,
+            stop_pips DOUBLE PRECISION NOT NULL,
+            rr_target DOUBLE PRECISION NOT NULL,
+            exit_time_utc TIMESTAMPTZ NULL,
+            exit_price DOUBLE PRECISION NULL,
+            exit_reason TEXT NULL CHECK (exit_reason IN ('TP', 'SL', 'FLAT_CUTOFF')),
+            pnl_pips DOUBLE PRECISION NULL,
+            pnl_usd DOUBLE PRECISION NULL,
+            bar_timestamp_utc TIMESTAMPTZ NOT NULL,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (candidate_id, entry_time_utc)
+        )
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_paper_trades_status_entry
+            ON paper_trades (status, entry_time_utc DESC)
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_paper_trades_candidate_status
+            ON paper_trades (candidate_id, status)
+        """,
+    )
+    with db_pool.connection() as conn:
+        for stmt in statements:
+            conn.execute(stmt)
+        try:
+            conn.execute(
+                "ALTER TABLE paper_candidates "
+                "ADD COLUMN IF NOT EXISTS shadow_paused BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        except Exception:
+            logger.debug("Skipping shadow_paused alter on paper_candidates", exc_info=True)
+
+
+class ShadowTracker:
+    """Live forward shadow-tracking engine for promoted Paper-Sim (#6C) strategies."""
+
+    def __init__(
+        self,
+        db_pool: Any,
+        *,
+        settings: Settings | None = None,
+        send_telegram_fn: Callable[..., Any] | None = None,
+        bar_fetcher: Callable[[str, datetime], Sequence[OhlcBar]] | None = None,
+        now_fn: Callable[[], datetime] | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        self.db_pool = db_pool
+        self.settings = settings or get_settings()
+        self.send_telegram_fn = send_telegram_fn
+        self.bar_fetcher = bar_fetcher
+        self.now_fn = now_fn or (lambda: datetime.now(UTC))
+        self.http_client = http_client
+
+        self._bars_5m: deque[OhlcBar] = deque(maxlen=MAX_BUFFER_BARS)
+        self._bars_15m: deque[OhlcBar] = deque(maxlen=MAX_BUFFER_BARS)
+        self._last_processed_ts: dict[str, datetime | None] = {"5m": None, "15m": None}
+        self._last_daily_summary_date: date | None = None
+
+    def _emit_telegram(self, html_text: str) -> None:
+        if self.send_telegram_fn is None:
+            return
+        try:
+            self.send_telegram_fn(html_text, parse_mode="HTML")
+        except TypeError:
+            self.send_telegram_fn(html_text)
+        except Exception:
+            logger.warning("Failed to send shadow tracker Telegram alert", exc_info=True)
+
+    def _fetch_bars(self, timeframe: str, now_utc: datetime) -> list[OhlcBar]:
+        if self.bar_fetcher is not None:
+            raw = list(self.bar_fetcher(timeframe, now_utc))
+        else:
+            raw = fetch_completed_bars(
+                timeframe,
+                settings=self.settings,
+                now_utc=now_utc,
+                http_client=self.http_client,
+            )
+        normalized = [
+            OhlcBar(
+                ts=_ensure_utc(b.ts),
+                open=float(b.open),
+                high=float(b.high),
+                low=float(b.low),
+                close=float(b.close),
+                volume=float(b.volume),
+                timeframe=timeframe,
+            )
+            for b in raw
+        ]
+        normalized.sort(key=lambda b: b.ts)
+        return normalized[-MAX_BUFFER_BARS:]
+
+    def _ingest_bars(self, timeframe: str, bars: Sequence[OhlcBar]) -> list[OhlcBar]:
+        buf = self._bars_5m if timeframe == "5m" else self._bars_15m
+        seen = {b.ts for b in buf}
+        last_ts = self._last_processed_ts.get(timeframe)
+        newly_closed: list[OhlcBar] = []
+        for bar in bars:
+            if bar.ts not in seen:
+                buf.append(bar)
+                seen.add(bar.ts)
+            if last_ts is None or bar.ts > last_ts:
+                newly_closed.append(bar)
+        if newly_closed:
+            self._last_processed_ts[timeframe] = newly_closed[-1].ts
+        return newly_closed
+
+    def _list_active_candidates(self) -> list[dict[str, Any]]:
+        if self.db_pool is None:
+            return []
+        sql = """
+            SELECT candidate_id, task_id, execution_id, qa_id, strategy_name,
+                   timeframe, metrics_json, red_team_notes, status, promoted_at, created_at,
+                   COALESCE(shadow_paused, FALSE) AS shadow_paused
+            FROM paper_candidates
+            WHERE LOWER(status) IN ('promoted', 'active')
+              AND NOT COALESCE(shadow_paused, FALSE)
+            ORDER BY created_at DESC
+        """
+        with self.db_pool.connection() as conn:
+            rows = conn.execute(sql).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows or []:
+            if isinstance(row, Mapping):
+                results.append(dict(row))
+            else:
+                results.append(
+                    {
+                        "candidate_id": str(row[0]),
+                        "task_id": str(row[1]),
+                        "execution_id": str(row[2]) if row[2] else None,
+                        "qa_id": str(row[3]) if row[3] else None,
+                        "strategy_name": str(row[4] or ""),
+                        "timeframe": str(row[5] or "15m"),
+                        "metrics_json": row[6] if isinstance(row[6], Mapping) else {},
+                        "red_team_notes": row[7],
+                        "status": str(row[8] or "promoted"),
+                        "promoted_at": row[9],
+                        "created_at": row[10],
+                        "shadow_paused": bool(row[11]) if len(row) > 11 else False,
+                    }
+                )
+        return results
+
+    def _list_open_trades(self) -> list[dict[str, Any]]:
+        if self.db_pool is None:
+            return []
+        sql = f"""
+            SELECT {", ".join(_PAPER_TRADE_COLUMNS)}
+            FROM paper_trades
+            WHERE status = 'OPEN'
+            ORDER BY entry_time_utc ASC
+        """
+        with self.db_pool.connection() as conn:
+            rows = conn.execute(sql).fetchall()
+        trades: list[dict[str, Any]] = []
+        for row in rows or []:
+            t = _row_to_trade(row)
+            if t is not None:
+                trades.append(t)
+        return trades
+
+    def _list_closed_trades(self, limit: int = 200) -> list[dict[str, Any]]:
+        if self.db_pool is None:
+            return []
+        sql = f"""
+            SELECT {", ".join(_PAPER_TRADE_COLUMNS)}
+            FROM paper_trades
+            WHERE status = 'CLOSED'
+            ORDER BY exit_time_utc DESC
+            LIMIT %s
+        """
+        with self.db_pool.connection() as conn:
+            rows = conn.execute(sql, (max(1, int(limit)),)).fetchall()
+        trades: list[dict[str, Any]] = []
+        for row in rows or []:
+            t = _row_to_trade(row)
+            if t is not None:
+                trades.append(t)
+        return trades
+
+    def _close_trade(
+        self,
+        trade: Mapping[str, Any],
+        *,
+        exit_time_utc: datetime,
+        exit_price: float,
+        exit_reason: str,
+    ) -> dict[str, Any] | None:
+        entry_price = float(trade["entry_price"])
+        stop_pips = float(trade["stop_pips"])
+        direction = str(trade["direction"]).upper()
+        if direction == "LONG":
+            pnl_pips = round(price_to_pips(exit_price - entry_price), 2)
+        else:
+            pnl_pips = round(price_to_pips(entry_price - exit_price), 2)
+        pnl_usd = compute_shadow_pnl_usd(pnl_pips, stop_pips)
+
+        sql = f"""
+            UPDATE paper_trades
+            SET status = 'CLOSED',
+                exit_time_utc = %s,
+                exit_price = %s,
+                exit_reason = %s,
+                pnl_pips = %s,
+                pnl_usd = %s
+            WHERE trade_id = %s
+              AND status = 'OPEN'
+            RETURNING {", ".join(_PAPER_TRADE_COLUMNS)}
+        """
+        with self.db_pool.connection() as conn:
+            row = conn.execute(
+                sql,
+                (
+                    _ensure_utc(exit_time_utc),
+                    round(exit_price, 2),
+                    exit_reason,
+                    pnl_pips,
+                    pnl_usd,
+                    trade["trade_id"],
+                ),
+            ).fetchone()
+        return _row_to_trade(row)
+
+    def _open_trade(
+        self,
+        *,
+        candidate_id: str,
+        archetype: str,
+        direction: str,
+        bar: OhlcBar,
+        stop_pips: float,
+        rr_target: float,
+    ) -> dict[str, Any] | None:
+        raw_price = float(bar.close)
+        cost_delta = pips_to_price(SHADOW_TOTAL_COST_PIPS)
+        stop_delta = pips_to_price(stop_pips)
+        tp_delta = pips_to_price(stop_pips * rr_target)
+
+        if direction == "LONG":
+            entry_price = round(raw_price + cost_delta, 2)
+            stop_loss = round(raw_price - stop_delta, 2)
+            take_profit = round(raw_price + tp_delta, 2)
+        else:
+            entry_price = round(raw_price - cost_delta, 2)
+            stop_loss = round(raw_price + stop_delta, 2)
+            take_profit = round(raw_price - tp_delta, 2)
+
+        bar_ts = _ensure_utc(bar.ts)
+        trade_id = str(uuid4())
+        sql = f"""
+            INSERT INTO paper_trades (
+                trade_id, candidate_id, archetype, direction, status,
+                entry_time_utc, entry_price, stop_loss, take_profit,
+                stop_pips, rr_target, bar_timestamp_utc
+            )
+            VALUES (%s, %s, %s, %s, 'OPEN', %s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (candidate_id, entry_time_utc) DO NOTHING
+            RETURNING {", ".join(_PAPER_TRADE_COLUMNS)}
+        """
+        with self.db_pool.connection() as conn:
+            row = conn.execute(
+                sql,
+                (
+                    trade_id,
+                    candidate_id,
+                    archetype,
+                    direction,
+                    bar_ts,
+                    entry_price,
+                    stop_loss,
+                    take_profit,
+                    round(stop_pips, 2),
+                    round(rr_target, 2),
+                    bar_ts,
+                ),
+            ).fetchone()
+        return _row_to_trade(row)
+
+    def _evaluate_open_trade_against_bar(
+        self,
+        trade: Mapping[str, Any],
+        bar: OhlcBar,
+    ) -> dict[str, Any] | None:
+        bar_ts = _ensure_utc(bar.ts)
+        entry_ts = _ensure_utc(trade["entry_time_utc"])
+        if bar_ts <= entry_ts:
+            return None
+
+        direction = str(trade["direction"]).upper()
+        sl = float(trade["stop_loss"])
+        tp = float(trade["take_profit"])
+
+        # Always check SL before TP on ambiguous bars
+        if direction == "LONG":
+            if bar.low <= sl:
+                return self._close_trade(
+                    trade, exit_time_utc=bar_ts, exit_price=sl, exit_reason="SL"
+                )
+            if bar.high >= tp:
+                return self._close_trade(
+                    trade, exit_time_utc=bar_ts, exit_price=tp, exit_reason="TP"
+                )
+        else:
+            if bar.high >= sl:
+                return self._close_trade(
+                    trade, exit_time_utc=bar_ts, exit_price=sl, exit_reason="SL"
+                )
+            if bar.low <= tp:
+                return self._close_trade(
+                    trade, exit_time_utc=bar_ts, exit_price=tp, exit_reason="TP"
+                )
+
+        if is_flat_cutoff_utc(bar_ts) or bar_ts.date() > entry_ts.date():
+            return self._close_trade(
+                trade,
+                exit_time_utc=bar_ts,
+                exit_price=float(bar.close),
+                exit_reason="FLAT_CUTOFF",
+            )
+        return None
+
+    def _process_closed_bar(
+        self,
+        bar: OhlcBar,
+        candidates: Sequence[Mapping[str, Any]],
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        from bot.telegram_cards import format_shadow_trade_alert
+
+        opened: list[dict[str, Any]] = []
+        closed: list[dict[str, Any]] = []
+
+        cand_tf_map: dict[str, str] = {}
+        for cand in candidates:
+            _, tf, _ = resolve_candidate_config(cand)
+            cand_tf_map[str(cand["candidate_id"])] = tf
+
+        # 1. Update OPEN trades first
+        open_trades = self._list_open_trades()
+        open_candidate_ids: set[str] = set()
+        for trade in open_trades:
+            cid = str(trade["candidate_id"])
+            trade_tf = cand_tf_map.get(cid, bar.timeframe)
+            if trade_tf == bar.timeframe:
+                closed_trade = self._evaluate_open_trade_against_bar(trade, bar)
+                if closed_trade is not None:
+                    closed.append(closed_trade)
+                    self._emit_telegram(format_shadow_trade_alert(closed_trade, event="CLOSED"))
+                    continue
+            open_candidate_ids.add(cid)
+
+        # 2. Evaluate ACTIVE candidates for new entries on this bar's timeframe
+        bars_5m_list = list(self._bars_5m)
+        bars_15m_list = list(self._bars_15m)
+        for cand in candidates:
+            cid = str(cand["candidate_id"])
+            if cid in open_candidate_ids:
+                continue
+            _, cand_tf, _ = resolve_candidate_config(cand)
+            if cand_tf != bar.timeframe:
+                continue
+            signal = evaluate_candidate_signal(cand, bars_5m_list, bars_15m_list, bar)
+            if signal is None:
+                continue
+            new_trade = self._open_trade(
+                candidate_id=cid,
+                archetype=str(signal["archetype"]),
+                direction=str(signal["direction"]),
+                bar=bar,
+                stop_pips=float(signal["stop_pips"]),
+                rr_target=float(signal["rr_target"]),
+            )
+            if new_trade is not None:
+                opened.append(new_trade)
+                open_candidate_ids.add(cid)
+                self._emit_telegram(format_shadow_trade_alert(new_trade, event="OPENED"))
+
+        return opened, closed
+
+    def maybe_send_daily_summary(
+        self,
+        now_utc: datetime,
+        *,
+        force: bool = False,
+    ) -> bool:
+        """Emit 20:50 UTC daily shadow summary card once per UTC day."""
+        utc_dt = _ensure_utc(now_utc)
+        if not force:
+            minute_of_day = utc_dt.hour * 60 + utc_dt.minute
+            if minute_of_day < (DAILY_SUMMARY_HOUR_UTC * 60 + DAILY_SUMMARY_MINUTE_UTC):
+                return False
+        if self._last_daily_summary_date == utc_dt.date() and not force:
+            return False
+
+        from bot.telegram_cards import format_shadow_daily_summary_card
+
+        status_data = self.get_shadow_status()
+        card = format_shadow_daily_summary_card(status_data, utc_date=utc_dt.date().isoformat())
+        self._emit_telegram(card)
+        self._last_daily_summary_date = utc_dt.date()
+        return True
+
+    def tick(self, *, now_utc: datetime | None = None, force: bool = False) -> dict[str, Any]:
+        """Run one shadow-tracker tick: fetch completed bars, update positions, evaluate entries."""
+        utc_now = _ensure_utc(now_utc or self.now_fn())
+        if not force and is_market_closed_utc(utc_now):
+            return {
+                "skipped": True,
+                "reason": "market_closed",
+                "utc_now": utc_now.isoformat(),
+                "opened": [],
+                "closed": [],
+                "daily_summary_sent": False,
+            }
+
+        ensure_shadow_schema(self.db_pool)
+
+        bars_5m = self._fetch_bars("5m", utc_now)
+        bars_15m = self._fetch_bars("15m", utc_now)
+        new_5m = self._ingest_bars("5m", bars_5m)
+        new_15m = self._ingest_bars("15m", bars_15m)
+
+        candidates = self._list_active_candidates()
+        opened_all: list[dict[str, Any]] = []
+        closed_all: list[dict[str, Any]] = []
+
+        # Process newly closed bars in chronological order
+        combined = sorted(
+            [*new_5m, *new_15m],
+            key=lambda b: (b.ts, 0 if b.timeframe == "5m" else 1),
+        )
+        for bar in combined:
+            opened, closed = self._process_closed_bar(bar, candidates)
+            opened_all.extend(opened)
+            closed_all.extend(closed)
+
+        summary_sent = self.maybe_send_daily_summary(utc_now, force=False)
+        return {
+            "skipped": False,
+            "utc_now": utc_now.isoformat(),
+            "new_bars_5m": len(new_5m),
+            "new_bars_15m": len(new_15m),
+            "opened": opened_all,
+            "closed": closed_all,
+            "daily_summary_sent": summary_sent,
+        }
+
+    def pause_candidate(self, id_prefix: str) -> dict[str, Any] | None:
+        """Pause live shadow tracking for a candidate matching candidate_id or task_id prefix."""
+        return self._set_candidate_paused(id_prefix, paused=True)
+
+    def resume_candidate(self, id_prefix: str) -> dict[str, Any] | None:
+        """Resume live shadow tracking for a paused candidate."""
+        return self._set_candidate_paused(id_prefix, paused=False)
+
+    def _set_candidate_paused(self, id_prefix: str, *, paused: bool) -> dict[str, Any] | None:
+        prefix = (id_prefix or "").strip().lower()
+        if not prefix or self.db_pool is None:
+            return None
+        sql = """
+            UPDATE paper_candidates
+            SET shadow_paused = %s
+            WHERE (
+                candidate_id::text = %s OR candidate_id::text LIKE %s
+                OR task_id::text = %s OR task_id::text LIKE %s
+            )
+              AND LOWER(status) IN ('promoted', 'active')
+            RETURNING candidate_id, task_id, strategy_name, timeframe, status, shadow_paused
+        """
+        like_pat = f"{prefix}%"
+        with self.db_pool.connection() as conn:
+            row = conn.execute(sql, (paused, prefix, like_pat, prefix, like_pat)).fetchone()
+        if row is None:
+            return None
+        if isinstance(row, Mapping):
+            return dict(row)
+        return {
+            "candidate_id": str(row[0]),
+            "task_id": str(row[1]),
+            "strategy_name": str(row[2] or ""),
+            "timeframe": str(row[3] or "15m"),
+            "status": str(row[4] or "promoted"),
+            "shadow_paused": bool(row[5]),
+        }
+
+    def get_shadow_status(self) -> dict[str, Any]:
+        """Return active #6C bench, open positions, and closed shadow performance stats."""
+        active_candidates = self._list_active_candidates()
+        open_trades = self._list_open_trades()
+        closed_trades = self._list_closed_trades(limit=500)
+
+        wins = sum(1 for t in closed_trades if (t.get("pnl_usd") or 0.0) > 0)
+        total_closed = len(closed_trades)
+        win_rate = round((wins / total_closed) * 100.0, 1) if total_closed else 0.0
+        gross_profit = sum(
+            float(t["pnl_usd"]) for t in closed_trades if (t.get("pnl_usd") or 0.0) > 0
+        )
+        gross_loss = abs(
+            sum(float(t["pnl_usd"]) for t in closed_trades if (t.get("pnl_usd") or 0.0) < 0)
+        )
+        profit_factor = round(gross_profit / gross_loss, 2) if gross_loss > 0 else (
+            99.99 if gross_profit > 0 else 0.0
+        )
+        net_pnl_usd = round(sum(float(t.get("pnl_usd") or 0.0) for t in closed_trades), 2)
+        net_pnl_pips = round(sum(float(t.get("pnl_pips") or 0.0) for t in closed_trades), 2)
+
+        return {
+            "active_candidates": active_candidates,
+            "open_trades": open_trades,
+            "closed_trades": closed_trades,
+            "stats": {
+                "closed_count": total_closed,
+                "wins": wins,
+                "losses": total_closed - wins,
+                "win_rate_pct": win_rate,
+                "profit_factor": profit_factor,
+                "net_pnl_usd": net_pnl_usd,
+                "net_pnl_pips": net_pnl_pips,
+            },
+        }

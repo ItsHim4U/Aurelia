@@ -319,6 +319,7 @@ class Settings(BaseSettings):
     telegram_enabled: bool = False
     ist_timezone: str = "Asia/Kolkata"
     luna_max_history_turns: int = Field(default=8, ge=1)
+    twelvedata_api_key: str = ""
 
 
 _ROSTER_PROFILES: dict[RosterProfile, dict[str, SeatSpec]] = {
