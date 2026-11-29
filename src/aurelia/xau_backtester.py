@@ -11,8 +11,9 @@ import json
 import logging
 import math
 import random
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -69,6 +70,17 @@ STRATEGY_ARCHETYPES: dict[str, dict[str, Any]] = {
         "base_win_rate": 0.48,
         "volatility_mult": 1.15,
         "sl_distance_points": 950.0,
+        "requires_po3_filters": False,
+    },
+    "three_candle_breakout": {
+        "session_window": "08:00-17:00 UTC",
+        "flat_cutoff": "20:45 UTC",
+        "default_rr": 2.3,
+        "min_rr": 2.0,
+        "signal_prob_mult": 0.9,
+        "base_win_rate": 0.44,
+        "volatility_mult": 1.1,
+        "sl_distance_points": 800.0,
         "requires_po3_filters": False,
     },
 }
@@ -130,6 +142,7 @@ class BacktestMetrics:
     archetype: str = DEFAULT_ARCHETYPE
     session_window: str = "00:00-06:00 UTC"
     slippage_sensitivity: dict[str, Any] = field(default_factory=dict)
+    secondary_rr_comparison: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +444,814 @@ def _simulate_single_run(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _OhlcBar:
+    """Internal OHLC bar for 5m and 15m deterministic simulations."""
+
+    ts: datetime
+    open: float
+    high: float
+    low: float
+    close: float
+    spread: float = DEFAULT_SPREAD_POINTS
+
+
+def _parse_bar_ts(raw_ts: Any) -> datetime:
+    if isinstance(raw_ts, datetime):
+        return raw_ts.astimezone(UTC) if raw_ts.tzinfo else raw_ts.replace(tzinfo=UTC)
+    parsed = datetime.fromisoformat(str(raw_ts))
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _parse_custom_5m_bars(
+    raw_bars: Sequence[Mapping[str, Any]],
+    default_spread: float,
+) -> list[_OhlcBar]:
+    bars: list[_OhlcBar] = []
+    for item in raw_bars:
+        bars.append(
+            _OhlcBar(
+                ts=_parse_bar_ts(item["ts"]),
+                open=float(item["open"]),
+                high=float(item["high"]),
+                low=float(item["low"]),
+                close=float(item["close"]),
+                spread=float(item.get("spread", default_spread)),
+            )
+        )
+    return bars
+
+
+def _generate_six_month_5m_bars(
+    *,
+    seed: int,
+    spread_points: float,
+    base_price: float = 3500.0,
+    trading_days: int = 130,
+) -> list[_OhlcBar]:
+    """Generate ~6 months of deterministic seeded 5m XAU/USD OHLC bars."""
+    rng = random.Random(seed)
+    bars: list[_OhlcBar] = []
+    price = base_price
+    cur_date = datetime(2025, 7, 1, 0, 0, tzinfo=UTC)
+    days_generated = 0
+
+    while days_generated < trading_days:
+        if cur_date.weekday() >= 5:
+            cur_date += timedelta(days=1)
+            continue
+
+        day_bar = 0
+        asian_hi = price + 2.0
+        asian_lo = price - 2.0
+        post_breakout_drift = 0.0
+        drift_bars_left = 0
+
+        while day_bar < 288:
+            ts = cur_date + timedelta(minutes=5 * day_bar)
+            minute_of_day = ts.hour * 60 + ts.minute
+            in_london_ny = 8 * 60 <= minute_of_day < 17 * 60
+            bar_spread = abs(rng.gauss(spread_points, spread_points * 0.3))
+
+            # Inject occasional clean 3-candle impulse/pause motifs during 08:00-17:00 UTC
+            if (
+                in_london_ny
+                and day_bar <= 283
+                and drift_bars_left == 0
+                and rng.random() < 0.045
+            ):
+                # Anchor near Asian high/low so HTF context is naturally tested
+                direction = 1.0 if rng.random() >= 0.5 else -1.0
+                anchor = asian_hi if direction > 0 else asian_lo
+                if abs(price - anchor) <= 8.0:
+                    price = round(anchor - direction * rng.uniform(0.1, 0.4), 2)
+                unit = rng.uniform(0.60, 0.95)
+                for step in range(2):
+                    o = round(price, 2)
+                    body = direction * unit * rng.uniform(0.85, 1.05)
+                    c = round(o + body, 2)
+                    wick_a = unit * rng.uniform(0.02, 0.08)
+                    wick_b = unit * rng.uniform(0.02, 0.08)
+                    h = round(max(o, c) + wick_a, 2)
+                    lo = round(min(o, c) - wick_b, 2)
+                    bars.append(
+                        _OhlcBar(
+                            ts=cur_date + timedelta(minutes=5 * (day_bar + step)),
+                            open=o,
+                            high=h,
+                            low=lo,
+                            close=c,
+                            spread=bar_spread,
+                        )
+                    )
+                    price = c
+
+                # Candle 3: opposite-color pause candle with body strictly inside Candle 2 body
+                c2 = bars[-1]
+                c2_low_body = min(c2.open, c2.close)
+                c2_high_body = max(c2.open, c2.close)
+                c2_body = max(0.2, c2_high_body - c2_low_body)
+                p_low = round(c2_low_body + c2_body * rng.uniform(0.18, 0.35), 2)
+                p_high = round(c2_high_body - c2_body * rng.uniform(0.18, 0.35), 2)
+                if p_high <= p_low:
+                    p_low = round(c2_low_body + c2_body * 0.2, 2)
+                    p_high = round(c2_high_body - c2_body * 0.2, 2)
+                p_open, p_close = (p_high, p_low) if direction > 0 else (p_low, p_high)
+                p_high_wick = round(max(p_open, p_close) + unit * rng.uniform(0.02, 0.06), 2)
+                p_low_wick = round(min(p_open, p_close) - unit * rng.uniform(0.02, 0.06), 2)
+                bars.append(
+                    _OhlcBar(
+                        ts=cur_date + timedelta(minutes=5 * (day_bar + 2)),
+                        open=p_open,
+                        high=p_high_wick,
+                        low=p_low_wick,
+                        close=p_close,
+                        spread=bar_spread,
+                    )
+                )
+                price = p_close
+
+                # Bar +3: breakout bar biased toward continuation
+                o3 = round(price, 2)
+                move3 = direction * unit * rng.uniform(0.9, 1.5)
+                if rng.random() < 0.20:
+                    move3 = -move3
+                c3 = round(o3 + move3, 2)
+                h3 = round(max(o3, c3) + unit * rng.uniform(0.15, 0.45), 2)
+                l3 = round(min(o3, c3) - unit * rng.uniform(0.15, 0.45), 2)
+                bars.append(
+                    _OhlcBar(
+                        ts=cur_date + timedelta(minutes=5 * (day_bar + 3)),
+                        open=o3,
+                        high=h3,
+                        low=l3,
+                        close=c3,
+                        spread=bar_spread,
+                    )
+                )
+                price = c3
+                # Post-breakout follow-through or reversal regime
+                follow = 1.0 if rng.random() < 0.46 else -1.0
+                post_breakout_drift = direction * follow * rng.uniform(0.45, 0.75)
+                drift_bars_left = 10
+                day_bar += 4
+                continue
+
+            # Standard 5m bar with mild mean-reversion around base_price
+            drift = (base_price - price) * 0.002
+            if drift_bars_left > 0:
+                drift += post_breakout_drift
+                drift_bars_left -= 1
+            delta = drift + rng.gauss(0.0, 0.85)
+            o = round(price, 2)
+            c = round(max(2500.0, o + delta), 2)
+            h = round(max(o, c) + abs(rng.gauss(0.32, 0.22)), 2)
+            lo = round(min(o, c) - abs(rng.gauss(0.32, 0.22)), 2)
+            bars.append(_OhlcBar(ts=ts, open=o, high=h, low=lo, close=c, spread=bar_spread))
+            if ts.hour < 7:
+                asian_hi = h if day_bar == 0 else max(asian_hi, h)
+                asian_lo = lo if day_bar == 0 else min(asian_lo, lo)
+            price = c
+            day_bar += 1
+
+        cur_date += timedelta(days=1)
+        days_generated += 1
+
+    return bars
+
+
+def _aggregate_15m_bars(bars_5m: Sequence[_OhlcBar]) -> tuple[list[_OhlcBar], list[int]]:
+    """Aggregate 5m OHLC bars into 15m bars and map each 5m index to its 15m index."""
+    bars_15m: list[_OhlcBar] = []
+    map_5_to_15: list[int] = []
+    cur_bucket: datetime | None = None
+    cur_open = cur_high = cur_low = cur_close = cur_spread = 0.0
+
+    for bar in bars_5m:
+        bucket = bar.ts.replace(minute=(bar.ts.minute // 15) * 15, second=0, microsecond=0)
+        if cur_bucket is None or bucket != cur_bucket:
+            if cur_bucket is not None:
+                bars_15m.append(
+                    _OhlcBar(
+                        ts=cur_bucket,
+                        open=cur_open,
+                        high=cur_high,
+                        low=cur_low,
+                        close=cur_close,
+                        spread=cur_spread,
+                    )
+                )
+            cur_bucket = bucket
+            cur_open = bar.open
+            cur_high = bar.high
+            cur_low = bar.low
+            cur_close = bar.close
+            cur_spread = bar.spread
+        else:
+            cur_high = max(cur_high, bar.high)
+            cur_low = min(cur_low, bar.low)
+            cur_close = bar.close
+            cur_spread = bar.spread
+        map_5_to_15.append(len(bars_15m))
+
+    if cur_bucket is not None:
+        bars_15m.append(
+            _OhlcBar(
+                ts=cur_bucket,
+                open=cur_open,
+                high=cur_high,
+                low=cur_low,
+                close=cur_close,
+                spread=cur_spread,
+            )
+        )
+    return bars_15m, map_5_to_15
+
+
+def _compute_atr(bars: Sequence[_OhlcBar], period: int = 14) -> list[float]:
+    """Compute Wilder's ATR(period) for a sequence of OHLC bars."""
+    if not bars:
+        return []
+    trs: list[float] = []
+    atrs: list[float] = []
+    for idx, bar in enumerate(bars):
+        if idx == 0:
+            tr = bar.high - bar.low
+        else:
+            prev_close = bars[idx - 1].close
+            tr = max(
+                bar.high - bar.low,
+                abs(bar.high - prev_close),
+                abs(bar.low - prev_close),
+            )
+        trs.append(tr)
+        if idx < period:
+            atrs.append(sum(trs) / len(trs))
+        else:
+            atrs.append(((atrs[-1] * (period - 1)) + tr) / period)
+    return atrs
+
+
+def _build_htf_levels_per_15m(bars_15m: Sequence[_OhlcBar]) -> list[list[float]]:
+    """Compute PDH/PDL, Asian 00:00-07:00 UTC High/Low, and unmitigated 15m 5-bar swing pivots."""
+    levels_per_bar: list[list[float]] = []
+    prev_day_date = None
+    prev_day_high: float | None = None
+    prev_day_low: float | None = None
+    cur_day_date = None
+    cur_day_high = -math.inf
+    cur_day_low = math.inf
+
+    asian_high: float | None = None
+    asian_low: float | None = None
+    unmitigated_highs: list[float] = []
+    unmitigated_lows: list[float] = []
+
+    for idx, bar in enumerate(bars_15m):
+        bar_date = bar.ts.date()
+        if cur_day_date is None:
+            cur_day_date = bar_date
+        elif bar_date != cur_day_date:
+            prev_day_date = cur_day_date
+            prev_day_high = cur_day_high
+            prev_day_low = cur_day_low
+            cur_day_date = bar_date
+            cur_day_high = -math.inf
+            cur_day_low = math.inf
+            asian_high = None
+            asian_low = None
+
+        cur_day_high = max(cur_day_high, bar.high)
+        cur_day_low = min(cur_day_low, bar.low)
+
+        if bar.ts.hour < 7:
+            asian_high = bar.high if asian_high is None else max(asian_high, bar.high)
+            asian_low = bar.low if asian_low is None else min(asian_low, bar.low)
+
+        # Confirm 5-bar centered swing pivot at k = idx - 2 (zero lookahead)
+        if idx >= 4:
+            k = idx - 2
+            window = bars_15m[k - 2 : k + 3]
+            pivot = bars_15m[k]
+            if pivot.high >= max(b.high for b in window):
+                unmitigated_highs.append(pivot.high)
+            if pivot.low <= min(b.low for b in window):
+                unmitigated_lows.append(pivot.low)
+
+        active: list[float] = []
+        if prev_day_date is not None and prev_day_high is not None and prev_day_low is not None:
+            active.extend((prev_day_high, prev_day_low))
+        if bar.ts.hour >= 7 and asian_high is not None and asian_low is not None:
+            active.extend((asian_high, asian_low))
+        active.extend(unmitigated_highs)
+        active.extend(unmitigated_lows)
+        levels_per_bar.append(active)
+
+        # Mitigate swing pivots cleanly closed through after evaluating current bar
+        unmitigated_highs = [lvl for lvl in unmitigated_highs if bar.close <= lvl]
+        unmitigated_lows = [lvl for lvl in unmitigated_lows if bar.close >= lvl]
+
+    return levels_per_bar
+
+
+def _detect_three_candle_signal(c1: _OhlcBar, c2: _OhlcBar, c3: _OhlcBar) -> str | None:
+    """Detect 5m 3-candle impulse/pause setup inside 08:00-17:00 UTC."""
+    minute_of_day = c3.ts.hour * 60 + c3.ts.minute
+    if not (8 * 60 <= minute_of_day < 17 * 60):
+        return None
+    r1 = c1.high - c1.low
+    r2 = c2.high - c2.low
+    r3 = c3.high - c3.low
+    if r1 <= 0 or r2 <= 0 or r3 <= 0:
+        return None
+
+    ratio1 = abs(c1.close - c1.open) / r1
+    ratio2 = abs(c2.close - c2.open) / r2
+    if ratio1 < 0.75 or ratio2 < 0.75:
+        return None
+
+    c2_body_lo = min(c2.open, c2.close)
+    c2_body_hi = max(c2.open, c2.close)
+    c3_body_lo = min(c3.open, c3.close)
+    c3_body_hi = max(c3.open, c3.close)
+    inside_c2 = c3_body_lo >= c2_body_lo and c3_body_hi <= c2_body_hi
+    if not inside_c2:
+        return None
+
+    if c1.close > c1.open and c2.close > c2.open and c3.close < c3.open:
+        return "LONG"
+    if c1.close < c1.open and c2.close < c2.open and c3.close > c3.open:
+        return "SHORT"
+    return None
+
+
+def _has_htf_context_confluence(
+    *,
+    cluster_low: float,
+    cluster_high: float,
+    htf_levels: Sequence[float],
+    atr_15m: float,
+) -> bool:
+    """Return True if price tags or sweeps within 0.35 * ATR_15m(14) of an active HTF level."""
+    if atr_15m <= 0 or not htf_levels:
+        return False
+    tol = 0.35 * atr_15m
+    lo_bound = cluster_low - tol
+    hi_bound = cluster_high + tol
+    return any(lo_bound <= lvl <= hi_bound for lvl in htf_levels)
+
+
+def _simulate_three_candle_single_run(
+    *,
+    bars_5m: Sequence[_OhlcBar],
+    bars_15m: Sequence[_OhlcBar],
+    map_5_to_15: Sequence[int],
+    atr_5m: Sequence[float],
+    atr_15m: Sequence[float],
+    htf_levels_per_15m: Sequence[Sequence[float]],
+    seed: int,
+    rr_target: float,
+    spread_points: float,
+    slippage_points: float,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    max_trades: int | None,
+    session_window: str | None,
+) -> BacktestMetrics:
+    """Simulate 5m three_candle_breakout across 5m+15m bars for a fixed R:R and slippage."""
+    resolved_session = session_window or str(
+        STRATEGY_ARCHETYPES["three_candle_breakout"]["session_window"]
+    )
+    max_risk_usd = account_equity * (risk_pct / 100.0)
+    point_size_usd = 0.01
+    point_value_per_lot = 1.0
+    total_cost_points = spread_points + slippage_points
+
+    trades: list[TradeRecord] = []
+    trade_log: list[dict[str, Any]] = []
+    net_rr_samples: list[float] = []
+    peak_equity = account_equity
+    current_equity = account_equity
+    max_drawdown_usd = 0.0
+    total_signals = 0
+    spread_rejected = 0
+    executed_count = 0
+
+    open_pos: dict[str, Any] | None = None
+    pending: dict[str, Any] | None = None
+
+    def _record_close(
+        *,
+        pos: dict[str, Any],
+        bar_idx: int,
+        bar: _OhlcBar,
+        raw_pnl_points: float,
+        exit_reason: str,
+    ) -> None:
+        nonlocal current_equity, peak_equity, max_drawdown_usd, executed_count
+        pnl_points = raw_pnl_points - total_cost_points
+        outcome = "WIN" if pnl_points > 0 else "LOSS"
+        lot_size = float(pos["lot_size"])
+        pnl_usd = round(pnl_points * lot_size * point_value_per_lot, 2)
+        current_equity += pnl_usd
+        peak_equity = max(peak_equity, current_equity)
+        max_drawdown_usd = max(max_drawdown_usd, peak_equity - current_equity)
+
+        sl_pts = float(pos["sl_distance_points"])
+        tp_pts = sl_pts * rr_target
+        eff_sl = sl_pts + total_cost_points
+        eff_tp = tp_pts - total_cost_points
+        if eff_sl > 0:
+            net_rr_samples.append(eff_tp / eff_sl)
+
+        rec = TradeRecord(
+            trade_id=len(trades) + 1,
+            bar_index=bar_idx,
+            direction=str(pos["direction"]),
+            entry_price=round(float(pos["entry_price"]), 2),
+            stop_loss=round(float(pos["stop_loss"]), 2),
+            take_profit=round(float(pos["take_profit"]), 2),
+            bar_spread=round(bar.spread, 2),
+            outcome=outcome,
+            pnl_points=round(pnl_points, 4),
+            lot_size=lot_size,
+            pnl_usd=pnl_usd,
+        )
+        trades.append(rec)
+        trade_log.append(
+            {
+                "trade_id": rec.trade_id,
+                "bar_index": rec.bar_index,
+                "timestamp": bar.ts.isoformat(),
+                "direction": rec.direction,
+                "entry_price": rec.entry_price,
+                "stop_loss": rec.stop_loss,
+                "take_profit": rec.take_profit,
+                "bar_spread": rec.bar_spread,
+                "outcome": rec.outcome,
+                "exit_reason": exit_reason,
+                "pnl_points": rec.pnl_points,
+                "lot_size": rec.lot_size,
+                "pnl_usd": rec.pnl_usd,
+            }
+        )
+        executed_count += 1
+
+    for i in range(2, len(bars_5m)):
+        if max_trades is not None and executed_count >= max_trades:
+            break
+        bar = bars_5m[i]
+        minute_of_day = bar.ts.hour * 60 + bar.ts.minute
+
+        if open_pos is not None:
+            is_flat_cutoff = minute_of_day >= (20 * 60 + 45) or bar.ts.date() > open_pos["date"]
+            direction = open_pos["direction"]
+            sl = float(open_pos["stop_loss"])
+            tp = float(open_pos["take_profit"])
+            sl_pts = float(open_pos["sl_distance_points"])
+            tp_pts = sl_pts * rr_target
+
+            if is_flat_cutoff:
+                raw_pts = (
+                    (bar.close - float(open_pos["entry_price"])) / point_size_usd
+                    if direction == "LONG"
+                    else (float(open_pos["entry_price"]) - bar.close) / point_size_usd
+                )
+                _record_close(
+                    pos=open_pos,
+                    bar_idx=i,
+                    bar=bar,
+                    raw_pnl_points=raw_pts,
+                    exit_reason="FLAT_CUTOFF_2045",
+                )
+                open_pos = None
+            elif direction == "LONG":
+                if bar.low <= sl:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=-sl_pts,
+                        exit_reason="SL",
+                    )
+                    open_pos = None
+                elif bar.high >= tp:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=tp_pts,
+                        exit_reason="TP",
+                    )
+                    open_pos = None
+            else:
+                if bar.high >= sl:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=-sl_pts,
+                        exit_reason="SL",
+                    )
+                    open_pos = None
+                elif bar.low <= tp:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=tp_pts,
+                        exit_reason="TP",
+                    )
+                    open_pos = None
+            continue
+
+        if pending is not None:
+            if i > int(pending["expires_at"]) or minute_of_day >= (20 * 60 + 45):
+                pending = None
+            else:
+                direction = str(pending["direction"])
+                trigger = float(pending["trigger_price"])
+                triggered = (
+                    bar.high > trigger if direction == "LONG" else bar.low < trigger
+                )
+                if triggered:
+                    sl = float(pending["stop_loss"])
+                    stop_distance = abs(trigger - sl)
+                    sl_pts = stop_distance / point_size_usd
+                    tp_offset = stop_distance * rr_target
+                    tp = trigger + tp_offset if direction == "LONG" else trigger - tp_offset
+                    raw_lot = max_risk_usd / (sl_pts * point_value_per_lot) if sl_pts > 0 else 0.01
+                    lot_size = max(0.01, math.floor(raw_lot * 100) / 100.0)
+                    open_pos = {
+                        "direction": direction,
+                        "entry_price": trigger,
+                        "stop_loss": sl,
+                        "take_profit": tp,
+                        "sl_distance_points": sl_pts,
+                        "lot_size": lot_size,
+                        "date": bar.ts.date(),
+                    }
+                    pending = None
+                    # Check immediate same-bar SL/TP
+                    if direction == "LONG" and bar.low <= sl:
+                        _record_close(
+                            pos=open_pos,
+                            bar_idx=i,
+                            bar=bar,
+                            raw_pnl_points=-sl_pts,
+                            exit_reason="SL",
+                        )
+                        open_pos = None
+                    elif direction == "SHORT" and bar.high >= sl:
+                        _record_close(
+                            pos=open_pos,
+                            bar_idx=i,
+                            bar=bar,
+                            raw_pnl_points=-sl_pts,
+                            exit_reason="SL",
+                        )
+                        open_pos = None
+                continue
+
+        direction = _detect_three_candle_signal(bars_5m[i - 2], bars_5m[i - 1], bar)
+        if direction is None:
+            continue
+
+        cluster_high = max(bars_5m[i - 2].high, bars_5m[i - 1].high, bar.high)
+        cluster_low = min(bars_5m[i - 2].low, bars_5m[i - 1].low, bar.low)
+        stop_distance = cluster_high - cluster_low
+        cur_atr_5m = atr_5m[i]
+        if cur_atr_5m <= 0 or stop_distance < 0.3 * cur_atr_5m or stop_distance > 1.5 * cur_atr_5m:
+            continue
+
+        idx_15m = map_5_to_15[i]
+        if not _has_htf_context_confluence(
+            cluster_low=cluster_low,
+            cluster_high=cluster_high,
+            htf_levels=htf_levels_per_15m[idx_15m],
+            atr_15m=atr_15m[idx_15m],
+        ):
+            continue
+
+        total_signals += 1
+        if bar.spread > max_spread_points:
+            spread_rejected += 1
+            rec = TradeRecord(
+                trade_id=len(trades) + 1,
+                bar_index=i,
+                direction="NONE",
+                entry_price=round(bar.close, 2),
+                stop_loss=0.0,
+                take_profit=0.0,
+                bar_spread=round(bar.spread, 2),
+                outcome="SPREAD_REJECTED",
+                pnl_points=0.0,
+                lot_size=0.0,
+                pnl_usd=0.0,
+            )
+            trades.append(rec)
+            trade_log.append(
+                {
+                    "trade_id": rec.trade_id,
+                    "bar_index": rec.bar_index,
+                    "timestamp": bar.ts.isoformat(),
+                    "direction": rec.direction,
+                    "entry_price": rec.entry_price,
+                    "stop_loss": rec.stop_loss,
+                    "take_profit": rec.take_profit,
+                    "bar_spread": rec.bar_spread,
+                    "outcome": rec.outcome,
+                    "pnl_points": rec.pnl_points,
+                    "lot_size": rec.lot_size,
+                    "pnl_usd": rec.pnl_usd,
+                }
+            )
+            continue
+
+        pending = {
+            "direction": direction,
+            "trigger_price": cluster_high if direction == "LONG" else cluster_low,
+            "stop_loss": cluster_low if direction == "LONG" else cluster_high,
+            "expires_at": i + 3,
+        }
+
+    executed = [t for t in trades if t.outcome in {"WIN", "LOSS"}]
+    wins = sum(1 for t in executed if t.outcome == "WIN")
+    losses = sum(1 for t in executed if t.outcome == "LOSS")
+    win_rate = wins / len(executed) if executed else 0.0
+    gross_wins = sum(t.pnl_usd for t in executed if t.outcome == "WIN")
+    gross_losses = abs(sum(t.pnl_usd for t in executed if t.outcome == "LOSS"))
+    net_pnl = sum(t.pnl_usd for t in executed)
+    expectancy = net_pnl / len(executed) if executed else 0.0
+    profit_factor = gross_wins / gross_losses if gross_losses > 0 else float("inf")
+    max_dd_pct = (max_drawdown_usd / account_equity * 100) if account_equity > 0 else 0.0
+    default_sl_pts = float(STRATEGY_ARCHETYPES["three_candle_breakout"]["sl_distance_points"])
+    fallback_net_rr = (default_sl_pts * rr_target - total_cost_points) / (
+        default_sl_pts + total_cost_points
+    )
+    avg_net_rr = sum(net_rr_samples) / len(net_rr_samples) if net_rr_samples else fallback_net_rr
+
+    return BacktestMetrics(
+        seed=seed,
+        rr_target=rr_target,
+        nominal_rr=rr_target,
+        spread_points=spread_points,
+        slippage_points=slippage_points,
+        net_rr_after_costs=round(avg_net_rr, 4),
+        total_signals=total_signals,
+        spread_rejected_signals=spread_rejected,
+        executed_trades=len(executed),
+        wins=wins,
+        losses=losses,
+        win_rate=round(win_rate, 4),
+        gross_pnl_usd=round(net_pnl, 2),
+        net_pnl_usd=round(net_pnl, 2),
+        expectancy_per_trade_usd=round(expectancy, 4),
+        profit_factor=round(profit_factor, 4) if math.isfinite(profit_factor) else 999.99,
+        max_drawdown_usd=round(max_drawdown_usd, 2),
+        max_drawdown_pct=round(max_dd_pct, 2),
+        account_equity=account_equity,
+        risk_pct=risk_pct,
+        trade_log=trade_log,
+        timeframe="5m",
+        archetype="three_candle_breakout",
+        session_window=resolved_session,
+    )
+
+
+def _simulate_three_candle_with_sensitivity(
+    *,
+    seed: int,
+    rr_target: float,
+    spread_points: float,
+    slippage_points: float,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    params: dict[str, Any] | None,
+    max_trades: int | None,
+    session_window: str | None,
+    include_secondary: bool = True,
+) -> BacktestMetrics:
+    extra = params or {}
+    if "bars_5m" in extra:
+        bars_5m = _parse_custom_5m_bars(extra["bars_5m"], spread_points)
+    else:
+        bars_5m = _generate_six_month_5m_bars(
+            seed=seed,
+            spread_points=spread_points,
+            base_price=float(extra.get("base_price", 3500.0)),
+            trading_days=int(extra.get("trading_days", 130)),
+        )
+    bars_15m, map_5_to_15 = _aggregate_15m_bars(bars_5m)
+    atr_5m = _compute_atr(bars_5m, period=14)
+    atr_15m = _compute_atr(bars_15m, period=14)
+    htf_levels = _build_htf_levels_per_15m(bars_15m)
+
+    shared = {
+        "bars_5m": bars_5m,
+        "bars_15m": bars_15m,
+        "map_5_to_15": map_5_to_15,
+        "atr_5m": atr_5m,
+        "atr_15m": atr_15m,
+        "htf_levels_per_15m": htf_levels,
+        "seed": seed,
+        "rr_target": rr_target,
+        "spread_points": spread_points,
+        "account_equity": account_equity,
+        "risk_pct": risk_pct,
+        "max_spread_points": max_spread_points,
+        "max_trades": max_trades,
+        "session_window": session_window,
+    }
+    baseline = _simulate_three_candle_single_run(slippage_points=slippage_points, **shared)
+    stressed = _simulate_three_candle_single_run(
+        slippage_points=slippage_points * 1.5, **shared
+    )
+    severe = _simulate_three_candle_single_run(slippage_points=slippage_points * 2.0, **shared)
+
+    sensitivity = {
+        "baseline_slippage_points": round(slippage_points, 4),
+        "stressed_slippage_points": round(slippage_points * 1.5, 4),
+        "severe_slippage_points": round(slippage_points * 2.0, 4),
+        "pf_1x": baseline.profit_factor,
+        "pf_1_5x": stressed.profit_factor,
+        "pf_2x": severe.profit_factor,
+        "exp_1x": baseline.expectancy_per_trade_usd,
+        "exp_1_5x": stressed.expectancy_per_trade_usd,
+        "exp_2x": severe.expectancy_per_trade_usd,
+    }
+
+    secondary_block: dict[str, Any] = {}
+    if include_secondary:
+        sec_rr = 3.0 if abs(rr_target - 3.0) > 1e-6 else 2.3
+        sec_shared = {**shared, "rr_target": sec_rr}
+        sec_base = _simulate_three_candle_single_run(
+            slippage_points=slippage_points, **sec_shared
+        )
+        sec_stress = _simulate_three_candle_single_run(
+            slippage_points=slippage_points * 1.5, **sec_shared
+        )
+        sec_severe = _simulate_three_candle_single_run(
+            slippage_points=slippage_points * 2.0, **sec_shared
+        )
+        secondary_block = {
+            "rr_target": sec_rr,
+            "nominal_rr": sec_base.nominal_rr,
+            "net_rr_after_costs": sec_base.net_rr_after_costs,
+            "executed_trades": sec_base.executed_trades,
+            "wins": sec_base.wins,
+            "losses": sec_base.losses,
+            "win_rate": sec_base.win_rate,
+            "profit_factor": sec_base.profit_factor,
+            "max_drawdown_usd": sec_base.max_drawdown_usd,
+            "max_drawdown_pct": sec_base.max_drawdown_pct,
+            "net_pnl_usd": sec_base.net_pnl_usd,
+            "expectancy_per_trade_usd": sec_base.expectancy_per_trade_usd,
+            "slippage_sensitivity": {
+                "baseline_slippage_points": round(slippage_points, 4),
+                "stressed_slippage_points": round(slippage_points * 1.5, 4),
+                "severe_slippage_points": round(slippage_points * 2.0, 4),
+                "pf_1x": sec_base.profit_factor,
+                "pf_1_5x": sec_stress.profit_factor,
+                "pf_2x": sec_severe.profit_factor,
+                "exp_1x": sec_base.expectancy_per_trade_usd,
+                "exp_1_5x": sec_stress.expectancy_per_trade_usd,
+                "exp_2x": sec_severe.expectancy_per_trade_usd,
+            },
+        }
+
+    return BacktestMetrics(
+        seed=baseline.seed,
+        rr_target=baseline.rr_target,
+        nominal_rr=baseline.nominal_rr,
+        spread_points=baseline.spread_points,
+        slippage_points=baseline.slippage_points,
+        net_rr_after_costs=baseline.net_rr_after_costs,
+        total_signals=baseline.total_signals,
+        spread_rejected_signals=baseline.spread_rejected_signals,
+        executed_trades=baseline.executed_trades,
+        wins=baseline.wins,
+        losses=baseline.losses,
+        win_rate=baseline.win_rate,
+        gross_pnl_usd=baseline.gross_pnl_usd,
+        net_pnl_usd=baseline.net_pnl_usd,
+        expectancy_per_trade_usd=baseline.expectancy_per_trade_usd,
+        profit_factor=baseline.profit_factor,
+        max_drawdown_usd=baseline.max_drawdown_usd,
+        max_drawdown_pct=baseline.max_drawdown_pct,
+        account_equity=baseline.account_equity,
+        risk_pct=baseline.risk_pct,
+        trade_log=baseline.trade_log,
+        timeframe=baseline.timeframe,
+        archetype=baseline.archetype,
+        session_window=baseline.session_window,
+        slippage_sensitivity=sensitivity,
+        secondary_rr_comparison=secondary_block,
+    )
+
+
 def simulate_xau_rr_strategy(
     *,
     seed: int,
@@ -469,6 +1290,20 @@ def simulate_xau_rr_strategy(
     _normalize_timeframe(timeframe)
     if max_trades is not None and max_trades < 1:
         raise ValueError(f"max_trades must be >= 1 when specified, got {max_trades}.")
+
+    if normalized_arch == "three_candle_breakout":
+        return _simulate_three_candle_with_sensitivity(
+            seed=seed,
+            rr_target=resolved_rr,
+            spread_points=spread_points,
+            slippage_points=slippage_points,
+            account_equity=account_equity,
+            risk_pct=risk_pct,
+            max_spread_points=max_spread_points,
+            params=params,
+            max_trades=max_trades,
+            session_window=session_window,
+        )
 
     common_kwargs: dict[str, Any] = {
         "seed": seed,

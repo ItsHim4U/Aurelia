@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -10,9 +11,9 @@ from typing import Any
 
 import httpx
 
-from aurelia.config import Settings, get_settings
-
 logger = logging.getLogger(__name__)
+
+DEFAULT_GOAT_BASE_URL = "https://api.commandcode.ai/provider/v1"
 
 DEFAULT_CACHE_TTL_SECONDS = 60.0
 DEFAULT_PRIMARY_TIMEOUT_SECONDS = 1.2
@@ -110,7 +111,7 @@ class SeatRouter:
         self,
         *,
         db_pool: Any | None = None,
-        settings: Settings | None = None,
+        settings: Any | None = None,
         http_client: httpx.AsyncClient | None = None,
         seat_loader: Callable[[], Sequence[SeatConfig] | Awaitable[Sequence[SeatConfig]]]
         | None = None,
@@ -122,7 +123,7 @@ class SeatRouter:
         api_key: str | None = None,
     ) -> None:
         self.db_pool = db_pool
-        self.settings = settings or get_settings()
+        self.settings = settings
         self._http_client = http_client
         self._owns_client = http_client is None
         self._seat_loader = seat_loader
@@ -130,13 +131,25 @@ class SeatRouter:
         self._cache_ttl_seconds = float(cache_ttl_seconds)
         self._primary_timeout_seconds = float(primary_timeout_seconds)
         self._standby_timeout_seconds = float(standby_timeout_seconds)
-        self._api_base_url = (api_base_url or self.settings.goat_base_url).rstrip("/")
+        base_url = api_base_url or (
+            getattr(settings, "goat_base_url", None) if settings is not None else None
+        ) or os.getenv("GOAT_BASE_URL", DEFAULT_GOAT_BASE_URL)
+        self._api_base_url = str(base_url).rstrip("/")
         if api_key is not None:
             self._api_key = api_key.strip()
-        elif self.settings.goat_api_key is not None:
-            self._api_key = self.settings.goat_api_key.get_secret_value().strip()
+        elif settings is not None and getattr(settings, "goat_api_key", None) is not None:
+            self._api_key = settings.goat_api_key.get_secret_value().strip()
+        elif settings is not None:
+            self._api_key = str(getattr(settings, "openai_api_key", "") or "").strip()
         else:
-            self._api_key = self.settings.openai_api_key.strip()
+            self._api_key = (
+                os.getenv("GOAT_API_KEY") or os.getenv("OPENAI_API_KEY") or ""
+            ).strip()
+        self._enforce_zdr = bool(
+            getattr(settings, "goat_enforce_zdr", False)
+            if settings is not None
+            else os.getenv("GOAT_ENFORCE_ZDR", "").strip().lower() in {"1", "true", "yes"}
+        )
 
         self._seat_cache: dict[str, SeatConfig] = {}
         self._cache_loaded_at: float | None = None
@@ -244,7 +257,7 @@ class SeatRouter:
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
-        if self.settings.goat_enforce_zdr:
+        if self._enforce_zdr:
             headers["x-cmd-zdr"] = "1"
 
         effective_max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else int(max_tokens)

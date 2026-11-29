@@ -6,6 +6,9 @@ using InMemoryLedgerRepository and deterministic seeded simulation.
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
+from typing import Any
+
 import pytest
 from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage
@@ -18,6 +21,8 @@ from aurelia.models import SeatModelRouter
 from aurelia.telegram_bridge import TelegramBridge
 from aurelia.xau_backtester import (
     ALLOWED_RR_TARGETS,
+    _detect_three_candle_signal,
+    _OhlcBar,
     _seat4_validate_params,
     _seat4_validate_results,
     _seat6_blind_qa,
@@ -633,3 +638,196 @@ class TestSlippageSensitivityAndArchetypes:
         assert ny_po3.executed_trades != asian.executed_trades
         assert ny_po3.win_rate != asian.win_rate
         assert ny_po3.max_drawdown_usd != asian.max_drawdown_usd
+
+
+class TestThreeCandleBreakout:
+    @staticmethod
+    def _build_warmup_and_setup(
+        *,
+        c1: dict[str, float],
+        c2: dict[str, float],
+        c3: dict[str, float],
+        follow_bars: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        """Build Asian 00:00-07:00 UTC warmup bars (ATR_5m ~ 2.0, Asian High = 3505.0) + setup."""
+        bars: list[dict[str, Any]] = []
+        base_dt = datetime(2025, 7, 2, 5, 0, tzinfo=UTC)
+        # 24 bars from 05:00 to 06:55 UTC establishing ATR_5m ~ 2.0 and Asian High = 3505.0
+        for idx in range(24):
+            ts = base_dt + timedelta(minutes=5 * idx)
+            bars.append(
+                {
+                    "ts": ts.isoformat(),
+                    "open": 3503.0,
+                    "high": 3505.0,
+                    "low": 3503.0,
+                    "close": 3504.0,
+                }
+            )
+        # 12 flat bars from 07:00 to 07:55 UTC
+        for idx in range(12):
+            ts = datetime(2025, 7, 2, 7, 0, tzinfo=UTC) + timedelta(minutes=5 * idx)
+            bars.append(
+                {
+                    "ts": ts.isoformat(),
+                    "open": 3503.5,
+                    "high": 3504.5,
+                    "low": 3502.5,
+                    "close": 3503.5,
+                }
+            )
+        setup_start = datetime(2025, 7, 2, 8, 30, tzinfo=UTC)
+        for offset, candle in enumerate((c1, c2, c3)):
+            bars.append(
+                {
+                    "ts": (setup_start + timedelta(minutes=5 * offset)).isoformat(),
+                    **candle,
+                }
+            )
+        for fb in follow_bars:
+            bars.append(fb)
+        return bars
+
+    def test_three_candle_signal_and_inside_body_detection(self) -> None:
+        in_session = datetime(2025, 7, 2, 9, 0, tzinfo=UTC)
+        c1 = _OhlcBar(in_session, open=3500.0, high=3501.05, low=3499.95, close=3501.0)
+        c2 = _OhlcBar(
+            in_session + timedelta(minutes=5),
+            open=3501.0,
+            high=3502.05,
+            low=3500.95,
+            close=3502.0,
+        )
+        c3_inside = _OhlcBar(
+            in_session + timedelta(minutes=10),
+            open=3501.8,
+            high=3501.9,
+            low=3501.1,
+            close=3501.2,
+        )
+        assert _detect_three_candle_signal(c1, c2, c3_inside) == "LONG"
+
+        # Outside 08:00-17:00 UTC must be ignored
+        out_session = datetime(2025, 7, 2, 17, 5, tzinfo=UTC)
+        assert (
+            _detect_three_candle_signal(
+                c1, c2, _OhlcBar(out_session, 3501.8, 3501.9, 3501.1, 3501.2)
+            )
+            is None
+        )
+
+        # Pause candle body extending outside c2 body must be rejected
+        c3_outside = _OhlcBar(
+            in_session + timedelta(minutes=10),
+            open=3502.1,
+            high=3502.2,
+            low=3501.1,
+            close=3501.2,
+        )
+        assert _detect_three_candle_signal(c1, c2, c3_outside) is None
+
+        # Impulse ratio < 0.75 must be rejected
+        c1_weak = _OhlcBar(in_session, open=3500.0, high=3502.0, low=3499.0, close=3501.0)
+        assert _detect_three_candle_signal(c1_weak, c2, c3_inside) is None
+
+    def test_three_candle_atr_stop_bounds_reject_too_tight_and_too_wide(self) -> None:
+        # ATR_5m ~ 2.0 => valid stop_distance in [0.60, 3.00]
+        follow = [
+            {
+                "ts": datetime(2025, 7, 2, 8, 45, tzinfo=UTC).isoformat(),
+                "open": 3504.4,
+                "high": 3507.0,
+                "low": 3504.3,
+                "close": 3506.8,
+            },
+            {
+                "ts": datetime(2025, 7, 2, 8, 50, tzinfo=UTC).isoformat(),
+                "open": 3506.8,
+                "high": 3512.0,
+                "low": 3506.5,
+                "close": 3511.5,
+            },
+        ]
+
+        # Too tight: cluster range = 0.40 < 0.3 * 2.0
+        tight_bars = self._build_warmup_and_setup(
+            c1={"open": 3504.80, "high": 3505.00, "low": 3504.80, "close": 3504.98},
+            c2={"open": 3504.98, "high": 3505.20, "low": 3504.98, "close": 3505.18},
+            c3={"open": 3505.15, "high": 3505.18, "low": 3505.00, "close": 3505.02},
+            follow_bars=follow,
+        )
+        tight_res = simulate_xau_rr_strategy(
+            seed=42, archetype="three_candle_breakout", params={"bars_5m": tight_bars}
+        )
+        assert tight_res.executed_trades == 0
+
+        # Too wide: cluster range = 4.20 > 1.5 * 2.0
+        wide_bars = self._build_warmup_and_setup(
+            c1={"open": 3502.00, "high": 3504.10, "low": 3502.00, "close": 3504.00},
+            c2={"open": 3504.00, "high": 3506.20, "low": 3504.00, "close": 3506.10},
+            c3={"open": 3505.80, "high": 3505.90, "low": 3504.50, "close": 3504.60},
+            follow_bars=follow,
+        )
+        wide_res = simulate_xau_rr_strategy(
+            seed=42, archetype="three_candle_breakout", params={"bars_5m": wide_bars}
+        )
+        assert wide_res.executed_trades == 0
+
+        # Valid: cluster range = 1.60 inside [0.60, 3.00]
+        valid_bars = self._build_warmup_and_setup(
+            c1={"open": 3504.00, "high": 3504.80, "low": 3504.00, "close": 3504.76},
+            c2={"open": 3504.76, "high": 3505.60, "low": 3504.76, "close": 3505.55},
+            c3={"open": 3505.45, "high": 3505.50, "low": 3504.90, "close": 3504.95},
+            follow_bars=follow,
+        )
+        valid_res = simulate_xau_rr_strategy(
+            seed=42, archetype="three_candle_breakout", params={"bars_5m": valid_bars}
+        )
+        assert valid_res.executed_trades == 1
+
+    def test_three_candle_flat_cutoff_2045_utc(self) -> None:
+        follow = [
+            {
+                "ts": datetime(2025, 7, 2, 8, 45, tzinfo=UTC).isoformat(),
+                "open": 3505.4,
+                "high": 3505.8,
+                "low": 3505.3,
+                "close": 3505.7,
+            },
+            {
+                "ts": datetime(2025, 7, 2, 20, 45, tzinfo=UTC).isoformat(),
+                "open": 3506.0,
+                "high": 3506.5,
+                "low": 3505.5,
+                "close": 3506.2,
+            },
+        ]
+        bars = self._build_warmup_and_setup(
+            c1={"open": 3504.00, "high": 3504.80, "low": 3504.00, "close": 3504.76},
+            c2={"open": 3504.76, "high": 3505.60, "low": 3504.76, "close": 3505.55},
+            c3={"open": 3505.45, "high": 3505.50, "low": 3504.90, "close": 3504.95},
+            follow_bars=follow,
+        )
+        res = simulate_xau_rr_strategy(
+            seed=42, archetype="three_candle_breakout", params={"bars_5m": bars}
+        )
+        assert res.executed_trades == 1
+        assert res.trade_log[0]["exit_reason"] == "FLAT_CUTOFF_2045"
+
+    def test_three_candle_dual_2_3r_and_3_0r_metrics(self) -> None:
+        m = simulate_xau_rr_strategy(seed=42, archetype="three_candle_breakout")
+        assert m.archetype == "three_candle_breakout"
+        assert m.timeframe == "5m"
+        assert m.session_window == "08:00-17:00 UTC"
+        assert m.rr_target == 2.3
+        assert m.executed_trades >= 100
+        for key in ("pf_1x", "pf_1_5x", "pf_2x", "exp_1x", "exp_2x"):
+            assert key in m.slippage_sensitivity
+        sec = m.secondary_rr_comparison
+        assert sec["rr_target"] == 3.0
+        assert sec["executed_trades"] >= 100
+        assert "win_rate" in sec
+        assert "profit_factor" in sec
+        assert "max_drawdown_usd" in sec
+        for key in ("pf_1x", "pf_1_5x", "pf_2x", "exp_1x", "exp_2x"):
+            assert key in sec["slippage_sensitivity"]

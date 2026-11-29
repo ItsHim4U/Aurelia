@@ -39,6 +39,10 @@ _MAX_TRADES_RE = re.compile(
     r"(?:<=|max(?:_trades)?\s*[:=]?\s*|at\s+most\s+|cap(?:ped\s+at)?\s+)(\d+)\s*trades?",
     re.IGNORECASE,
 )
+_THREE_CANDLE_ARCHETYPE_RE = re.compile(
+    r"(?:strat_3c|3c_5m|\b(?:3-candle|three[-_\s]candle(?:_breakout)?|pause\s+candle)\b)",
+    re.IGNORECASE,
+)
 _PO3_ARCHETYPE_RE = re.compile(
     r"\b(?:po3|ifvg|fvg|ny(?:[_\s-]*po3)?|09:00\s*-\s*12:00\s*est|14:00\s*-\s*17:00\s*utc|power\s+of\s+3)\b",
     re.IGNORECASE,
@@ -78,15 +82,15 @@ SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
 QUANT_SYSTEM_PROMPT = """You are Seat #4 (Quant, XAU/USD Strategist) for Aurelia.
 Compile the approved specification into deterministic XAU/USD strategy parameters.
 Extract the exact bar timeframe (`1m`, `5m`, `15m`, `30m`, or `1h`), strategy archetype
-(`asian_breakout`, `ny_po3_ifvg`, or `london_breakout`), session window, R:R ratio, and any
-trade floor/cap (`min_trades`, optional `max_trades`) from the specification—do NOT default to
-15m or asian_breakout when another timeframe or archetype is requested.
+(`asian_breakout`, `ny_po3_ifvg`, `london_breakout`, or `three_candle_breakout`), session window,
+R:R ratio, and any trade floor/cap (`min_trades`, optional `max_trades`) from the specification—
+do NOT default to 15m or asian_breakout when another timeframe or archetype is requested.
 Respond ONLY with a single valid JSON object matching this exact schema (no markdown, no prose):
 {
   "symbol": "XAU/USD",
   "timeframe": "1m | 5m | 15m | 30m | 1h",
-  "archetype": "asian_breakout | ny_po3_ifvg | london_breakout",
-  "session_window": "00:00-06:00 UTC | 14:00-17:00 UTC | 07:00-10:00 UTC",
+  "archetype": "asian_breakout | ny_po3_ifvg | london_breakout | three_candle_breakout",
+  "session_window": "00:00-06:00 UTC | 14:00-17:00 UTC | 07:00-10:00 UTC | 08:00-17:00 UTC",
   "entry_rule": "Concise deterministic entry rule",
   "exit_rule": "Concise deterministic exit rule",
   "min_trades": 100,
@@ -167,11 +171,25 @@ def _snap_rr_target(raw_rr: Any) -> float:
     return min(ALLOWED_RR_TARGETS, key=lambda target: abs(target - val))
 
 
-def _extract_timeframe(effective_spec: str, raw_timeframe: Any) -> str:
+def _extract_timeframe(
+    effective_spec: str,
+    raw_timeframe: Any,
+    archetype: str | None = None,
+) -> str:
     """Resolve requested timeframe, falling back to regex on effective_spec if omitted/defaulted."""
-    spec_match = _TIMEFRAME_RE.search(effective_spec or "")
+    spec_text = effective_spec or ""
+    if archetype == "three_candle_breakout" and re.search(
+        r"(?:\b5m\b|3c_5m)", spec_text, re.IGNORECASE
+    ):
+        return "5m"
+    spec_match = _TIMEFRAME_RE.search(spec_text)
     spec_tf = spec_match.group(1).lower() if spec_match else None
     raw_tf = str(raw_timeframe or "").strip().lower()
+    if archetype == "three_candle_breakout":
+        if raw_tf not in _ALLOWED_TIMEFRAMES or raw_tf == "15m":
+            return "5m"
+        if spec_tf is None or spec_tf == "15m":
+            return "5m"
     if raw_tf not in _ALLOWED_TIMEFRAMES:
         return spec_tf or "15m"
     if spec_tf is not None and raw_tf != spec_tf:
@@ -183,7 +201,9 @@ def _extract_archetype(effective_spec: str, raw_archetype: Any) -> str:
     """Resolve strategy archetype from Quant output or deterministic effective_spec regex."""
     spec_text = effective_spec or ""
     spec_arch: str | None = None
-    if _PO3_ARCHETYPE_RE.search(spec_text):
+    if _THREE_CANDLE_ARCHETYPE_RE.search(spec_text):
+        spec_arch = "three_candle_breakout"
+    elif _PO3_ARCHETYPE_RE.search(spec_text):
         spec_arch = "ny_po3_ifvg"
     elif _LONDON_ARCHETYPE_RE.search(spec_text):
         spec_arch = "london_breakout"
@@ -208,19 +228,29 @@ def _normalize_session_window(raw_window: str) -> str:
 def _extract_session_window(effective_spec: str, raw_session: Any, archetype: str) -> str:
     """Resolve trading session window from effective_spec, Quant output, or archetype default."""
     spec_text = effective_spec or ""
-    utc_match = re.search(r"\b(\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\s*UTC)\b", spec_text, re.IGNORECASE)
-    if utc_match:
-        return _normalize_session_window(utc_match.group(1))
+    for utc_match in re.finditer(
+        r"\b(\d{2}:\d{2}\s*-\s*\d{2}:\d{2}\s*UTC)\b", spec_text, re.IGNORECASE
+    ):
+        candidate = _normalize_session_window(utc_match.group(1))
+        if archetype == "three_candle_breakout" and candidate.startswith(
+            ("00:00-06:00", "00:00-07:00")
+        ):
+            continue
+        return candidate
 
     spec_match = _SESSION_WINDOW_RE.search(spec_text)
     if spec_match:
         formatted = _normalize_session_window(spec_match.group(1))
         if formatted == "09:00-12:00 EST":
             return "14:00-17:00 UTC"
-        return formatted
+        if not (
+            archetype == "three_candle_breakout"
+            and formatted.startswith(("00:00-06:00", "00:00-07:00"))
+        ):
+            return formatted
 
     raw_str = str(raw_session or "").strip()
-    is_asian_default = raw_str.upper().startswith("00:00-06:00")
+    is_asian_default = raw_str.upper().startswith(("00:00-06:00", "00:00-07:00"))
     if raw_str and not (archetype != "asian_breakout" and is_asian_default):
         return raw_str
     return str(STRATEGY_ARCHETYPES[archetype]["session_window"])
@@ -475,8 +505,8 @@ async def _execute_quant_pipeline(
     except ValueError:
         raw_spec = {}
 
-    timeframe = _extract_timeframe(combined_spec, raw_spec.get("timeframe"))
     archetype = _extract_archetype(combined_spec, raw_spec.get("archetype"))
+    timeframe = _extract_timeframe(combined_spec, raw_spec.get("timeframe"), archetype=archetype)
     session_window = _extract_session_window(
         combined_spec,
         raw_spec.get("session_window") or raw_spec.get("session_utc"),
@@ -565,6 +595,11 @@ async def _execute_quant_pipeline(
         },
         "slippage_sensitivity": metrics.slippage_sensitivity,
         "oos_split": oos_split,
+        **(
+            {"secondary_rr_comparison": metrics.secondary_rr_comparison}
+            if metrics.secondary_rr_comparison
+            else {}
+        ),
     }
 
     # Step 3: Seat #5 Engine-5 LLM formatter (deepseek/deepseek-v4-flash)
@@ -583,6 +618,15 @@ async def _execute_quant_pipeline(
         f"• Slippage (1x/1.5x/2x): PF {ss['pf_1x']:.2f}/{ss['pf_1_5x']:.2f}/{ss['pf_2x']:.2f}, "
         f"Exp ${ss['exp_1x']:.2f}->${ss['exp_2x']:.2f}"
     )
+    sec = metrics.secondary_rr_comparison
+    sec_bullet = ""
+    if sec:
+        sec_rr = float(sec.get("rr_target", 3.0))
+        sec_bullet = (
+            f"• {sec_rr:.1f}R Comparison: {sec['executed_trades']} trades, "
+            f"WR {sec['win_rate']:.1%}, PF {sec['profit_factor']:.2f}, "
+            f"MaxDD ${sec['max_drawdown_usd']:.2f}, Exp ${sec['expectancy_per_trade_usd']:.2f}"
+        )
     raw_summary = (seat5_resp.text or "").strip()
     if not raw_summary:
         summary_text = (
@@ -592,10 +636,14 @@ async def _execute_quant_pipeline(
             f"MaxDD ${metrics.max_drawdown_usd:.2f}, Exp ${metrics.expectancy_per_trade_usd:.2f}.\n"
             f"{slippage_bullet}"
         )
-    elif "1.5x" not in raw_summary.lower() and "pf_1x" not in raw_summary.lower():
-        summary_text = f"{raw_summary}\n{slippage_bullet}"
+        if sec_bullet:
+            summary_text = f"{summary_text}\n{sec_bullet}"
     else:
         summary_text = raw_summary
+        if "1.5x" not in summary_text.lower() and "pf_1x" not in summary_text.lower():
+            summary_text = f"{summary_text}\n{slippage_bullet}"
+        if sec_bullet and f"{sec.get('rr_target', 3.0):.1f}r" not in summary_text.lower():
+            summary_text = f"{summary_text}\n{sec_bullet}"
 
     artifact_json = {
         **backtest_summary_payload,
