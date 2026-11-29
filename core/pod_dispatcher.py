@@ -43,6 +43,10 @@ _THREE_CANDLE_ARCHETYPE_RE = re.compile(
     r"(?:strat_3c|3c_5m|\b(?:3-candle|three[-_\s]candle(?:_breakout)?|pause\s+candle)\b)",
     re.IGNORECASE,
 )
+_VOLUME_PROFILE_ARCHETYPE_RE = re.compile(
+    r"(?:strat_dat_va|dat_va|volume[\s_-]+profile|value[\s_-]+area|\bvah\b|\bval\b)",
+    re.IGNORECASE,
+)
 _PO3_ARCHETYPE_RE = re.compile(
     r"\b(?:po3|ifvg|fvg|ny(?:[_\s-]*po3)?|09:00\s*-\s*12:00\s*est|14:00\s*-\s*17:00\s*utc|power\s+of\s+3)\b",
     re.IGNORECASE,
@@ -82,15 +86,22 @@ SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
 QUANT_SYSTEM_PROMPT = """You are Seat #4 (Quant, XAU/USD Strategist) for Aurelia.
 Compile the approved specification into deterministic XAU/USD strategy parameters.
 Extract the exact bar timeframe (`1m`, `5m`, `15m`, `30m`, or `1h`), strategy archetype
-(`asian_breakout`, `ny_po3_ifvg`, `london_breakout`, or `three_candle_breakout`), session window,
+(`asian_breakout`, `ny_po3_ifvg`, `london_breakout`, `three_candle_breakout`, or
+`volume_profile_va`), session window,
 R:R ratio, and any trade floor/cap (`min_trades`, optional `max_trades`) from the specification—
 do NOT default to 15m or asian_breakout when another timeframe or archetype is requested.
 Respond ONLY with a single valid JSON object matching this exact schema (no markdown, no prose):
 {
   "symbol": "XAU/USD",
   "timeframe": "1m | 5m | 15m | 30m | 1h",
-  "archetype": "asian_breakout | ny_po3_ifvg | london_breakout | three_candle_breakout",
-  "session_window": "00:00-06:00 UTC | 14:00-17:00 UTC | 07:00-10:00 UTC | 08:00-17:00 UTC",
+  "archetype": (
+    "asian_breakout | ny_po3_ifvg | london_breakout | "
+    "three_candle_breakout | volume_profile_va"
+  ),
+  "session_window": (
+    "00:00-06:00 UTC | 14:00-17:00 UTC | 07:00-10:00 UTC | "
+    "08:00-17:00 UTC | 07:00-18:00 UTC"
+  ),
   "entry_rule": "Concise deterministic entry rule",
   "exit_rule": "Concise deterministic exit rule",
   "min_trades": 100,
@@ -182,6 +193,8 @@ def _extract_timeframe(
         r"(?:\b5m\b|3c_5m)", spec_text, re.IGNORECASE
     ):
         return "5m"
+    if archetype == "volume_profile_va":
+        return "15m"
     spec_match = _TIMEFRAME_RE.search(spec_text)
     spec_tf = spec_match.group(1).lower() if spec_match else None
     raw_tf = str(raw_timeframe or "").strip().lower()
@@ -190,6 +203,8 @@ def _extract_timeframe(
             return "5m"
         if spec_tf is None or spec_tf == "15m":
             return "5m"
+    if archetype == "volume_profile_va":
+        return spec_tf or "15m"
     if raw_tf not in _ALLOWED_TIMEFRAMES:
         return spec_tf or "15m"
     if spec_tf is not None and raw_tf != spec_tf:
@@ -203,6 +218,8 @@ def _extract_archetype(effective_spec: str, raw_archetype: Any) -> str:
     spec_arch: str | None = None
     if _THREE_CANDLE_ARCHETYPE_RE.search(spec_text):
         spec_arch = "three_candle_breakout"
+    elif _VOLUME_PROFILE_ARCHETYPE_RE.search(spec_text):
+        spec_arch = "volume_profile_va"
     elif _PO3_ARCHETYPE_RE.search(spec_text):
         spec_arch = "ny_po3_ifvg"
     elif _LONDON_ARCHETYPE_RE.search(spec_text):
@@ -236,6 +253,10 @@ def _extract_session_window(effective_spec: str, raw_session: Any, archetype: st
             ("00:00-06:00", "00:00-07:00")
         ):
             continue
+        if archetype == "volume_profile_va" and candidate.startswith(
+            ("00:00-06:00", "00:00-07:00", "00:00-23:45")
+        ):
+            continue
         return candidate
 
     spec_match = _SESSION_WINDOW_RE.search(spec_text)
@@ -244,8 +265,14 @@ def _extract_session_window(effective_spec: str, raw_session: Any, archetype: st
         if formatted == "09:00-12:00 EST":
             return "14:00-17:00 UTC"
         if not (
-            archetype == "three_candle_breakout"
-            and formatted.startswith(("00:00-06:00", "00:00-07:00"))
+            (
+                archetype == "three_candle_breakout"
+                and formatted.startswith(("00:00-06:00", "00:00-07:00"))
+            )
+            or (
+                archetype == "volume_profile_va"
+                and formatted.startswith(("00:00-06:00", "00:00-07:00", "00:00-23:45"))
+            )
         ):
             return formatted
 

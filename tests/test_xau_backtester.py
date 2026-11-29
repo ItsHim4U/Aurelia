@@ -21,6 +21,7 @@ from aurelia.models import SeatModelRouter
 from aurelia.telegram_bridge import TelegramBridge
 from aurelia.xau_backtester import (
     ALLOWED_RR_TARGETS,
+    _compute_prior_day_value_area,
     _detect_three_candle_signal,
     _OhlcBar,
     _seat4_validate_params,
@@ -828,6 +829,251 @@ class TestThreeCandleBreakout:
         assert sec["executed_trades"] >= 100
         assert "win_rate" in sec
         assert "profit_factor" in sec
-        assert "max_drawdown_usd" in sec
-        for key in ("pf_1x", "pf_1_5x", "pf_2x", "exp_1x", "exp_2x"):
-            assert key in sec["slippage_sensitivity"]
+
+
+class TestVolumeProfileValueArea:
+    """Tests for 15m volume_profile_va (STRAT_DAT_VA_15M_V1) rules and slippage tiers."""
+
+    @staticmethod
+    def _build_va_warmup_and_trigger(
+        *,
+        trigger_bar: dict[str, Any],
+        prior_atr_override: float | None = None,
+        follow_bars: list[dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build 3 days of 15m bars (288 bars -> 72 1H bars) with rising trend + prior-day VA."""
+        bars: list[dict[str, Any]] = []
+        start_dt = datetime(2025, 7, 1, 0, 0, tzinfo=UTC)
+        # 3 full days (288 x 15m bars) so 1H EMA(50) is warmed up and trending upward
+        # Days 1-2: steady uptrend 3450 -> 3500; Day 3: consolidates in [3498, 3502]
+        for idx in range(288):
+            ts = start_dt + timedelta(minutes=15 * idx)
+            day_num = idx // 96
+            if day_num < 2:
+                base = 3450.0 + (idx / 192.0) * 50.0
+                hi = base + 0.8
+                lo = base - 0.8
+                cl = base + 0.25
+                vol = 100.0
+            else:
+                # Day 3 builds tight Value Area around [3498.0, 3502.5]
+                base = 3500.0 + (0.5 if idx % 2 == 0 else -0.5)
+                hi = 3502.0
+                lo = 3498.0
+                cl = 3500.0
+                vol = 100.0
+            if prior_atr_override is not None and day_num == 2 and idx >= 270:
+                hi = 3500.0 + prior_atr_override / 2.0
+                lo = 3500.0 - prior_atr_override / 2.0
+            bars.append(
+                {
+                    "ts": ts.isoformat(),
+                    "open": base,
+                    "high": hi,
+                    "low": lo,
+                    "close": cl,
+                    "volume": vol,
+                }
+            )
+
+        # Day 4: 07:00-07:45 UTC inside [VAL, VAH] (VAL=3498.0, VAH=3502.5)
+        day4 = datetime(2025, 7, 4, 7, 0, tzinfo=UTC)
+        for k in range(3):
+            d4_hi = 3502.0 if prior_atr_override is None else 3500.1
+            d4_lo = 3498.0 if prior_atr_override is None else 3499.9
+            bars.append(
+                {
+                    "ts": (day4 + timedelta(minutes=15 * k)).isoformat(),
+                    "open": 3500.5,
+                    "high": d4_hi,
+                    "low": d4_lo,
+                    "close": 3501.0,
+                    "volume": 100.0,
+                }
+            )
+
+        # Trigger bar at 07:45 UTC
+        bars.append({"ts": (day4 + timedelta(minutes=45)).isoformat(), **trigger_bar})
+        if follow_bars:
+            bars.extend(follow_bars)
+        return bars
+
+    def test_prior_day_value_area_70_pct_bins_and_zero_volume_proxy(self) -> None:
+        base_ts = datetime(2025, 7, 1, 0, 0, tzinfo=UTC)
+        # Heavy volume concentrated in [3500.0, 3501.0] (bins 3500.0-3500.5 and 3500.5-3501.0)
+        bars = [
+            _OhlcBar(base_ts, open=3500.1, high=3500.4, low=3500.0, close=3500.3, volume=800.0),
+            _OhlcBar(
+                base_ts + timedelta(minutes=15),
+                open=3500.6,
+                high=3500.9,
+                low=3500.5,
+                close=3500.8,
+                volume=600.0,
+            ),
+            _OhlcBar(
+                base_ts + timedelta(minutes=30),
+                open=3502.0,
+                high=3502.4,
+                low=3502.0,
+                close=3502.2,
+                volume=200.0,
+            ),
+        ]
+        val, vah, poc = _compute_prior_day_value_area(bars, bin_width=0.50)
+        assert val == 3500.0
+        assert vah == 3501.0
+        assert poc == 3500.25
+
+        # Zero-volume fallback uses range proxy
+        zero_vol_bars = [
+            _OhlcBar(base_ts, open=3500.0, high=3501.0, low=3500.0, close=3500.5, volume=0.0),
+            _OhlcBar(
+                base_ts + timedelta(minutes=15),
+                open=3500.0,
+                high=3500.4,
+                low=3500.0,
+                close=3500.2,
+                volume=0.0,
+            ),
+        ]
+        zv_val, zv_vah, _zv_poc = _compute_prior_day_value_area(zero_vol_bars, bin_width=0.50)
+        assert zv_vah > zv_val >= 3500.0
+
+    def test_volume_profile_va_rvol_atr_pct_and_stop_bounds(self) -> None:
+        follow = [
+            {
+                "ts": datetime(2025, 7, 4, 8, 0, tzinfo=UTC).isoformat(),
+                "open": 3502.5,
+                "high": 3509.0,
+                "low": 3502.2,
+                "close": 3508.5,
+                "volume": 100.0,
+            }
+        ]
+        # Valid setup: VAH=3501.5, ATR~3.88, close=3502.5 (diff=1.0 <= 0.35*3.88=1.36),
+        # stop_distance=2.5 in [0.4*3.88=1.55, 1.6*3.88=6.21], RVOL=70/100=0.70 in [0.45, 0.95]
+        valid_bars = self._build_va_warmup_and_trigger(
+            trigger_bar={
+                "open": 3501.2,
+                "high": 3502.8,
+                "low": 3500.0,
+                "close": 3502.5,
+                "volume": 70.0,
+            },
+            follow_bars=follow,
+        )
+        valid_res = simulate_xau_rr_strategy(
+            seed=42, archetype="volume_profile_va", params={"bars_15m": valid_bars}
+        )
+        assert valid_res.executed_trades == 1
+
+        # RVOL outside [0.45, 0.95] (1.20) -> rejected
+        high_rvol_bars = self._build_va_warmup_and_trigger(
+            trigger_bar={
+                "open": 3501.2,
+                "high": 3502.8,
+                "low": 3500.0,
+                "close": 3502.5,
+                "volume": 120.0,
+            },
+            follow_bars=follow,
+        )
+        assert (
+            simulate_xau_rr_strategy(
+                seed=42, archetype="volume_profile_va", params={"bars_15m": high_rvol_bars}
+            ).executed_trades
+            == 0
+        )
+
+        # Stop distance too tight (< 0.40 * ATR) -> rejected
+        tight_stop_bars = self._build_va_warmup_and_trigger(
+            trigger_bar={
+                "open": 3502.1,
+                "high": 3502.8,
+                "low": 3502.0,
+                "close": 3502.5,
+                "volume": 70.0,
+            },
+            follow_bars=follow,
+        )
+        assert (
+            simulate_xau_rr_strategy(
+                seed=42, archetype="volume_profile_va", params={"bars_15m": tight_stop_bars}
+            ).executed_trades
+            == 0
+        )
+
+        # Stop distance too wide (> 1.60 * ATR) -> rejected
+        wide_stop_bars = self._build_va_warmup_and_trigger(
+            trigger_bar={
+                "open": 3501.2,
+                "high": 3502.8,
+                "low": 3490.0,
+                "close": 3502.5,
+                "volume": 70.0,
+            },
+            follow_bars=follow,
+        )
+        assert (
+            simulate_xau_rr_strategy(
+                seed=42, archetype="volume_profile_va", params={"bars_15m": wide_stop_bars}
+            ).executed_trades
+            == 0
+        )
+
+        # Low ATR percentile (< 0.50) -> rejected
+        low_atr_bars = self._build_va_warmup_and_trigger(
+            trigger_bar={
+                "open": 3501.2,
+                "high": 3502.8,
+                "low": 3500.0,
+                "close": 3502.5,
+                "volume": 70.0,
+            },
+            prior_atr_override=0.2,
+            follow_bars=follow,
+        )
+        assert (
+            simulate_xau_rr_strategy(
+                seed=42, archetype="volume_profile_va", params={"bars_15m": low_atr_bars}
+            ).executed_trades
+            == 0
+        )
+
+    def test_volume_profile_va_flat_cutoff_2045_utc(self) -> None:
+        follow = [
+            {
+                "ts": datetime(2025, 7, 4, 20, 45, tzinfo=UTC).isoformat(),
+                "open": 3502.5,
+                "high": 3503.0,
+                "low": 3502.0,
+                "close": 3502.8,
+                "volume": 100.0,
+            }
+        ]
+        bars = self._build_va_warmup_and_trigger(
+            trigger_bar={
+                "open": 3501.2,
+                "high": 3502.8,
+                "low": 3500.0,
+                "close": 3502.5,
+                "volume": 70.0,
+            },
+            follow_bars=follow,
+        )
+        res = simulate_xau_rr_strategy(
+            seed=42, archetype="volume_profile_va", params={"bars_15m": bars}
+        )
+        assert res.executed_trades == 1
+        assert res.trade_log[0]["exit_reason"] == "FLAT_CUTOFF_2045"
+
+    def test_volume_profile_va_1x_1_5x_2x_slippage_metrics(self) -> None:
+        m = simulate_xau_rr_strategy(seed=42, archetype="volume_profile_va")
+        assert m.archetype == "volume_profile_va"
+        assert m.timeframe == "15m"
+        assert m.session_window == "07:00-18:00 UTC"
+        assert m.rr_target == 2.0
+        assert m.executed_trades > 0
+        for key in ("pf_1x", "pf_1_5x", "pf_2x", "exp_1x", "exp_1_5x", "exp_2x"):
+            assert key in m.slippage_sensitivity

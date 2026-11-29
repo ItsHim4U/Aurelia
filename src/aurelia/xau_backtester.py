@@ -83,6 +83,17 @@ STRATEGY_ARCHETYPES: dict[str, dict[str, Any]] = {
         "sl_distance_points": 800.0,
         "requires_po3_filters": False,
     },
+    "volume_profile_va": {
+        "session_window": "07:00-18:00 UTC",
+        "flat_cutoff": "20:45 UTC",
+        "default_rr": 2.0,
+        "min_rr": 2.0,
+        "signal_prob_mult": 0.85,
+        "base_win_rate": 0.46,
+        "volatility_mult": 1.05,
+        "sl_distance_points": 900.0,
+        "requires_po3_filters": False,
+    },
 }
 
 TIMEFRAME_PROFILES: dict[str, dict[str, float]] = {
@@ -446,7 +457,7 @@ def _simulate_single_run(
 
 @dataclass(frozen=True, slots=True)
 class _OhlcBar:
-    """Internal OHLC bar for 5m and 15m deterministic simulations."""
+    """Internal OHLCV bar for 5m and 15m deterministic simulations."""
 
     ts: datetime
     open: float
@@ -454,6 +465,7 @@ class _OhlcBar:
     low: float
     close: float
     spread: float = DEFAULT_SPREAD_POINTS
+    volume: float = 0.0
 
 
 def _parse_bar_ts(raw_ts: Any) -> datetime:
@@ -477,6 +489,7 @@ def _parse_custom_5m_bars(
                 low=float(item["low"]),
                 close=float(item["close"]),
                 spread=float(item.get("spread", default_spread)),
+                volume=float(item.get("volume", 0.0)),
             )
         )
     return bars
@@ -1252,6 +1265,597 @@ def _simulate_three_candle_with_sensitivity(
     )
 
 
+def _generate_six_month_15m_bars(
+    *,
+    seed: int,
+    spread_points: float,
+    base_price: float = 3500.0,
+    trading_days: int = 130,
+) -> list[_OhlcBar]:
+    """Generate ~6 months of deterministic seeded 15m XAU/USD OHLCV bars."""
+    rng = random.Random(seed)
+    bars: list[_OhlcBar] = []
+    price = base_price
+    cur_date = datetime(2025, 7, 1, 0, 0, tzinfo=UTC)
+    days_generated = 0
+
+    while days_generated < trading_days:
+        if cur_date.weekday() >= 5:
+            cur_date += timedelta(days=1)
+            continue
+
+        # Multi-day trend regime so 1H EMA(20) vs EMA(50) alternates between bull and bear
+        regime_phase = (days_generated // 12) % 2
+        regime_drift = 0.08 if regime_phase == 0 else -0.08
+
+        for day_bar in range(96):
+            ts = cur_date + timedelta(minutes=15 * day_bar)
+            minute_of_day = ts.hour * 60 + ts.minute
+            bar_spread = abs(rng.gauss(spread_points, spread_points * 0.25))
+
+            if 7 * 60 <= minute_of_day < 18 * 60:
+                slot_base_vol = 320.0
+                vol_scale = 1.45
+            elif minute_of_day < 7 * 60:
+                slot_base_vol = 120.0
+                vol_scale = 0.85
+            else:
+                slot_base_vol = 150.0
+                vol_scale = 0.95
+
+            mean_rev = (base_price - price) * 0.0015
+            delta = regime_drift + mean_rev + rng.gauss(0.0, 1.15 * vol_scale)
+            o = round(price, 2)
+            c = round(max(2500.0, o + delta), 2)
+            wick_hi = abs(rng.gauss(0.65 * vol_scale, 0.35))
+            wick_lo = abs(rng.gauss(0.65 * vol_scale, 0.35))
+            h = round(max(o, c) + wick_hi, 2)
+            lo = round(min(o, c) - wick_lo, 2)
+
+            # Mix normal volume with occasional quiet-breakout RVOL in [0.55, 0.85]
+            if 7 * 60 <= minute_of_day < 18 * 60 and rng.random() < 0.38:
+                vol = round(slot_base_vol * rng.uniform(0.55, 0.88), 2)
+            else:
+                vol = round(slot_base_vol * rng.uniform(0.75, 1.35), 2)
+
+            bars.append(
+                _OhlcBar(
+                    ts=ts,
+                    open=o,
+                    high=h,
+                    low=lo,
+                    close=c,
+                    spread=bar_spread,
+                    volume=vol,
+                )
+            )
+            price = c
+
+        cur_date += timedelta(days=1)
+        days_generated += 1
+
+    return bars
+
+
+def _compute_prior_day_value_area(
+    day_bars: Sequence[_OhlcBar],
+    bin_width: float = 0.50,
+) -> tuple[float, float, float]:
+    """Build $0.50-bin volume-at-price histogram and return (VAL, VAH, POC) for 70% VA."""
+    if not day_bars:
+        return 0.0, 0.0, 0.0
+
+    hist: dict[int, float] = {}
+    for bar in day_bars:
+        vol = bar.volume if bar.volume > 0 else max(bar.high - bar.low, bin_width)
+        lo_bin = math.floor(bar.low / bin_width)
+        hi_bin = math.floor(bar.high / bin_width)
+        n_bins = max(1, hi_bin - lo_bin + 1)
+        share = vol / n_bins
+        for b in range(lo_bin, lo_bin + n_bins):
+            hist[b] = hist.get(b, 0.0) + share
+
+    total_vol = sum(hist.values())
+    if total_vol <= 0:
+        return 0.0, 0.0, 0.0
+
+    poc_bin = max(hist.keys(), key=lambda b: (hist[b], -b))
+    lo_idx = poc_bin
+    hi_idx = poc_bin
+    cum_vol = hist[poc_bin]
+    target_vol = 0.70 * total_vol
+    min_bin = min(hist.keys())
+    max_bin = max(hist.keys())
+
+    while cum_vol < target_vol and (lo_idx > min_bin or hi_idx < max_bin):
+        vol_below = hist.get(lo_idx - 1, -1.0) if lo_idx > min_bin else -1.0
+        vol_above = hist.get(hi_idx + 1, -1.0) if hi_idx < max_bin else -1.0
+        if vol_above >= vol_below and hi_idx < max_bin:
+            hi_idx += 1
+            cum_vol += hist.get(hi_idx, 0.0)
+        elif lo_idx > min_bin:
+            lo_idx -= 1
+            cum_vol += hist.get(lo_idx, 0.0)
+        else:
+            break
+
+    val = round(lo_idx * bin_width, 2)
+    vah = round((hi_idx + 1) * bin_width, 2)
+    poc = round((poc_bin + 0.5) * bin_width, 2)
+    return val, vah, poc
+
+
+def _compute_1h_ema_alignment(bars_15m: Sequence[_OhlcBar]) -> list[tuple[bool, bool]]:
+    """Compute zero-lookahead 1H Close vs EMA(50) & EMA(20) vs EMA(50) per 15m bar."""
+    alignment: list[tuple[bool, bool]] = []
+    completed_closes: list[float] = []
+    ema20: float | None = None
+    ema50: float | None = None
+    k20 = 2.0 / 21.0
+    k50 = 2.0 / 51.0
+
+    cur_hour_bucket: datetime | None = None
+    cur_hour_close: float = 0.0
+    cur_hour_finalized = False
+
+    def _finalize_hour(close_val: float) -> None:
+        nonlocal ema20, ema50
+        completed_closes.append(close_val)
+        n = len(completed_closes)
+        if n == 20:
+            ema20 = sum(completed_closes) / 20.0
+        elif n > 20 and ema20 is not None:
+            ema20 = close_val * k20 + ema20 * (1.0 - k20)
+        if n == 50:
+            ema50 = sum(completed_closes) / 50.0
+        elif n > 50 and ema50 is not None:
+            ema50 = close_val * k50 + ema50 * (1.0 - k50)
+
+    for bar in bars_15m:
+        bucket = bar.ts.replace(minute=0, second=0, microsecond=0)
+        if cur_hour_bucket is not None and bucket != cur_hour_bucket and not cur_hour_finalized:
+            _finalize_hour(cur_hour_close)
+            cur_hour_finalized = True
+
+        if cur_hour_bucket is None or bucket != cur_hour_bucket:
+            cur_hour_bucket = bucket
+            cur_hour_finalized = False
+
+        cur_hour_close = bar.close
+        if bar.ts.minute == 45 and not cur_hour_finalized:
+            _finalize_hour(cur_hour_close)
+            cur_hour_finalized = True
+
+        if ema20 is not None and ema50 is not None and completed_closes:
+            last_1h_close = completed_closes[-1]
+            bull_ok = last_1h_close > ema50 and ema20 > ema50
+            bear_ok = last_1h_close < ema50 and ema20 < ema50
+            alignment.append((bull_ok, bear_ok))
+        else:
+            alignment.append((False, False))
+
+    return alignment
+
+
+def _compute_atr_percentile_20d(
+    atr_15m: Sequence[float],
+    window_bars: int = 1920,
+) -> list[float]:
+    """Compute rolling 20-day (1920-bar) percentile rank for 15m ATR(14)."""
+    percentiles: list[float] = []
+    for i, cur in enumerate(atr_15m):
+        start = max(0, i - window_bars + 1)
+        win = atr_15m[start : i + 1]
+        pct = sum(1 for v in win if v <= cur) / len(win) if win else 0.0
+        percentiles.append(pct)
+    return percentiles
+
+
+def _simulate_volume_profile_va_single_run(
+    *,
+    bars_15m: Sequence[_OhlcBar],
+    atr_15m: Sequence[float],
+    atr_pct_20d: Sequence[float],
+    ema_1h_align: Sequence[tuple[bool, bool]],
+    seed: int,
+    rr_target: float,
+    spread_points: float,
+    slippage_points: float,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    max_trades: int | None,
+    session_window: str | None,
+) -> BacktestMetrics:
+    """Simulate 15m volume_profile_va across completed 15m/1H bars for fixed R:R & slippage."""
+    resolved_session = session_window or str(
+        STRATEGY_ARCHETYPES["volume_profile_va"]["session_window"]
+    )
+    max_risk_usd = account_equity * (risk_pct / 100.0)
+    point_size_usd = 0.01
+    point_value_per_lot = 1.0
+    total_cost_points = spread_points + slippage_points
+
+    trades: list[TradeRecord] = []
+    trade_log: list[dict[str, Any]] = []
+    net_rr_samples: list[float] = []
+    peak_equity = account_equity
+    current_equity = account_equity
+    max_drawdown_usd = 0.0
+    total_signals = 0
+    spread_rejected = 0
+    executed_count = 0
+
+    open_pos: dict[str, Any] | None = None
+    slot_volumes: dict[tuple[int, int], list[float]] = {}
+    cur_day_date = None
+    cur_day_bars: list[_OhlcBar] = []
+    prior_va: tuple[float, float, float] | None = None  # (VAL, VAH, POC)
+
+    def _record_close(
+        *,
+        pos: dict[str, Any],
+        bar_idx: int,
+        bar: _OhlcBar,
+        raw_pnl_points: float,
+        exit_reason: str,
+    ) -> None:
+        nonlocal current_equity, peak_equity, max_drawdown_usd, executed_count
+        pnl_points = raw_pnl_points - total_cost_points
+        outcome = "WIN" if pnl_points > 0 else "LOSS"
+        lot_size = float(pos["lot_size"])
+        pnl_usd = round(pnl_points * lot_size * point_value_per_lot, 2)
+        current_equity += pnl_usd
+        peak_equity = max(peak_equity, current_equity)
+        max_drawdown_usd = max(max_drawdown_usd, peak_equity - current_equity)
+
+        sl_pts = float(pos["sl_distance_points"])
+        tp_pts = sl_pts * rr_target
+        eff_sl = sl_pts + total_cost_points
+        eff_tp = tp_pts - total_cost_points
+        if eff_sl > 0:
+            net_rr_samples.append(eff_tp / eff_sl)
+
+        rec = TradeRecord(
+            trade_id=len(trades) + 1,
+            bar_index=bar_idx,
+            direction=str(pos["direction"]),
+            entry_price=round(float(pos["entry_price"]), 2),
+            stop_loss=round(float(pos["stop_loss"]), 2),
+            take_profit=round(float(pos["take_profit"]), 2),
+            bar_spread=round(bar.spread, 2),
+            outcome=outcome,
+            pnl_points=round(pnl_points, 4),
+            lot_size=lot_size,
+            pnl_usd=pnl_usd,
+        )
+        trades.append(rec)
+        trade_log.append(
+            {
+                "trade_id": rec.trade_id,
+                "bar_index": rec.bar_index,
+                "timestamp": bar.ts.isoformat(),
+                "direction": rec.direction,
+                "entry_price": rec.entry_price,
+                "stop_loss": rec.stop_loss,
+                "take_profit": rec.take_profit,
+                "bar_spread": rec.bar_spread,
+                "outcome": rec.outcome,
+                "exit_reason": exit_reason,
+                "pnl_points": rec.pnl_points,
+                "lot_size": rec.lot_size,
+                "pnl_usd": rec.pnl_usd,
+            }
+        )
+        executed_count += 1
+
+    for i, bar in enumerate(bars_15m):
+        bar_date = bar.ts.date()
+        if cur_day_date is None:
+            cur_day_date = bar_date
+        elif bar_date != cur_day_date:
+            prior_va = _compute_prior_day_value_area(cur_day_bars, bin_width=0.50)
+            cur_day_date = bar_date
+            cur_day_bars = []
+        cur_day_bars.append(bar)
+
+        slot_key = (bar.ts.hour, bar.ts.minute)
+        hist_slot_vols = slot_volumes.get(slot_key, [])
+        avg_slot_vol = (
+            sum(hist_slot_vols[-20:]) / len(hist_slot_vols[-20:]) if hist_slot_vols else 0.0
+        )
+        rvol = (bar.volume / avg_slot_vol) if avg_slot_vol > 0 else 0.0
+        slot_volumes.setdefault(slot_key, []).append(bar.volume)
+
+        if max_trades is not None and executed_count >= max_trades:
+            break
+
+        minute_of_day = bar.ts.hour * 60 + bar.ts.minute
+
+        if open_pos is not None:
+            is_flat_cutoff = minute_of_day >= (20 * 60 + 45) or bar_date > open_pos["date"]
+            direction = str(open_pos["direction"])
+            sl = float(open_pos["stop_loss"])
+            tp = float(open_pos["take_profit"])
+            sl_pts = float(open_pos["sl_distance_points"])
+            tp_pts = sl_pts * rr_target
+
+            if is_flat_cutoff:
+                raw_pts = (
+                    (bar.close - float(open_pos["entry_price"])) / point_size_usd
+                    if direction == "LONG"
+                    else (float(open_pos["entry_price"]) - bar.close) / point_size_usd
+                )
+                _record_close(
+                    pos=open_pos,
+                    bar_idx=i,
+                    bar=bar,
+                    raw_pnl_points=raw_pts,
+                    exit_reason="FLAT_CUTOFF_2045",
+                )
+                open_pos = None
+            elif direction == "LONG":
+                if bar.low <= sl:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=-sl_pts,
+                        exit_reason="SL",
+                    )
+                    open_pos = None
+                elif bar.high >= tp:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=tp_pts,
+                        exit_reason="TP",
+                    )
+                    open_pos = None
+            else:
+                if bar.high >= sl:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=-sl_pts,
+                        exit_reason="SL",
+                    )
+                    open_pos = None
+                elif bar.low <= tp:
+                    _record_close(
+                        pos=open_pos,
+                        bar_idx=i,
+                        bar=bar,
+                        raw_pnl_points=tp_pts,
+                        exit_reason="TP",
+                    )
+                    open_pos = None
+            continue
+
+        # Entry evaluation strictly inside 07:00-18:00 UTC with prior-day VA & warmup
+        if i < 3 or prior_va is None:
+            continue
+        if not (7 * 60 <= minute_of_day < 18 * 60):
+            continue
+
+        val, vah, _poc = prior_va
+        if vah <= val:
+            continue
+
+        cur_atr = atr_15m[i]
+        if cur_atr <= 0 or atr_pct_20d[i] < 0.50:
+            continue
+
+        if not (0.45 <= rvol <= 0.95):
+            continue
+
+        was_inside_va = any(val <= bars_15m[i - k].close <= vah for k in (1, 2, 3))
+        if not was_inside_va:
+            continue
+
+        bull_ok, bear_ok = ema_1h_align[i]
+        direction: str | None = None
+        if bull_ok and bar.close > vah and (bar.close - vah) <= 0.35 * cur_atr:
+            direction = "LONG"
+        elif bear_ok and bar.close < val and (val - bar.close) <= 0.35 * cur_atr:
+            direction = "SHORT"
+
+        if direction is None:
+            continue
+
+        entry_price = bar.close
+        sl = bar.low if direction == "LONG" else bar.high
+        stop_distance = abs(entry_price - sl)
+        if stop_distance < 0.40 * cur_atr or stop_distance > 1.60 * cur_atr:
+            continue
+
+        total_signals += 1
+        if bar.spread > max_spread_points:
+            spread_rejected += 1
+            rec = TradeRecord(
+                trade_id=len(trades) + 1,
+                bar_index=i,
+                direction="NONE",
+                entry_price=round(entry_price, 2),
+                stop_loss=0.0,
+                take_profit=0.0,
+                bar_spread=round(bar.spread, 2),
+                outcome="SPREAD_REJECTED",
+                pnl_points=0.0,
+                lot_size=0.0,
+                pnl_usd=0.0,
+            )
+            trades.append(rec)
+            trade_log.append(
+                {
+                    "trade_id": rec.trade_id,
+                    "bar_index": rec.bar_index,
+                    "timestamp": bar.ts.isoformat(),
+                    "direction": rec.direction,
+                    "entry_price": rec.entry_price,
+                    "stop_loss": rec.stop_loss,
+                    "take_profit": rec.take_profit,
+                    "bar_spread": rec.bar_spread,
+                    "outcome": rec.outcome,
+                    "pnl_points": rec.pnl_points,
+                    "lot_size": rec.lot_size,
+                    "pnl_usd": rec.pnl_usd,
+                }
+            )
+            continue
+
+        sl_pts = stop_distance / point_size_usd
+        tp_offset = stop_distance * rr_target
+        tp = entry_price + tp_offset if direction == "LONG" else entry_price - tp_offset
+        raw_lot = max_risk_usd / (sl_pts * point_value_per_lot) if sl_pts > 0 else 0.01
+        lot_size = max(0.01, math.floor(raw_lot * 100) / 100.0)
+        open_pos = {
+            "direction": direction,
+            "entry_price": entry_price,
+            "stop_loss": sl,
+            "take_profit": tp,
+            "sl_distance_points": sl_pts,
+            "lot_size": lot_size,
+            "date": bar_date,
+        }
+
+    executed = [t for t in trades if t.outcome in {"WIN", "LOSS"}]
+    wins = sum(1 for t in executed if t.outcome == "WIN")
+    losses = sum(1 for t in executed if t.outcome == "LOSS")
+    win_rate = wins / len(executed) if executed else 0.0
+    gross_wins = sum(t.pnl_usd for t in executed if t.outcome == "WIN")
+    gross_losses = abs(sum(t.pnl_usd for t in executed if t.outcome == "LOSS"))
+    net_pnl = sum(t.pnl_usd for t in executed)
+    expectancy = net_pnl / len(executed) if executed else 0.0
+    profit_factor = gross_wins / gross_losses if gross_losses > 0 else float("inf")
+    max_dd_pct = (max_drawdown_usd / account_equity * 100) if account_equity > 0 else 0.0
+    default_sl_pts = float(STRATEGY_ARCHETYPES["volume_profile_va"]["sl_distance_points"])
+    fallback_net_rr = (default_sl_pts * rr_target - total_cost_points) / (
+        default_sl_pts + total_cost_points
+    )
+    avg_net_rr = sum(net_rr_samples) / len(net_rr_samples) if net_rr_samples else fallback_net_rr
+
+    return BacktestMetrics(
+        seed=seed,
+        rr_target=rr_target,
+        nominal_rr=rr_target,
+        spread_points=spread_points,
+        slippage_points=slippage_points,
+        net_rr_after_costs=round(avg_net_rr, 4),
+        total_signals=total_signals,
+        spread_rejected_signals=spread_rejected,
+        executed_trades=len(executed),
+        wins=wins,
+        losses=losses,
+        win_rate=round(win_rate, 4),
+        gross_pnl_usd=round(net_pnl, 2),
+        net_pnl_usd=round(net_pnl, 2),
+        expectancy_per_trade_usd=round(expectancy, 4),
+        profit_factor=round(profit_factor, 4) if math.isfinite(profit_factor) else 999.99,
+        max_drawdown_usd=round(max_drawdown_usd, 2),
+        max_drawdown_pct=round(max_dd_pct, 2),
+        account_equity=account_equity,
+        risk_pct=risk_pct,
+        trade_log=trade_log,
+        timeframe="15m",
+        archetype="volume_profile_va",
+        session_window=resolved_session,
+    )
+
+
+def _simulate_volume_profile_va_with_sensitivity(
+    *,
+    seed: int,
+    rr_target: float,
+    spread_points: float,
+    slippage_points: float,
+    account_equity: float,
+    risk_pct: float,
+    max_spread_points: float,
+    params: dict[str, Any] | None,
+    max_trades: int | None,
+    session_window: str | None,
+) -> BacktestMetrics:
+    extra = params or {}
+    if "bars_15m" in extra:
+        bars_15m = _parse_custom_5m_bars(extra["bars_15m"], spread_points)
+    else:
+        bars_15m = _generate_six_month_15m_bars(
+            seed=seed,
+            spread_points=spread_points,
+            base_price=float(extra.get("base_price", 3500.0)),
+            trading_days=int(extra.get("trading_days", 130)),
+        )
+
+    atr_15m = _compute_atr(bars_15m, period=14)
+    atr_pct_20d = _compute_atr_percentile_20d(atr_15m, window_bars=1920)
+    ema_1h_align = _compute_1h_ema_alignment(bars_15m)
+
+    shared = {
+        "bars_15m": bars_15m,
+        "atr_15m": atr_15m,
+        "atr_pct_20d": atr_pct_20d,
+        "ema_1h_align": ema_1h_align,
+        "seed": seed,
+        "rr_target": rr_target,
+        "spread_points": spread_points,
+        "account_equity": account_equity,
+        "risk_pct": risk_pct,
+        "max_spread_points": max_spread_points,
+        "max_trades": max_trades,
+        "session_window": session_window,
+    }
+    baseline = _simulate_volume_profile_va_single_run(slippage_points=slippage_points, **shared)
+    stressed = _simulate_volume_profile_va_single_run(
+        slippage_points=slippage_points * 1.5, **shared
+    )
+    severe = _simulate_volume_profile_va_single_run(
+        slippage_points=slippage_points * 2.0, **shared
+    )
+
+    sensitivity = {
+        "baseline_slippage_points": round(slippage_points, 4),
+        "stressed_slippage_points": round(slippage_points * 1.5, 4),
+        "severe_slippage_points": round(slippage_points * 2.0, 4),
+        "pf_1x": baseline.profit_factor,
+        "pf_1_5x": stressed.profit_factor,
+        "pf_2x": severe.profit_factor,
+        "exp_1x": baseline.expectancy_per_trade_usd,
+        "exp_1_5x": stressed.expectancy_per_trade_usd,
+        "exp_2x": severe.expectancy_per_trade_usd,
+    }
+
+    return BacktestMetrics(
+        seed=baseline.seed,
+        rr_target=baseline.rr_target,
+        nominal_rr=baseline.nominal_rr,
+        spread_points=baseline.spread_points,
+        slippage_points=baseline.slippage_points,
+        net_rr_after_costs=baseline.net_rr_after_costs,
+        total_signals=baseline.total_signals,
+        spread_rejected_signals=baseline.spread_rejected_signals,
+        executed_trades=baseline.executed_trades,
+        wins=baseline.wins,
+        losses=baseline.losses,
+        win_rate=baseline.win_rate,
+        gross_pnl_usd=baseline.gross_pnl_usd,
+        net_pnl_usd=baseline.net_pnl_usd,
+        expectancy_per_trade_usd=baseline.expectancy_per_trade_usd,
+        profit_factor=baseline.profit_factor,
+        max_drawdown_usd=baseline.max_drawdown_usd,
+        max_drawdown_pct=baseline.max_drawdown_pct,
+        account_equity=baseline.account_equity,
+        risk_pct=baseline.risk_pct,
+        trade_log=baseline.trade_log,
+        timeframe=baseline.timeframe,
+        archetype=baseline.archetype,
+        session_window=baseline.session_window,
+        slippage_sensitivity=sensitivity,
+    )
+
+
 def simulate_xau_rr_strategy(
     *,
     seed: int,
@@ -1293,6 +1897,20 @@ def simulate_xau_rr_strategy(
 
     if normalized_arch == "three_candle_breakout":
         return _simulate_three_candle_with_sensitivity(
+            seed=seed,
+            rr_target=resolved_rr,
+            spread_points=spread_points,
+            slippage_points=slippage_points,
+            account_equity=account_equity,
+            risk_pct=risk_pct,
+            max_spread_points=max_spread_points,
+            params=params,
+            max_trades=max_trades,
+            session_window=session_window,
+        )
+
+    if normalized_arch == "volume_profile_va":
+        return _simulate_volume_profile_va_with_sensitivity(
             seed=seed,
             rr_target=resolved_rr,
             spread_points=spread_points,
