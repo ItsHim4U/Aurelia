@@ -280,217 +280,11 @@ def _simulate_single_run(
     archetype: str | None,
     session_window: str | None,
 ) -> BacktestMetrics:
-    """Execute a single deterministic simulation pass for a fixed slippage level."""
-    normalized_tf = _normalize_timeframe(timeframe)
+    """Reject unimplemented archetypes instead of generating synthetic Monte Carlo metrics."""
+    _normalize_timeframe(timeframe)
     normalized_arch = _normalize_archetype(archetype) if archetype is not None else None
-    arch_cfg = STRATEGY_ARCHETYPES[normalized_arch] if normalized_arch is not None else None
-    resolved_session = (
-        session_window
-        or (arch_cfg["session_window"] if arch_cfg is not None else "00:00-06:00 UTC")
-    )
-
-    profile = TIMEFRAME_PROFILES[normalized_tf]
-    effective_num_bars = max(1, int(round(num_bars * profile["bar_scale"])))
-
-    rng = random.Random(seed)
-    extra = params or {}
-
-    # Deterministic bar generation parameters (XAU/USD around 3500.00, 1.00 USD = 100 points)
-    base_price = float(extra.get("base_price", 3500.0))
-    vol_mult = float(arch_cfg["volatility_mult"]) if arch_cfg is not None else 1.0
-    sig_mult = float(arch_cfg["signal_prob_mult"]) if arch_cfg is not None else 1.0
-    default_wr = float(arch_cfg["base_win_rate"]) if arch_cfg is not None else 0.42
-    default_sl = float(arch_cfg["sl_distance_points"]) if arch_cfg is not None else 1000.0
-
-    volatility = float(extra.get("volatility", 0.008)) * profile["volatility_scale"] * vol_mult
-    signal_probability = min(
-        0.95, float(extra.get("signal_probability", 0.15)) * profile["signal_scale"] * sig_mult
-    )
-    base_win_rate = float(extra.get("base_win_rate", default_wr))
-
-    # Risk/sizing: $100 max risk (1% of $10,000), round down to 0.01 lots
-    # 1 standard lot = 100 oz; 1 point = $0.01/oz => $1.00 per point per standard lot
-    max_risk_usd = account_equity * (risk_pct / 100.0)
-    point_size_usd = XAU_POINT_SIZE
-    point_value_per_lot = 1.0
-
-    # Risk per trade in points (SL distance calibrated to realistic 500-1500 pts = $5-$15/oz)
-    sl_distance_points = float(extra.get("sl_distance_points", default_sl))
-    tp_distance_points = sl_distance_points * rr_target
-    sl_price_offset = sl_distance_points * point_size_usd
-    tp_price_offset = tp_distance_points * point_size_usd
-
-    # Lot size: risk / (SL_distance * point_value), floor to 0.01
-    raw_lot_size = max_risk_usd / (sl_distance_points * point_value_per_lot)
-    lot_size = math.floor(raw_lot_size * 100) / 100.0
-    if lot_size < 0.01:
-        lot_size = 0.01
-
-    # Cost adjustments per trade in points
-    total_cost_points = spread_points + slippage_points
-    effective_tp_points = tp_distance_points - total_cost_points
-    effective_sl_points = sl_distance_points + total_cost_points
-
-    nominal_rr = rr_target
-    net_rr = effective_tp_points / effective_sl_points if effective_sl_points > 0 else 0.0
-
-    trades: list[TradeRecord] = []
-    equity_curve: list[float] = [account_equity]
-    peak_equity = account_equity
-    max_drawdown_usd = 0.0
-    current_equity = account_equity
-    total_signals = 0
-    spread_rejected = 0
-    executed_count = 0
-
-    for bar_idx in range(effective_num_bars):
-        # Generate bar
-        bar_return = rng.gauss(0.0, volatility)
-        bar_price = base_price * (1 + bar_return)
-        bar_spread = abs(rng.gauss(spread_points, spread_points * 0.3))
-
-        # Signal generation (deterministic)
-        has_signal = rng.random() < signal_probability
-        if not has_signal:
-            continue
-
-        if arch_cfg is not None and arch_cfg.get("requires_po3_filters"):
-            # NY PO3 + IFVG confirmation: 1H bias, compression <= 0.6x ATR, sweep + IFVG
-            bias_aligned = rng.random() < 0.72
-            compression_atr_ratio = rng.uniform(0.25, 0.95)
-            sweep_ifvg_confirmed = rng.random() < 0.78
-            if not (bias_aligned and compression_atr_ratio <= 0.60 and sweep_ifvg_confirmed):
-                continue
-
-        total_signals += 1
-
-        # Spread filter: reject if bar spread > max_spread_points
-        if bar_spread > max_spread_points:
-            spread_rejected += 1
-            trades.append(TradeRecord(
-                trade_id=len(trades) + 1,
-                bar_index=bar_idx,
-                direction="NONE",
-                entry_price=round(bar_price, 2),
-                stop_loss=0.0,
-                take_profit=0.0,
-                bar_spread=round(bar_spread, 2),
-                outcome="SPREAD_REJECTED",
-                pnl_points=0.0,
-                lot_size=0.0,
-                pnl_usd=0.0,
-            ))
-            continue
-
-        # Direction
-        direction = "LONG" if rng.random() > 0.5 else "SHORT"
-
-        if direction == "LONG":
-            entry = round(bar_price, 2)
-            sl = round(entry - sl_price_offset, 2)
-            tp = round(entry + tp_price_offset, 2)
-        else:
-            entry = round(bar_price, 2)
-            sl = round(entry + sl_price_offset, 2)
-            tp = round(entry - tp_price_offset, 2)
-
-        # Win/loss outcome (deterministic from seed)
-        # Adjust win rate slightly based on R:R (higher R:R → lower win rate)
-        adjusted_win_rate = base_win_rate * (2.0 / rr_target) ** 0.3
-        adjusted_win_rate = min(adjusted_win_rate, 0.72 if normalized_arch else 0.65)
-        is_win = rng.random() < adjusted_win_rate
-
-        if is_win:
-            pnl_points = effective_tp_points
-            outcome = "WIN"
-        else:
-            pnl_points = -effective_sl_points
-            outcome = "LOSS"
-
-        pnl_usd = round(pnl_points * lot_size * point_value_per_lot, 2)
-        current_equity += pnl_usd
-        peak_equity = max(peak_equity, current_equity)
-        drawdown = peak_equity - current_equity
-        max_drawdown_usd = max(max_drawdown_usd, drawdown)
-        equity_curve.append(current_equity)
-
-        trades.append(TradeRecord(
-            trade_id=len(trades) + 1,
-            bar_index=bar_idx,
-            direction=direction,
-            entry_price=entry,
-            stop_loss=sl,
-            take_profit=tp,
-            bar_spread=round(bar_spread, 2),
-            outcome=outcome,
-            pnl_points=round(pnl_points, 4),
-            lot_size=lot_size,
-            pnl_usd=pnl_usd,
-        ))
-        executed_count += 1
-        if max_trades is not None and executed_count >= max_trades:
-            break
-
-    # Aggregate metrics
-    executed = [t for t in trades if t.outcome in {"WIN", "LOSS"}]
-    wins = sum(1 for t in executed if t.outcome == "WIN")
-    losses = sum(1 for t in executed if t.outcome == "LOSS")
-    win_rate = wins / len(executed) if executed else 0.0
-
-    gross_wins = sum(t.pnl_usd for t in executed if t.outcome == "WIN")
-    gross_losses = abs(sum(t.pnl_usd for t in executed if t.outcome == "LOSS"))
-    gross_pnl = sum(t.pnl_usd for t in executed)
-    net_pnl = gross_pnl  # costs already baked into effective TP/SL
-    expectancy = net_pnl / len(executed) if executed else 0.0
-    profit_factor = gross_wins / gross_losses if gross_losses > 0 else float("inf")
-    max_dd_pct = (max_drawdown_usd / account_equity * 100) if account_equity > 0 else 0.0
-
-    trade_log = [
-        {
-            "trade_id": t.trade_id,
-            "bar_index": t.bar_index,
-            "direction": t.direction,
-            "entry_price": t.entry_price,
-            "stop_loss": t.stop_loss,
-            "take_profit": t.take_profit,
-            "bar_spread": t.bar_spread,
-            "outcome": t.outcome,
-            "pnl_points": t.pnl_points,
-            "lot_size": t.lot_size,
-            "pnl_usd": t.pnl_usd,
-        }
-        for t in trades
-    ]
-
-    return BacktestMetrics(
-        seed=seed,
-        rr_target=rr_target,
-        nominal_rr=nominal_rr,
-        spread_points=spread_points,
-        slippage_points=slippage_points,
-        net_rr_after_costs=round(net_rr, 4),
-        total_signals=total_signals,
-        spread_rejected_signals=spread_rejected,
-        executed_trades=len(executed),
-        wins=wins,
-        losses=losses,
-        win_rate=round(win_rate, 4),
-        gross_pnl_usd=round(gross_pnl, 2),
-        net_pnl_usd=round(net_pnl, 2),
-        expectancy_per_trade_usd=round(expectancy, 4),
-        profit_factor=round(profit_factor, 4) if math.isfinite(profit_factor) else 999.99,
-        max_drawdown_usd=round(max_drawdown_usd, 2),
-        max_drawdown_pct=round(max_dd_pct, 2),
-        account_equity=account_equity,
-        risk_pct=risk_pct,
-        trade_log=trade_log,
-        timeframe=normalized_tf,
-        archetype=normalized_arch or DEFAULT_ARCHETYPE,
-        session_window=resolved_session,
-        pip_size=XAU_PIP_SIZE,
-        spread_pips=round(price_to_pips(spread_points * XAU_POINT_SIZE), 4),
-        slippage_pips=round(price_to_pips(slippage_points * XAU_POINT_SIZE), 4),
-        avg_stop_pips=round(price_to_pips(sl_distance_points * XAU_POINT_SIZE), 4),
+    raise NotImplementedError(
+        f"Real OHLC simulator not implemented for archetype: {normalized_arch}"
     )
 
 
@@ -2527,6 +2321,7 @@ def _simulate_ny_po3_single_run(
     max_spread_points: float,
     max_trades: int | None,
     session_window: str | None,
+    accum_atr_mult: float = 2.0,
 ) -> BacktestMetrics:
     """Simulate STRAT_PO3_15M_IFVG_V1 (ny_po3_ifvg) across real 5m+15m OHLC bars."""
     resolved_session = session_window or str(
@@ -2758,7 +2553,7 @@ def _simulate_ny_po3_single_run(
             accum_valid = (
                 cur_atr_15m > 0
                 and accum_range > 0
-                and accum_range <= 0.60 * cur_atr_15m
+                and accum_range <= accum_atr_mult * cur_atr_15m
             )
 
         # Phase 2: 10:00-12:00 NY manipulation sweep into 15m FVG + 5m IFVG entry
@@ -3050,6 +2845,7 @@ def _simulate_ny_po3_with_sensitivity(
         )
 
     atr_15m = _compute_atr(bars_15m, period=14)
+    accum_atr_mult = max(1e-6, float(extra.get("accum_atr_mult", 2.0)))
     shared = {
         "bars_5m": bars_5m,
         "bars_15m": bars_15m,
@@ -3062,6 +2858,7 @@ def _simulate_ny_po3_with_sensitivity(
         "max_spread_points": max_spread_points,
         "max_trades": max_trades,
         "session_window": session_window,
+        "accum_atr_mult": accum_atr_mult,
     }
     baseline = _simulate_ny_po3_single_run(slippage_points=slippage_points, **shared)
     stressed = _simulate_ny_po3_single_run(slippage_points=slippage_points * 1.5, **shared)

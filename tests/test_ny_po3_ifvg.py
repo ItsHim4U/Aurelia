@@ -68,10 +68,10 @@ def _build_synthetic_long_po3_bars(
     for idx in range(12):
         ts = t_accum + timedelta(minutes=5 * idx)
         if accum_range_wide:
-            # Range = 12.0 > 0.60 * 10.0 = 6.0 -> rejected
+            # Range = 9.0 > 0.60 * 10.0 = 6.0 -> rejected at 0.60, admitted at 2.5
             o = 3500.0 if idx == 0 else 3501.0
             c = 3502.0 if idx == 11 else 3501.0
-            bars_5m.append(_bar(ts, o, 3508.0, 3496.0, c))
+            bars_5m.append(_bar(ts, o, 3508.5, 3499.5, c))
         else:
             # Range = 3502.5 - 3499.5 = 3.0 <= 0.60 * 10.0 -> valid
             o = 3500.0 if idx == 0 else 3500.5
@@ -156,12 +156,19 @@ class TestNyPo3Ifvg:
 
     def test_rejects_wide_accumulation_range(self) -> None:
         bars_5m, bars_15m = _build_synthetic_long_po3_bars(accum_range_wide=True)
-        m = simulate_xau_rr_strategy(
+        m_rejected = simulate_xau_rr_strategy(
             seed=42,
             archetype="ny_po3_ifvg",
-            params={"bars_5m": bars_5m, "bars_15m": bars_15m},
+            params={"bars_5m": bars_5m, "bars_15m": bars_15m, "accum_atr_mult": 0.60},
         )
-        assert m.executed_trades == 0
+        assert m_rejected.executed_trades == 0
+
+        m_admitted = simulate_xau_rr_strategy(
+            seed=42,
+            archetype="ny_po3_ifvg",
+            params={"bars_5m": bars_5m, "bars_15m": bars_15m, "accum_atr_mult": 2.5},
+        )
+        assert m_admitted.executed_trades == 1
 
     def test_short_min_30_points_sl_and_2045_utc_flatten(self) -> None:
         bars_15m: list[dict[str, Any]] = []
