@@ -15,12 +15,18 @@ from aurelia.charter import (
     validate_charter_rules,
 )
 from aurelia.config import (
+    AURELIA_SEAT_ROSTER,
+    CONTEXT_OVERFLOW_THRESHOLD_TOKENS,
+    ESCALATION_MODEL,
     GOAT_M1_ROSTER,
+    GOVERNANCE_QUORUM,
     LOCKED_ROSTER,
     SeatSpec,
     Settings,
     get_active_roster,
     get_settings,
+    resolve_seat_entry,
+    resolve_seat_model,
 )
 from aurelia.graph import AureliaState, compile_founding_core
 from aurelia.ledger import (
@@ -68,6 +74,7 @@ from aurelia.xau_backtester import (
 )
 
 __all__ = [
+    "AURELIA_SEAT_ROSTER",
     "AureliaState",
     "BacktestMetrics",
     "BacktestRunRecord",
@@ -75,10 +82,13 @@ __all__ = [
     "BatchOnlySeatError",
     "BlindAuditPacket",
     "BoardPacketRecord",
+    "CONTEXT_OVERFLOW_THRESHOLD_TOKENS",
     "CharterRecord",
     "CitationItem",
+    "ESCALATION_MODEL",
     "FounderVerdictOutcome",
     "GOAT_M1_ROSTER",
+    "GOVERNANCE_QUORUM",
     "GovernanceRollupRecord",
     "ISTGovernanceScheduler",
     "InMemoryLedgerRepository",

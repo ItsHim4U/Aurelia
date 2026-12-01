@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import html
 import re
-from typing import TYPE_CHECKING, Any, TypeAlias
+from typing import TYPE_CHECKING, Any
 
 from core.seat_router import SeatResponse
 
@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from core.nova_gate import NovaVerdict
     from core.pod_dispatcher import PodExecutionResult
 
-InlineKeyboardMarkup: TypeAlias = dict[str, Any]
+type InlineKeyboardMarkup = dict[str, Any]
 
 _MD_BOLD_RE = re.compile(r"\*\*(.+?)\*\*")
 _MD_ITALIC_RE = re.compile(r"(?<!\*)\*(?!\*)(.+?)(?<!\*)\*(?!\*)")

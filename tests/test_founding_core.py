@@ -134,13 +134,16 @@ def test_seat_model_router_provider_mapping_and_spend_logging() -> None:
     router = SeatModelRouter(ledger=ledger, settings=settings)
 
     assert isinstance(router.get_model("+1"), ChatOpenAI)
+    assert isinstance(router.get_model("1"), ChatOpenAI)
+    assert isinstance(router.get_model("2"), ChatOpenAI)
+    assert isinstance(router.get_model("3"), ChatOpenAI)
     assert isinstance(router.get_model("4"), ChatOpenAI)
+    assert isinstance(router.get_model("6"), ChatOpenAI)
+    assert isinstance(router.get_model("8"), ChatOpenAI)
     assert isinstance(router.get_model("pool_fast"), ChatOpenAI)
-    assert isinstance(router.get_model("3"), ChatAnthropic)
     assert isinstance(router.get_model("7"), ChatAnthropic)
-    assert isinstance(router.get_model("1"), ChatGoogleGenerativeAI)
-    assert isinstance(router.get_model("6"), ChatGoogleGenerativeAI)
     assert isinstance(router.get_model("5"), ChatGoogleGenerativeAI)
+    assert isinstance(router.get_model("pool_deep"), ChatGoogleGenerativeAI)
     assert set(LOCKED_ROSTER.keys()) == {
         "+1",
         "1",
@@ -150,6 +153,7 @@ def test_seat_model_router_provider_mapping_and_spend_logging() -> None:
         "5",
         "6",
         "7",
+        "8",
         "pool_fast",
         "pool_deep",
     }
@@ -546,26 +550,26 @@ def test_goat_m1_dual_protocol_routing_and_zdr_header() -> None:
     router = SeatModelRouter(ledger=ledger, settings=goat_settings)
     assert router.roster is GOAT_M1_ROSTER
 
-    # Anthropic protocol seats (#3, #7) point at /provider (Anthropic SDK appends /v1/messages)
-    seat3 = router.get_model("3")
+    # Anthropic protocol seat (#7) points at /provider (Anthropic SDK appends /v1/messages)
     seat7 = router.get_model("7")
-    assert isinstance(seat3, ChatAnthropic)
     assert isinstance(seat7, ChatAnthropic)
-    assert seat3.model == "claude-sonnet-5-5"
-    assert seat3.anthropic_api_url == "https://api.commandcode.ai/provider"
-    assert seat3.anthropic_api_key.get_secret_value() == "offline-goat-key"
-    assert seat3.default_headers is None
+    assert seat7.model == "claude-haiku-5.5"
+    assert seat7.anthropic_api_url == "https://api.commandcode.ai/provider"
+    assert seat7.anthropic_api_key.get_secret_value() == "offline-goat-key"
+    assert seat7.default_headers is None
 
-    # OpenAI protocol seats (+1, 1, 2, 4, 5, 6, pool_fast, pool_deep) point at /provider/v1
+    # OpenAI protocol seats (+1, 1, 2, 3, 4, 5, 6, 8, pool_fast, pool_deep) point at /provider/v1
     for seat_key, expected_model in (
         ("+1", "gpt-6-luna"),
-        ("1", "Qwen/Qwen3.8-Max-Prime"),
-        ("2", "Qwen/Qwen4-Max"),
-        ("4", "deepseek/deepseek-v4-pro"),
-        ("5", "google/gemini-3.8-flash"),
-        ("6", "moonshotai/Kimi-K3.1-Pro"),
-        ("pool_fast", "deepseek/deepseek-v4.1-flash"),
-        ("pool_deep", "google/gemini-3.8-flash"),
+        ("1", "qwen4-max"),
+        ("2", "glm-5.3-flash"),
+        ("3", "gpt-5.6-sol"),
+        ("4", "deepseek-v4-pro"),
+        ("5", "gemini-3.8-flash"),
+        ("6", "glm-5.3"),
+        ("8", "kimi-k2.7-code"),
+        ("pool_fast", "deepseek-v4.1-flash"),
+        ("pool_deep", "gemini-3.8-flash"),
     ):
         model = router.get_model(seat_key)
         assert isinstance(model, ChatOpenAI)
@@ -574,11 +578,11 @@ def test_goat_m1_dual_protocol_routing_and_zdr_header() -> None:
         assert model.openai_api_key.get_secret_value() == "offline-goat-key"
         assert model.default_headers is None
 
-    # Seat #3 crosses protocols on fallback: Anthropic primary -> OpenAI fallback
+    # Seat #3 crosses protocols on fallback: OpenAI primary -> Anthropic escalation
     seat3_fallback = build_seat_fallback_model("3", goat_settings)
-    assert isinstance(seat3_fallback, ChatOpenAI)
-    assert seat3_fallback.model_name == "moonshotai/Kimi-K2.7-Code"
-    assert seat3_fallback.openai_api_base == "https://api.commandcode.ai/provider/v1"
+    assert isinstance(seat3_fallback, ChatAnthropic)
+    assert seat3_fallback.model == "claude-sonnet-5.5"
+    assert seat3_fallback.anthropic_api_url == "https://api.commandcode.ai/provider"
 
     # Optional ZDR header toggled cleanly via goat_enforce_zdr=True
     zdr_settings = _offline_settings(
@@ -608,9 +612,9 @@ def test_seat_fallback_on_quota_errors_logs_exact_rate_and_respects_spend_gate()
         lambda _msgs, _idx: AIMessage(
             content=json.dumps({"ceo_status": "APPROVED", "ceo_notes": "Fallback approved."}),
             usage_metadata={
-                "input_tokens": 1_000_000,
-                "output_tokens": 500_000,
-                "total_tokens": 1_500_000,
+                "input_tokens": 100_000,
+                "output_tokens": 50_000,
+                "total_tokens": 150_000,
             },
         )
     )
@@ -640,27 +644,27 @@ def test_seat_fallback_on_quota_errors_logs_exact_rate_and_respects_spend_gate()
         },
     )
 
-    # 429 triggers Seat #1 fallback and bills against deepseek/deepseek-v4-pro ($0.66/$1.98)
+    # 429 triggers Seat #1 fallback and bills against claude-sonnet-5.5 ($2.00/$10.00)
     resp_1 = router.invoke_seat("1", [HumanMessage(content="Review")], run_id="run-fb-1")
     assert "Fallback approved." in resp_1.content
     assert len(fallback_ceo.calls) == 1
     entry_1 = ledger.spend_entries[0]
-    assert entry_1.model_name == "deepseek/deepseek-v4-pro"
+    assert entry_1.model_name == "claude-sonnet-5.5"
     assert entry_1.cost_usd == pytest.approx(
         calculate_call_cost(
             "1",
-            input_tokens=1_000_000,
-            output_tokens=500_000,
+            input_tokens=100_000,
+            output_tokens=50_000,
             roster=GOAT_M1_ROSTER,
             used_fallback=True,
         )
     )
 
-    # 403 triggers Seat #3 fallback and bills against moonshotai/Kimi-K2.7-Code ($0.95/$4.00)
+    # 403 triggers Seat #3 fallback and bills against claude-sonnet-5.5 ($2.00/$10.00)
     resp_3 = router.invoke_seat("3", [HumanMessage(content="Deploy")], run_id="run-fb-3")
     assert resp_3.content == "fallback ok"
     entry_3 = ledger.spend_entries[1]
-    assert entry_3.model_name == "moonshotai/Kimi-K2.7-Code"
+    assert entry_3.model_name == "claude-sonnet-5.5"
     assert entry_3.cost_usd == pytest.approx(
         calculate_call_cost(
             "3",
@@ -789,7 +793,7 @@ def test_seat_fallback_handles_524_and_transient_gateway_errors() -> None:
     ceo_reply = router.invoke_seat("1", [HumanMessage(content="Draft charter")], run_id="run-524-1")
     assert "524 fallback ok" in ceo_reply.content
     assert len(fallback_ceo.calls) == 1
-    assert ledger.spend_entries[0].model_name == "deepseek/deepseek-v4-pro"
+    assert ledger.spend_entries[0].model_name == "claude-sonnet-5.5"
     assert ledger.spend_entries[0].cost_usd == pytest.approx(
         calculate_call_cost(
             "1",
@@ -803,7 +807,7 @@ def test_seat_fallback_handles_524_and_transient_gateway_errors() -> None:
     seat3_reply = router.invoke_seat("3", [HumanMessage(content="CI check")], run_id="run-524-3")
     assert seat3_reply.content == "anthropic 524 fallback ok"
     assert len(fallback_seat3.calls) == 1
-    assert ledger.spend_entries[1].model_name == "moonshotai/Kimi-K2.7-Code"
+    assert ledger.spend_entries[1].model_name == "claude-sonnet-5.5"
 
     # Message-only 524 errors ("Error code: 524") on OpenAI/Anthropic APIError also trigger fallback
     for raiser in (_openai_msg_only_524, _anthropic_msg_only_524):
@@ -816,7 +820,7 @@ def test_seat_fallback_handles_524_and_transient_gateway_errors() -> None:
             fallback_model=fb,
         )
         assert resp.content == "msg-524-recovered"
-        assert model_name == "deepseek/deepseek-v4-pro"
+        assert model_name == "claude-sonnet-5.5"
         assert used_fallback is True
         assert len(fb.calls) == 1
 
@@ -835,7 +839,7 @@ def test_seat_fallback_handles_524_and_transient_gateway_errors() -> None:
             fallback_model=fb,
         )
         assert resp.content == "transient-recovered"
-        assert model_name == "deepseek/deepseek-v4-pro"
+        assert model_name == "claude-sonnet-5.5"
         assert used_fallback is True
 
     # Non-transient 400 error does not trigger fallback
@@ -933,8 +937,8 @@ def test_goat_m1_qa_node_sanitizes_proposal_and_luna_tracks_fallback() -> None:
     assert ceo_usage == [
         {
             "seat_id": "1",
-            "role_name": "CEO",
-            "model_name": "deepseek/deepseek-v4-pro",
+            "role_name": "Principal Engineer",
+            "model_name": "claude-sonnet-5.5",
             "used_fallback": True,
             "cost_usd": pytest.approx(
                 calculate_call_cost(
@@ -948,7 +952,7 @@ def test_goat_m1_qa_node_sanitizes_proposal_and_luna_tracks_fallback() -> None:
         }
     ]
     luna_prompt_text = "\n".join(str(m.content) for m in overrides["+1"].calls[0])
-    assert "deepseek/deepseek-v4-pro" in luna_prompt_text
+    assert "claude-sonnet-5.5" in luna_prompt_text
 
 
 @pytest.mark.parametrize("auth_token_env", ["", "   "])
@@ -996,7 +1000,7 @@ def test_chat_anthropic_ignores_empty_auth_token_and_strips_api_key(
     try:
         cases = [
             (
-                GOAT_M1_ROSTER["3"],
+                GOAT_M1_ROSTER["7"],
                 _offline_settings(
                     roster_profile="goat_m1",
                     goat_api_key="  goat-trimmed-key \n",
@@ -1014,7 +1018,7 @@ def test_chat_anthropic_ignores_empty_auth_token_and_strips_api_key(
                 "goat-api-key-not-configured",
             ),
             (
-                LOCKED_ROSTER["3"],
+                LOCKED_ROSTER["7"],
                 _offline_settings(anthropic_api_key="  sk-ant-trimmed \n"),
                 "sk-ant-trimmed",
             ),
@@ -1211,7 +1215,7 @@ def test_connection_pool_resilience_settings_and_llm_timeouts(
 
     canonical_settings = _offline_settings(roster_profile="canonical")
     openai_canonical = build_seat_model(LOCKED_ROSTER["4"], canonical_settings)
-    anthropic_canonical = build_seat_model(LOCKED_ROSTER["3"], canonical_settings)
+    anthropic_canonical = build_seat_model(LOCKED_ROSTER["7"], canonical_settings)
     assert isinstance(openai_canonical, ChatOpenAI)
     assert isinstance(anthropic_canonical, ChatAnthropic)
     assert openai_canonical.request_timeout == 60.0
@@ -1222,16 +1226,16 @@ def test_connection_pool_resilience_settings_and_llm_timeouts(
     goat_settings = _offline_settings(roster_profile="goat_m1", goat_api_key="offline-goat-key")
     openai_goat = build_seat_model(GOAT_M1_ROSTER["1"], goat_settings)
     anthropic_goat = build_seat_model(GOAT_M1_ROSTER["7"], goat_settings)
-    openai_fallback = build_seat_fallback_model("3", goat_settings)
+    anthropic_fallback = build_seat_fallback_model("3", goat_settings)
     assert isinstance(openai_goat, ChatOpenAI)
     assert isinstance(anthropic_goat, ChatAnthropic)
-    assert isinstance(openai_fallback, ChatOpenAI)
+    assert isinstance(anthropic_fallback, ChatAnthropic)
     assert openai_goat.request_timeout == 60.0
     assert openai_goat.max_retries == 0
     assert anthropic_goat.default_request_timeout == 60.0
     assert anthropic_goat.max_retries == 0
-    assert openai_fallback.request_timeout == 60.0
-    assert openai_fallback.max_retries == 0
+    assert anthropic_fallback.default_request_timeout == 60.0
+    assert anthropic_fallback.max_retries == 0
 
 
 def test_task_001_ceo_drafts_charter_before_blind_qa_preserving_sop_seat_refs() -> None:

@@ -56,7 +56,7 @@ _FORBIDDEN_AUTHOR_KEYS: frozenset[str] = frozenset(
     }
 )
 
-VERITAS_SYSTEM_PROMPT = """You are Seat #6 (Veritas, Blind QA & Auditor) for Aurelia.
+VERITAS_SYSTEM_PROMPT = """You are Seat #6 (Veritas, QA, Security & Compliance Auditor) for Aurelia.
 Evaluate the deliverable strictly against `effective_spec` and `acceptance_criteria`.
 You have NO knowledge of who authored this work.
 XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).

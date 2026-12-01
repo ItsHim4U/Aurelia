@@ -11,6 +11,14 @@ from typing import Any
 
 import httpx
 
+from aurelia.config import (
+    AURELIA_SEAT_ROSTER,
+    CONTEXT_OVERFLOW_THRESHOLD_TOKENS,
+    ESCALATION_ELIGIBLE_SEATS,
+    ESCALATION_MODEL,
+    normalize_roster_seat_key,
+)
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_GOAT_BASE_URL = "https://api.commandcode.ai/provider/v1"
@@ -25,18 +33,57 @@ DEFAULT_LUNA_MAX_TOKENS = 650
 _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-5.6-luna": (0.10, 0.50),
     "gpt-6-luna": (0.10, 0.50),
+    "qwen4-max": (1.50, 4.50),
     "qwen-3.8-max-prime": (0.60, 1.80),
     "Qwen/Qwen3.8-Max-Prime": (0.60, 1.80),
+    "gpt-5.6-sol": (2.00, 10.00),
+    "claude-sonnet-5.5": (2.00, 10.00),
+    "claude-haiku-5.5": (0.10, 0.50),
+    "kimi-k2.7-code": (0.95, 4.00),
     "deepseek-v4-pro": (0.66, 1.98),
     "deepseek/deepseek-v4-pro": (0.66, 1.98),
     "deepseek-v4-flash": (0.15, 0.50),
     "deepseek/deepseek-v4-flash": (0.15, 0.50),
+    "deepseek-v4.1-flash": (0.15, 0.60),
+    "gemini-3.8-flash": (0.375, 1.875),
     "z-ai/glm-5.3-flash": (0.15, 0.50),
     "glm-5.3-flash": (0.15, 0.50),
+    "glm-5.3": (1.40, 4.40),
 }
 
 
+def estimate_prompt_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
+    """Estimate prompt token count (~4 chars/token) for context-overflow routing."""
+    total_chars = sum(len(str(msg.get("content") or "")) for msg in messages)
+    if total_chars <= 0:
+        return 0
+    return max(1, total_chars // 4)
+
+
 _FAST_MODEL_TOKENS = ("flash", "mini", "lite", "luna")
+
+
+def build_aurelia_seat_configs() -> list[SeatConfig]:
+    """Build `SeatConfig` entries from the finalized `AURELIA_SEAT_ROSTER`."""
+    configs: list[SeatConfig] = []
+    for raw_key, entry in AURELIA_SEAT_ROSTER.items():
+        seat_id = raw_key.lstrip("#") if raw_key.startswith("#") else raw_key
+        escalation = entry.get("escalation")
+        configs.append(
+            SeatConfig(
+                seat_id=seat_id,
+                role=str(entry["role"]),
+                pod="governance" if raw_key in {"#0", "#1", "#3"} else "operations",
+                primary_name=str(entry.get("name") or raw_key),
+                primary_model=str(entry["model"]),
+                standby_name=str(entry.get("name") or raw_key) if escalation else None,
+                standby_model=str(escalation) if escalation else None,
+                standby_badge=f"[Escalation: {escalation}]" if escalation else None,
+                daily_cap_usd=0.50 if raw_key == "#1" else 0.25,
+                is_active=True,
+            )
+        )
+    return configs
 
 
 def _strip_python_prefix(model_id: str) -> str:
@@ -322,10 +369,15 @@ class SeatRouter:
         *,
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
+        estimated_tokens: int | None = None,
     ) -> SeatResponse:
-        """Invoke a seat with True Identity enforcement and automatic standby failover."""
+        """Invoke a seat with identity enforcement, context-overflow escalation, and failover."""
         seat = await self.get_seat_config(seat_id)
         use_standby = bool(force_standby)
+        try:
+            normalized_seat = normalize_roster_seat_key(seat.seat_id)
+        except KeyError:
+            normalized_seat = str(seat.seat_id)
 
         if not use_standby and seat_id in {"+1", "1"}:
             daily_spend = await self.get_today_seat_spend(seat_id)
@@ -341,6 +393,48 @@ class SeatRouter:
 
         start = time.perf_counter()
         primary_model = _strip_python_prefix(seat.primary_model)
+        ctx_tokens = (
+            estimate_prompt_tokens(messages) if estimated_tokens is None else int(estimated_tokens)
+        )
+
+        # Context-overflow escalation: #3 Sylvie (gpt-5.6-sol) > 250K tokens -> claude-sonnet-5.5
+        if (
+            not use_standby
+            and (normalized_seat == "#3" or primary_model == "gpt-5.6-sol")
+            and ctx_tokens > CONTEXT_OVERFLOW_THRESHOLD_TOKENS
+        ):
+            logger.warning(
+                "Seat %s estimated context (%d tokens) exceeds %d; escalating to %s.",
+                seat.seat_id,
+                ctx_tokens,
+                CONTEXT_OVERFLOW_THRESHOLD_TOKENS,
+                ESCALATION_MODEL,
+            )
+            text, cost_usd, tool_calls = await self._call_chat_completions(
+                model_id=ESCALATION_MODEL,
+                messages=list(messages),
+                timeout_seconds=self._standby_timeout_seconds,
+                max_tokens=max_tokens,
+                tools=tools,
+            )
+            latency_ms = max(1, int((time.perf_counter() - start) * 1000))
+            return SeatResponse(
+                text=text,
+                seat_id=seat.seat_id,
+                persona_name=seat.primary_name,
+                model_id=ESCALATION_MODEL,
+                is_standby=True,
+                badge=f"[Escalation: {ESCALATION_MODEL}]",
+                latency_ms=latency_ms,
+                cost_usd=cost_usd,
+                tool_calls=tool_calls,
+            )
+
+        escalation_fallback = (
+            ESCALATION_MODEL if normalized_seat in ESCALATION_ELIGIBLE_SEATS else None
+        )
+        effective_standby_model = seat.standby_model or escalation_fallback
+
         if not use_standby:
             try:
                 text, cost_usd, tool_calls = await self._call_chat_completions(
@@ -372,33 +466,39 @@ class SeatRouter:
                     status_code,
                     response_text,
                 )
-                if not seat.standby_model:
+                if not effective_standby_model:
                     raise
                 logger.warning(
-                    "Failing over seat %s to standby %s (%s).",
+                    "Failing over seat %s to standby/escalation %s (%s).",
                     seat.seat_id,
-                    seat.standby_name,
-                    seat.standby_model,
+                    seat.standby_name or "Escalation",
+                    effective_standby_model,
                 )
             except (httpx.TimeoutException, httpx.HTTPError, TimeoutError) as exc:
-                if not seat.standby_model:
+                if not effective_standby_model:
                     raise
                 logger.warning(
-                    "Primary seat %s (%s) failed (%s: %s); failing over to standby %s (%s).",
+                    "Primary seat %s (%s) failed (%s: %s); failing over to %s (%s).",
                     seat.seat_id,
                     primary_model,
                     type(exc).__name__,
                     str(exc),
-                    seat.standby_name,
-                    seat.standby_model,
+                    seat.standby_name or "Escalation",
+                    effective_standby_model,
                 )
 
-        if not seat.standby_model:
+        if not effective_standby_model:
             raise RuntimeError(f"Seat {seat.seat_id!r} has no standby_model configured.")
 
-        standby_model = _strip_python_prefix(seat.standby_model)
-        standby_name = seat.standby_name or "Pixie"
-        badge = seat.standby_badge or f"[Standby: {standby_name}]"
+        standby_model = _strip_python_prefix(effective_standby_model)
+        standby_name = seat.standby_name or (
+            seat.primary_name if escalation_fallback else "Pixie"
+        )
+        badge = seat.standby_badge or (
+            f"[Escalation: {standby_model}]"
+            if escalation_fallback and not seat.standby_model
+            else f"[Standby: {standby_name}]"
+        )
         guard_msg = {
             "role": "system",
             "content": build_standby_system_guard(

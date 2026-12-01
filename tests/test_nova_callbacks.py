@@ -1,4 +1,4 @@
-"""Tests for Nova verdict cards, inline Telegram callbacks, /audit_pending, and chat queue context."""
+"""Tests for Nova verdict cards, inline callbacks, /audit_pending, and queue context."""
 
 from __future__ import annotations
 
@@ -211,7 +211,10 @@ def test_nova_callbacks_kill_counter_override_approve_transitions() -> None:
                 "message": {
                     "message_id": 101,
                     "chat": {"id": 555000111},
-                    "text": "🌙 Luna → 🛠️ Nova Audit\n🛑 Verdict: VETO\n110ms | $0.0010 | nova | qwen",
+                    "text": (
+                        "🌙 Luna → 🛠️ Nova Audit\n🛑 Verdict: VETO\n"
+                        "110ms | $0.0010 | nova | qwen"
+                    ),
                 },
                 "data": f"nova:kill:{audit_kill}",
             },
@@ -241,7 +244,10 @@ def test_nova_callbacks_kill_counter_override_approve_transitions() -> None:
                 "message": {
                     "message_id": 102,
                     "chat": {"id": 555000111},
-                    "text": "🌙 Luna → 🛠️ Nova Audit\n🛑 Verdict: COUNTER\n210ms | $0.0021 | nova | qwen",
+                    "text": (
+                        "🌙 Luna → 🛠️ Nova Audit\n🛑 Verdict: COUNTER\n"
+                        "210ms | $0.0021 | nova | qwen"
+                    ),
                 },
                 "data": f"nova:counter:{audit_cnt}",
             },
@@ -267,7 +273,10 @@ def test_nova_callbacks_kill_counter_override_approve_transitions() -> None:
                 "message": {
                     "message_id": 103,
                     "chat": {"id": 555000111},
-                    "text": "🌙 Luna → 🛠️ Nova Audit\n🛑 Verdict: VETO\n150ms | $0.0015 | nova | qwen",
+                    "text": (
+                        "🌙 Luna → 🛠️ Nova Audit\n🛑 Verdict: VETO\n"
+                        "150ms | $0.0015 | nova | qwen"
+                    ),
                 },
                 "data": f"nova:override:{audit_ovr}",
             },
@@ -286,7 +295,11 @@ def test_nova_callbacks_kill_counter_override_approve_transitions() -> None:
     assert recorded_http[-1][1]["text"].endswith("⚡ Founder Override Logged")
 
     # 4. nova:approve:{audit_id} -> status='approved'
-    task_app, audit_app = _seed_task_and_audit(ledger, verdict="greenlit", task_status="awaiting_approval")
+    task_app, audit_app = _seed_task_and_audit(
+        ledger,
+        verdict="greenlit",
+        task_status="awaiting_approval",
+    )
     res_app = bridge.handle_update(
         {
             "update_id": 13,

@@ -47,7 +47,10 @@ def handle_nova_callback(
     parts = (data or "").split(":", 2)
     if len(parts) != 3 or parts[0] != "nova" or parts[1] not in _FOOTER_LABELS or not parts[2]:
         if telegram_bridge is not None and callback_query_id:
-            telegram_bridge.answer_callback_query(callback_query_id, text="Unsupported Nova action.")
+            telegram_bridge.answer_callback_query(
+                callback_query_id,
+                text="Unsupported Nova action.",
+            )
         return {
             "ok": True,
             "authorized": True,

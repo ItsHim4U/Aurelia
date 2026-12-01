@@ -29,19 +29,20 @@ from aurelia.schemas import BlindAuditPacket, CitationItem, ResearchBrief
 def test_locked_roster_integrity() -> None:
     expected_seats = {
         "+1": ("Luna", "openai", "gpt-6-luna", 0.10, 0.50, False),
-        "1": ("CEO", "google", "gemini-4-carbon", 2.00, 10.00, False),
-        "2": ("Strategy, Learning & Career", "google", "gemini-4-hydrogen", 1.50, 7.50, False),
-        "3": ("GitHub & Pipeline Ops", "anthropic", "claude-sonnet-5-5", 2.00, 10.00, False),
-        "4": ("XAU Desk Lead", "openai", "gpt-6.2-sol", 2.00, 10.00, False),
-        "5": ("XAU Backtest 1:4/1:5", "google", "gemini-3.8-flash", 0.375, 1.875, True),
-        "6": ("QA & Compliance Auditor", "google", "gemini-4-carbon", 2.00, 10.00, False),
-        "7": ("Ops & Telemetry Clerk", "anthropic", "claude-haiku-5-5", 0.10, 0.50, False),
-        "pool_fast": ("Contract Worker Data", "openai", "gpt-6-luna", 0.10, 0.50, False),
-        "pool_deep": ("Contract Worker Research", "google", "gemini-3.8-flash", 0.75, 3.75, False),
+        "1": ("Principal Engineer", "openai", "qwen4-max", 1.50, 4.50, False),
+        "2": ("Strategy, Learning & Career", "openai", "glm-5.3-flash", 0.15, 0.50, False),
+        "3": ("CTO & GitHub Ops", "openai", "gpt-5.6-sol", 2.00, 10.00, False),
+        "4": ("XAU Desk Lead", "openai", "deepseek-v4-pro", 0.66, 1.98, False),
+        "5": ("XAU Backtest Runner", "google", "gemini-3.8-flash", 0.375, 1.875, True),
+        "6": ("QA, Security & Compliance Auditor", "openai", "glm-5.3", 1.40, 4.40, False),
+        "7": ("Ops & Telemetry", "anthropic", "claude-haiku-5.5", 0.10, 0.50, False),
+        "8": ("Dedicated Sandbox Builder", "openai", "kimi-k2.7-code", 0.95, 4.00, False),
+        "pool_fast": ("Contract Worker Data", "openai", "deepseek-v4.1-flash", 0.15, 0.60, False),
+        "pool_deep": ("Research Scout", "google", "gemini-3.8-flash", 0.75, 3.75, False),
     }
 
     assert set(LOCKED_ROSTER.keys()) == set(expected_seats.keys())
-    assert len(LOCKED_ROSTER) == 10
+    assert len(LOCKED_ROSTER) == 11
 
     for key, (role, provider, model, in_rate, out_rate, batch_only) in expected_seats.items():
         spec = LOCKED_ROSTER[key]
@@ -91,9 +92,9 @@ def test_settings_defaults_without_env(tmp_path, monkeypatch: pytest.MonkeyPatch
 
 
 def test_calculate_call_cost_accuracy() -> None:
-    # Seat 1: $2.00 / $10.00 per 1M tokens
+    # Seat 1 (qwen4-max): $1.50 / $4.50 per 1M tokens
     assert calculate_call_cost("1", input_tokens=1_000_000, output_tokens=500_000) == pytest.approx(
-        7.00
+        3.75
     )
     # Seat +1: $0.10 / $0.50 per 1M tokens with 50% cached input (10% rate = $0.01/1M)
     cost_with_cache = calculate_call_cost(
@@ -235,7 +236,7 @@ def test_goat_m1_roster_integrity_and_ceo_qa_family_separation() -> None:
             "gpt-6-luna",
             0.10,
             0.50,
-            "z-ai/glm-5.3-flash",
+            "glm-5.3-flash",
             "openai",
             0.15,
             0.50,
@@ -243,119 +244,132 @@ def test_goat_m1_roster_integrity_and_ceo_qa_family_separation() -> None:
             True,
         ),
         "1": (
-            "CEO",
+            "Principal Engineer",
             "openai",
-            "Qwen/Qwen3.8-Max-Prime",
-            4.00,
-            12.00,
-            "deepseek/deepseek-v4-pro",
-            "openai",
-            0.66,
-            1.98,
+            "qwen4-max",
+            1.50,
+            4.50,
+            "claude-sonnet-5.5",
+            "anthropic",
+            2.00,
+            10.00,
             False,
             True,
         ),
         "2": (
             "Strategy, Learning & Career",
             "openai",
-            "Qwen/Qwen4-Max",
-            1.50,
-            4.50,
-            "Qwen/Qwen3.8-27B",
-            "openai",
-            0.40,
-            3.00,
+            "glm-5.3-flash",
+            0.15,
+            0.50,
+            None,
+            None,
+            None,
+            None,
             False,
             True,
         ),
         "3": (
-            "GitHub & Pipeline Ops",
-            "anthropic",
-            "claude-sonnet-5-5",
+            "CTO & GitHub Ops",
+            "openai",
+            "gpt-5.6-sol",
             2.00,
             10.00,
-            "moonshotai/Kimi-K2.7-Code",
-            "openai",
-            0.95,
-            4.00,
+            "claude-sonnet-5.5",
+            "anthropic",
+            2.00,
+            10.00,
             False,
             True,
         ),
         "4": (
             "XAU Desk Lead",
             "openai",
-            "deepseek/deepseek-v4-pro",
+            "deepseek-v4-pro",
             0.66,
             1.98,
-            "deepseek/deepseek-v4.1-flash",
-            "openai",
-            0.15,
-            0.60,
+            None,
+            None,
+            None,
+            None,
             False,
             True,
         ),
         "5": (
-            "XAU Backtest 1:4/1:5",
+            "XAU Backtest Runner",
             "openai",
-            "google/gemini-3.8-flash",
+            "gemini-3.8-flash",
             1.50,
             7.50,
-            "inclusionai/ling-3.1-flash",
-            "openai",
-            0.30,
-            0.90,
+            None,
+            None,
+            None,
+            None,
             True,
             False,
         ),
         "6": (
-            "QA & Compliance Auditor",
+            "QA, Security & Compliance Auditor",
             "openai",
-            "moonshotai/Kimi-K3.1-Pro",
-            2.00,
-            10.00,
-            "zai-org/GLM-5.3",
-            "openai",
+            "glm-5.3",
             1.40,
             4.40,
+            None,
+            None,
+            None,
+            None,
             False,
             True,
         ),
         "7": (
-            "Ops & Telemetry Clerk",
+            "Ops & Telemetry",
             "anthropic",
-            "claude-haiku-5-5",
+            "claude-haiku-5.5",
             0.10,
             0.50,
-            "tencent/hy3-paid",
+            None,
+            None,
+            None,
+            None,
+            False,
+            True,
+        ),
+        "8": (
+            "Dedicated Sandbox Builder",
             "openai",
-            0.14,
-            0.58,
+            "kimi-k2.7-code",
+            0.95,
+            4.00,
+            "claude-sonnet-5.5",
+            "anthropic",
+            2.00,
+            10.00,
             False,
             True,
         ),
         "pool_fast": (
             "Contract Worker Data",
             "openai",
-            "deepseek/deepseek-v4.1-flash",
+            "deepseek-v4.1-flash",
             0.15,
             0.60,
-            "z-ai/glm-5.3-flash",
-            "openai",
-            0.15,
-            0.50,
+            None,
+            None,
+            None,
+            None,
             False,
             False,
         ),
         "pool_deep": (
             "Research Scout",
             "openai",
-            "google/gemini-3.8-flash",
+            "gemini-3.8-flash",
             1.50,
             7.50,
-            "z-ai/glm-5.3-flash",
-            "openai",
-            0.15,
-            0.50,
+            "claude-sonnet-5.5",
+            "anthropic",
+            2.00,
+            10.00,
             False,
             False,
         ),
@@ -394,7 +408,7 @@ def test_goat_m1_roster_integrity_and_ceo_qa_family_separation() -> None:
     colliding_roster = dict(GOAT_M1_ROSTER)
     colliding_roster["6"] = replace(
         GOAT_M1_ROSTER["6"],
-        fallback_model_name="deepseek/deepseek-v4.1-flash",
+        fallback_model_name="qwen4-max",
     )
     assert has_distinct_qa_ceo_families(colliding_roster) is False
 
@@ -407,7 +421,7 @@ def test_calculate_call_cost_supports_goat_m1_and_fallback_rates() -> None:
         roster=GOAT_M1_ROSTER,
         used_fallback=False,
     )
-    assert primary_ceo == pytest.approx(4.00 + 6.00)
+    assert primary_ceo == pytest.approx(1.50 + 2.25)
 
     fallback_ceo = calculate_call_cost(
         "1",
@@ -417,11 +431,11 @@ def test_calculate_call_cost_supports_goat_m1_and_fallback_rates() -> None:
         roster=GOAT_M1_ROSTER,
         used_fallback=True,
     )
-    # 500k uncached @ $0.66 + 500k cached @ $0.066 + 500k out @ $1.98
-    assert fallback_ceo == pytest.approx(0.33 + 0.033 + 0.99)
+    # 500k uncached @ $2.00 + 500k cached @ $0.20 + 500k out @ $10.00
+    assert fallback_ceo == pytest.approx(1.00 + 0.10 + 5.00)
 
     with pytest.raises(ValueError, match="fallback pricing"):
-        calculate_call_cost("1", input_tokens=100, output_tokens=50, used_fallback=True)
+        calculate_call_cost("4", input_tokens=100, output_tokens=50, used_fallback=True)
 
 
 def test_research_brief_rejects_decision_and_recommendation_fields() -> None:

@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
+from aurelia.config import ESCALATION_MODEL, GOVERNANCE_QUORUM
 from aurelia.xau_backtester import (
     ALLOWED_RR_TARGETS,
     DEFAULT_SLIPPAGE_POINTS,
@@ -28,6 +29,7 @@ from aurelia.xau_backtester import (
     price_to_pips,
     simulate_xau_rr_strategy,
 )
+from core.nova_gate import QuorumDecision, evaluate_merge_quorum
 from core.seat_router import SeatResponse, SeatRouter
 
 logger = logging.getLogger(__name__)
@@ -104,9 +106,13 @@ _TP_PIPS_RE = re.compile(
 
 QUANT_SEAT_ID = "4"
 ENGINE5_SEAT_ID = "5"
+FORGE_SEAT_ID = "8"
+FORGE_MAX_RETRIES = 2
+FORGE_TARGET_REPO = "au-playground"
+FORGE_BRANCH_PREFIX = "exp/"
 SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
 
-QUANT_SYSTEM_PROMPT = """You are Seat #4 (Quant, XAU/USD Strategist) for Aurelia.
+QUANT_SYSTEM_PROMPT = """You are Seat #4 (Aegis, XAU Desk Lead) for Aurelia.
 XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).
 Compile the approved specification into deterministic XAU/USD strategy parameters.
 Extract the exact bar timeframe (`1m`, `5m`, `15m`, `30m`, or `1h`), strategy archetype
@@ -137,7 +143,7 @@ Respond ONLY with a single valid JSON object matching this exact schema (no mark
 Ensure min_trades >= 100, max_trades is null or >= min_trades,
 and rr_ratio >= 1.1 (for ny_po3_ifvg / london_breakout) or >= 2.0 (for asian_breakout)."""
 
-ENGINE5_SYSTEM_PROMPT = """You are Seat #5 (Engine-5, XAU Batch Backtester) for Aurelia.
+ENGINE5_SYSTEM_PROMPT = """You are Seat #5 (Chronos, XAU Backtest Runner) for Aurelia.
 XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).
 Format the deterministic Python backtest results and OOS split into a crisp executive report.
 Start the executive summary header with `XAU/USD <timeframe>` using the exact tested timeframe
@@ -154,6 +160,26 @@ Respond ONLY with a single valid JSON object containing your structured delivera
   "deliverable": {},
   "key_points": ["bullet 1", "bullet 2"]
 }"""
+
+FORGE_SYSTEM_PROMPT = """You are Seat #8 (Forge, Dedicated Sandbox Builder) for Aurelia.
+Operate strictly inside an isolated git worktree targeting au-playground (exp/* branch).
+Generate clean Python code and tests, and iterate on pytest and ruff feedback (max 2 retries).
+Never touch main directly and never route /dev build logs or PR diffs to Seat #4 (Aegis).
+Respond ONLY with a single valid JSON object:
+{
+  "summary": "Concise summary of the sandbox patch and verification",
+  "files_changed": ["relative/path.py"],
+  "patch_notes": "Short implementation note"
+}"""
+
+
+def assert_dev_context_isolated(target_seat: str, payload_kind: str = "dev_log") -> None:
+    """Prevent /dev build logs or PR diffs from leaking into #4 Aegis (XAU Desk Lead)."""
+    normalized = _normalize_seat_id(target_seat).lower()
+    if normalized in {QUANT_SEAT_ID, "aegis"}:
+        raise ValueError(
+            f"Developer pod isolation violation: cannot route {payload_kind!r} to Seat #4 (Aegis)."
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -832,6 +858,138 @@ async def _execute_single_shot_seat(
     )
 
 
+def validate_production_merge_quorum(
+    *,
+    demon_approved: bool = False,
+    nova_approved: bool = False,
+    sylvie_approved: bool = False,
+    demon_veto: bool = False,
+    demon_override: bool = False,
+    source_branch: str = "exp/sandbox",
+    target_branch: str = "main",
+) -> QuorumDecision:
+    """Validate 3/4 governance quorum before promoting exp/* -> main."""
+    return evaluate_merge_quorum(
+        demon_approved=demon_approved,
+        nova_approved=nova_approved,
+        sylvie_approved=sylvie_approved,
+        demon_veto=demon_veto,
+        demon_override=demon_override,
+        source_branch=source_branch,
+        target_branch=target_branch,
+    )
+
+
+async def _execute_forge_sandbox_pipeline(
+    *,
+    task_id: str,
+    effective_spec: str,
+    router: SeatRouter,
+    branch_name: str | None = None,
+    worktree_runner: Any | None = None,
+) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
+    """Run #8 Forge sandbox codegen + pytest/ruff loop in isolated git worktree (max 2 retries)."""
+    default_branch = f"{FORGE_BRANCH_PREFIX}forge-{task_id[:8] or 'sandbox'}"
+    target_branch = (branch_name or default_branch).strip()
+    if not target_branch.startswith(FORGE_BRANCH_PREFIX):
+        target_branch = f"{FORGE_BRANCH_PREFIX}{target_branch}"
+
+    total_latency_ms = 0
+    total_cost_usd = 0.0
+    last_feedback = ""
+    last_artifact: dict[str, Any] = {}
+    persona_used = "Forge"
+    model_used = "kimi-k2.7-code"
+    is_standby = False
+    passed = False
+    retries_used = 0
+
+    for attempt in range(FORGE_MAX_RETRIES + 1):
+        retries_used = attempt
+        prompt = effective_spec
+        if last_feedback:
+            prompt = (
+                f"{effective_spec}\n\n"
+                f"Previous pytest/ruff feedback (attempt {attempt}):\n{last_feedback}"
+            )
+
+        resp: SeatResponse = await router.invoke_seat(
+            FORGE_SEAT_ID,
+            [
+                {"role": "system", "content": FORGE_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            max_tokens=1500,
+        )
+        persona_used = resp.persona_name
+        model_used = resp.model_id
+        is_standby = bool(resp.is_standby)
+        total_latency_ms += int(resp.latency_ms)
+        total_cost_usd += float(resp.cost_usd)
+
+        try:
+            last_artifact = _parse_json_object(resp.text)
+        except ValueError:
+            last_artifact = {"summary": (resp.text or "").strip()[:300], "raw": resp.text}
+
+        if worktree_runner is None:
+            passed = True
+            break
+
+        outcome = worktree_runner(
+            target_repo=FORGE_TARGET_REPO,
+            branch=target_branch,
+            artifact=last_artifact,
+            attempt=attempt,
+        )
+        if inspect.isawaitable(outcome):
+            outcome = await outcome
+
+        if isinstance(outcome, Mapping):
+            passed = bool(outcome.get("passed"))
+            last_feedback = str(outcome.get("output") or outcome.get("error") or "")
+        else:
+            passed = bool(outcome)
+            last_feedback = ""
+
+        if passed:
+            break
+
+    escalated = not passed
+    artifact: dict[str, Any] = {
+        "seat_id": FORGE_SEAT_ID,
+        "target_repo": FORGE_TARGET_REPO,
+        "worktree_branch": target_branch,
+        "isolated_worktree": True,
+        "retries_used": retries_used,
+        "max_retries": FORGE_MAX_RETRIES,
+        "passed": passed,
+        "escalated": escalated,
+        "escalation_model": ESCALATION_MODEL if escalated else None,
+        "aegis_context_isolated": True,
+        "quorum_required": GOVERNANCE_QUORUM["required"],
+        "deliverable": last_artifact,
+    }
+    status_label = (
+        "passed"
+        if passed
+        else f"escalated to {ESCALATION_MODEL} after {FORGE_MAX_RETRIES} retries"
+    )
+    summary_text = (
+        f"Forge (#8) sandbox on {FORGE_TARGET_REPO} ({target_branch}) {status_label}: "
+        f"{str(last_artifact.get('summary') or '').strip()}"
+    ).strip()[:500]
+    return (
+        persona_used,
+        model_used,
+        is_standby,
+        artifact,
+        summary_text,
+        total_latency_ms,
+        round(total_cost_usd, 6),
+    )
+
+
 def _persist_pod_execution(
     *,
     db_pool: Any | None,
@@ -882,6 +1040,8 @@ async def execute_claimed_task(
     task_row: dict[str, Any],
     db_pool: Any | None,
     router: SeatRouter,
+    *,
+    worktree_runner: Any | None = None,
 ) -> PodExecutionResult:
     """Execute a claimed pod task, persist to `pod_executions`, and return PodExecutionResult."""
     task_id = str(task_row.get("task_id") or "")
@@ -889,6 +1049,10 @@ async def execute_claimed_task(
     effective_spec = resolve_effective_spec(task_row, db_pool)
     raw_prompt = str(task_row.get("raw_prompt") or "").strip()
     fallback_prompt = str(task_row.get("raw_prompt") or task_row.get("user_prompt") or "").strip()
+
+    intent_lane = str(task_row.get("intent_lane") or "").strip().lower()
+    if seat_id == QUANT_SEAT_ID and intent_lane in {"dev", "/dev", "sandbox", "pr_diff"}:
+        assert_dev_context_isolated(seat_id, payload_kind=intent_lane)
 
     if seat_id == QUANT_SEAT_ID:
         (
@@ -904,6 +1068,25 @@ async def execute_claimed_task(
             raw_prompt=raw_prompt,
             fallback_prompt=fallback_prompt,
             router=router,
+        )
+    elif seat_id == FORGE_SEAT_ID:
+        raw_meta = task_row.get("metadata")
+        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        branch_name = str(task_row.get("branch_name") or meta.get("branch") or "").strip() or None
+        (
+            persona_used,
+            model_used,
+            is_standby,
+            artifact_json,
+            summary_text,
+            latency_ms,
+            cost_usd,
+        ) = await _execute_forge_sandbox_pipeline(
+            task_id=task_id,
+            effective_spec=effective_spec,
+            router=router,
+            branch_name=branch_name,
+            worktree_runner=worktree_runner,
         )
     elif seat_id in SUPPORTED_SINGLE_SHOT_SEATS:
         (

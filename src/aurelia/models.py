@@ -13,7 +13,15 @@ from langchain_anthropic import ChatAnthropic
 from langchain_google_genai import ChatGoogleGenerativeAI
 from langchain_openai import ChatOpenAI
 
-from aurelia.config import ProtocolName, SeatSpec, Settings, get_active_roster, get_settings
+from aurelia.config import (
+    CONTEXT_OVERFLOW_THRESHOLD_TOKENS,
+    ESCALATION_MODEL,
+    ProtocolName,
+    SeatSpec,
+    Settings,
+    get_active_roster,
+    get_settings,
+)
 from aurelia.ledger import (
     LedgerRepository,
     SpendEntry,
@@ -329,6 +337,19 @@ def _call_runnable(model: Any, messages: list[Any]) -> Any:
     return model.invoke(messages) if hasattr(model, "invoke") else model(messages)
 
 
+def estimate_prompt_tokens(messages: list[Any]) -> int:
+    """Estimate prompt token count (~4 chars/token) for context-overflow escalation."""
+    total_chars = 0
+    for msg in messages:
+        if isinstance(msg, Mapping):
+            total_chars += len(str(msg.get("content") or ""))
+        else:
+            total_chars += len(str(getattr(msg, "content", msg) or ""))
+    if total_chars <= 0:
+        return 0
+    return max(1, total_chars // 4)
+
+
 def invoke_with_seat_fallback(
     seat_key: str,
     messages: list[Any],
@@ -339,6 +360,7 @@ def invoke_with_seat_fallback(
     ledger: LedgerRepository | None = None,
     is_batch: bool = False,
     tools: list[dict[str, Any]] | None = None,
+    estimated_tokens: int | None = None,
 ) -> tuple[Any, str, bool]:
     """Invoke a seat's primary model with spend gating and fallback on transient HTTP errors.
 
@@ -379,6 +401,23 @@ def invoke_with_seat_fallback(
             decision="BLOCK",
             daily_spend_usd=0.0,
         )
+
+    ctx_tokens = (
+        estimate_prompt_tokens(messages) if estimated_tokens is None else int(estimated_tokens)
+    )
+    if (
+        seat_key.lstrip("#") == "3"
+        and spec.model_name == "gpt-5.6-sol"
+        and ctx_tokens > CONTEXT_OVERFLOW_THRESHOLD_TOKENS
+    ):
+        escalation_target = fallback_model or build_seat_fallback_model(seat_key, active_settings)
+        active_escalation = (
+            escalation_target.bind_tools(tools)
+            if tools and hasattr(escalation_target, "bind_tools")
+            else escalation_target
+        )
+        escalation_response = _call_runnable(active_escalation, messages)
+        return escalation_response, ESCALATION_MODEL, True
 
     primary = (
         primary_model if primary_model is not None else build_seat_model(spec, active_settings)

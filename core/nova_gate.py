@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
+from aurelia.config import GOVERNANCE_QUORUM
 from core.seat_router import SeatResponse, SeatRouter
 
 logger = logging.getLogger(__name__)
@@ -58,6 +59,98 @@ Respond ONLY with a single valid JSON object matching this exact schema (no pros
   "counter_proposal": "Lean MVP/fix if counter/veto (1-2 sentences, <180 chars), else null.",
   "action_plan": ["Max 3 short bullets"]
 }"""
+
+
+@dataclass(frozen=True, slots=True)
+class QuorumDecision:
+    """Result of evaluating the 3/4 governance quorum for exp/* -> main merges."""
+
+    approved: bool
+    total_weight: int
+    required_weight: int
+    votes: dict[str, bool]
+    vetoed_by_demon: bool
+    demon_override: bool
+    source_branch: str
+    target_branch: str
+    reason: str
+
+
+def evaluate_merge_quorum(
+    *,
+    demon_approved: bool = False,
+    nova_approved: bool = False,
+    sylvie_approved: bool = False,
+    demon_veto: bool = False,
+    demon_override: bool = False,
+    source_branch: str = "exp/sandbox",
+    target_branch: str = "main",
+) -> QuorumDecision:
+    """Enforce 3/4 governance quorum (Demon=2, Nova=1, Sylvie=1, required=3) for exp/* -> main.
+
+    Demon (#0) retains explicit veto and approval override authority.
+    """
+    required = int(GOVERNANCE_QUORUM["required"])
+    votes = {
+        "demon": bool(demon_approved or demon_override),
+        "nova": bool(nova_approved),
+        "sylvie": bool(sylvie_approved),
+    }
+    total_weight = (
+        (int(GOVERNANCE_QUORUM["demon"]) if votes["demon"] else 0)
+        + (int(GOVERNANCE_QUORUM["nova"]) if votes["nova"] else 0)
+        + (int(GOVERNANCE_QUORUM["sylvie"]) if votes["sylvie"] else 0)
+    )
+
+    if demon_veto:
+        return QuorumDecision(
+            approved=False,
+            total_weight=total_weight,
+            required_weight=required,
+            votes=votes,
+            vetoed_by_demon=True,
+            demon_override=False,
+            source_branch=source_branch,
+            target_branch=target_branch,
+            reason="Merge blocked: explicit veto by Demon (#0 Sovereign Lead).",
+        )
+
+    if demon_override:
+        return QuorumDecision(
+            approved=True,
+            total_weight=total_weight,
+            required_weight=required,
+            votes=votes,
+            vetoed_by_demon=False,
+            demon_override=True,
+            source_branch=source_branch,
+            target_branch=target_branch,
+            reason="Merge approved: Demon (#0 Sovereign Lead) explicit override.",
+        )
+
+    approved = total_weight >= required
+    if approved:
+        reason = (
+            f"Quorum satisfied ({total_weight}/4 >= {required}/4 required) "
+            f"for {source_branch} -> {target_branch}."
+        )
+    else:
+        reason = (
+            f"Quorum rejected ({total_weight}/4 < {required}/4 required) "
+            f"for {source_branch} -> {target_branch}."
+        )
+
+    return QuorumDecision(
+        approved=approved,
+        total_weight=total_weight,
+        required_weight=required,
+        votes=votes,
+        vetoed_by_demon=False,
+        demon_override=False,
+        source_branch=source_branch,
+        target_branch=target_branch,
+        reason=reason,
+    )
 
 
 @dataclass(frozen=True, slots=True)
