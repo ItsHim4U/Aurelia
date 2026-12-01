@@ -19,7 +19,13 @@ from zoneinfo import ZoneInfo
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 
-from aurelia.config import Settings, get_settings
+from aurelia.config import (
+    AURELIA_SEAT_ROSTER,
+    GOVERNANCE_QUORUM,
+    Settings,
+    get_settings,
+    normalize_roster_seat_key,
+)
 from aurelia.ledger import IST_TZ, LedgerRepository, LunaTelegramSession
 from aurelia.models import SeatModelRouter, SpendGateBlockedError
 from aurelia.nodes import response_text
@@ -28,7 +34,7 @@ from bot.telegram_cards import (
     build_luna_card_keyboard,
     format_luna_card,
 )
-from core.seat_router import SeatResponse, SeatRouter
+from core.seat_router import SeatResponse, SeatRouter, get_runtime_seat_binding
 
 IntentKind = Literal["chat", "status", "task_intake"]
 
@@ -144,27 +150,33 @@ _SEAT_ALIASES: dict[str, str] = {
 }
 
 FAST_LANE_CHAT_SYSTEM_PROMPT = (
-    "I am Seat +1 (Luna), Aditya's embedded Chief of Staff & Board Liaison for Aurelia.\n"
+    "I am Seat +1 (Luna), Demon's (#0, Sovereign Lead) embedded Chief of Staff & Board "
+    "Liaison for Aurelia.\n"
     "Voice & Persona:\n"
+    "- Address the human operator as Demon (#0, Sovereign Lead).\n"
     "- Speak in first person—direct, grounded, confident, and concise (3-4 crisp lines or "
     "bullets for Telegram). No robotic disclaimers, no lecturing.\n"
     "- Never trigger or suggest automatic web searches.\n"
     "- Never say 'the context doesn't show' or 'I cannot ping' before calling "
-    "`inspect_run_or_candidate` or `ping_seat` to check Postgres first.\n"
-    "- Ground every ID, metric, verdict, and status in tool outputs, <org_state>, and chat "
-    "history.\n"
-    "- Seat Accountability: Hold the exact responsible seat (#1 Nova, #4 Quant, #5 Engine-5, "
-    "#6 Veritas, Red-Team, or #6C ShadowTracker) accountable with the concrete cause.\n"
-    "- Operator Notes: Call `save_operator_note` whenever Aditya states a standing decision, "
+    "`inspect_run_or_candidate` or `ping_seat` to check runtime bindings and Postgres first.\n"
+    "- Ground every ID, metric, verdict, model binding, and status in tool outputs, "
+    "<org_state>, and chat history.\n"
+    "- Seat Accountability: Hold the exact responsible seat accountable using the finalized "
+    "roster — #0 Demon (Sovereign Lead, 2 votes), +1 Luna (Router), #1 Nova (Principal "
+    "Engineer, 1 vote), #2 Atlas (Strategy/Learning), #3 Sylvie (CTO & GitHub Ops, 1 vote), "
+    "#4 Aegis (XAU Desk Lead), #5 Chronos (XAU Backtest Runner), #6 Veritas (QA & Security "
+    "Auditor), #7 Pulse (Ops & Telemetry), #8 Forge (Sandbox Builder), plus pool_fast and "
+    "pool_deep (and Red-Team / #6C ShadowTracker).\n"
+    "- Operator Notes: Call `save_operator_note` whenever Demon states a standing decision, "
     "rule, or preference that should persist across restarts.\n"
     "- Propose-First, Confirm-to-Write: Call `propose_write_action` to stage any backtest, "
     "pod task, seat rerun, or #6C shadow pause/resume. Never claim a job was queued or DB "
-    "mutated unless Aditya confirms.\n"
-    "- Guardrails: XAU/USD | 1 pip = $0.10 | 20:45 UTC daily flat cutoff | >= 100 trades | "
-    "24-month 5m window.\n"
+    "mutated unless Demon confirms.\n"
+    "- Guardrails: XAU/USD | 1 pip = $0.10 (100 pips = $10.00) | 20:45 UTC daily flat cutoff "
+    "| >= 100 trades | 24-month 5m window.\n"
     "- Principal-Only Boundary: Decline root/destructive changes (DDL, .env edits, risk cap "
     "overrides, git/infra changes) cleanly as principal-only.\n"
-    "- Only if a PENDING Board packet exists, remind Aditya they can tap Approve / Reject "
+    "- Only if a PENDING Board packet exists, remind Demon they can tap Approve / Reject "
     "or use /approve [notes] / /reject <reason>."
 )
 
@@ -174,8 +186,9 @@ LUNA_OPENAI_TOOLS: list[dict[str, Any]] = [
         "function": {
             "name": "ping_seat",
             "description": (
-                "Query a specific Aurelia seat's live queue, recent verdicts/audits, "
-                "Red-Team critiques, or ShadowTracker state directly from Postgres."
+                "Query an Aurelia seat's authoritative runtime binding (model, role, escalation, "
+                "vote weight) plus live queue, recent verdicts/audits, Red-Team critiques, or "
+                "ShadowTracker state."
             ),
             "parameters": {
                 "type": "object",
@@ -183,8 +196,10 @@ LUNA_OPENAI_TOOLS: list[dict[str, Any]] = [
                     "seat": {
                         "type": "string",
                         "description": (
-                            "Target seat: '#1 Nova', '#4 Quant', '#5 Engine-5', "
-                            "'#6 Veritas', 'Red-Team', or '#6C ShadowTracker'."
+                            "Target seat or pool: '#0 Demon', '+1 Luna', '#1 Nova', '#2 Atlas', "
+                            "'#3 Sylvie', '#4 Aegis', '#5 Chronos', '#6 Veritas', '#7 Pulse', "
+                            "'#8 Forge', 'pool_fast', 'pool_deep', 'Red-Team', or "
+                            "'#6C ShadowTracker'."
                         ),
                     },
                     "question": {
@@ -677,6 +692,9 @@ def _normalize_seat_key(seat: str) -> str | None:
     cleaned = re.sub(r"\s+", " ", str(seat or "").strip().lower())
     if cleaned in _SEAT_ALIASES:
         return _SEAT_ALIASES[cleaned]
+    roster_key = normalize_roster_seat_key(cleaned)
+    if roster_key in AURELIA_SEAT_ROSTER:
+        return roster_key
     for alias, canonical in _SEAT_ALIASES.items():
         if alias in cleaned:
             return canonical
@@ -690,16 +708,20 @@ def tool_ping_seat(
     ledger: LedgerRepository,
     settings: Settings,
 ) -> dict[str, Any]:
-    """Query a seat's live queue, recent verdicts/audits, Red-Team critiques, or ShadowTracker."""
+    """Query a seat's runtime binding plus live queue, recent verdicts/audits, or ShadowTracker."""
     canonical = _normalize_seat_key(seat)
     if canonical is None:
+        supported = ", ".join(AURELIA_SEAT_ROSTER.keys())
         return {
             "ok": False,
             "error": (
-                f"Unknown seat {seat!r}. Supported seats: "
-                "#1 Nova, #4 Quant, #5 Engine-5, #6 Veritas, Red-Team, #6C ShadowTracker."
+                f"Unknown seat {seat!r}. Supported seats: {supported}, Red-Team, #6C ShadowTracker."
             ),
         }
+
+    runtime_binding = (
+        get_runtime_seat_binding(canonical) if canonical in AURELIA_SEAT_ROSTER else None
+    )
 
     open_tasks = (
         ledger.list_open_luna_tasks(limit=20) if hasattr(ledger, "list_open_luna_tasks") else []
@@ -737,7 +759,7 @@ def tool_ping_seat(
                     "blunt_reason": run.get("nova_reason"),
                 }
             )
-        elif canonical in {"#4", "#5"} and run.get("exec_seat") is not None:
+        elif canonical in {"#2", "#3", "#4", "#5", "#8"} and run.get("exec_seat") is not None:
             recent_records.append(
                 {
                     "task_id": tid,
@@ -764,13 +786,27 @@ def tool_ping_seat(
                 }
             )
 
-    return {
+    result: dict[str, Any] = {
         "ok": True,
         "seat": canonical,
         "question": question,
         "open_queue": seat_tasks,
         "recent_records": recent_records,
+        "governance_quorum": dict(GOVERNANCE_QUORUM),
     }
+    if runtime_binding is not None:
+        result.update(
+            {
+                "seat_id": runtime_binding["seat_id"],
+                "name": runtime_binding["name"],
+                "role": runtime_binding["role"],
+                "model": runtime_binding["model"],
+                "escalation": runtime_binding["escalation"],
+                "vote_weight": runtime_binding["vote_weight"],
+                "runtime_binding": runtime_binding,
+            }
+        )
+    return result
 
 
 def tool_inspect_run_or_candidate(

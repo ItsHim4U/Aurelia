@@ -276,3 +276,62 @@ async def test_forge_sandbox_isolation_caps_retries_and_blocks_aegis() -> None:
         assert result.artifact_json["aegis_context_isolated"] is True
     finally:
         await router.aclose()
+
+
+def test_ping_seat_returns_runtime_bindings_with_empty_db_history() -> None:
+    """ping_seat resolves all seats/pools from AURELIA_SEAT_ROSTER even with zero DB runs."""
+    from aurelia.ledger import InMemoryLedgerRepository
+    from bot.luna_fast_lane import FAST_LANE_CHAT_SYSTEM_PROMPT, tool_ping_seat
+    from core.seat_router import get_runtime_seat_binding, sync_seats_registry
+
+    assert "Demon (#0, Sovereign Lead)" in FAST_LANE_CHAT_SYSTEM_PROMPT
+    assert "#8 Forge" in FAST_LANE_CHAT_SYSTEM_PROMPT
+    assert "1 pip = $0.10 (100 pips = $10.00)" in FAST_LANE_CHAT_SYSTEM_PROMPT
+
+    settings = Settings(roster_profile="canonical")
+    ledger = InMemoryLedgerRepository(settings=settings)
+
+    cases = [
+        ("#0", "Demon", "Sovereign Lead / Final Decision Authority", "human", 2),
+        ("Demon", "Demon", "Sovereign Lead / Final Decision Authority", "human", 2),
+        ("#3", "Sylvie", "CTO & GitHub Ops", "gpt-5.6-sol", 1),
+        ("Sylvie", "Sylvie", "CTO & GitHub Ops", "gpt-5.6-sol", 1),
+        ("#4", "Aegis", "XAU Desk Lead", "deepseek-v4-pro", 0),
+        ("Aegis", "Aegis", "XAU Desk Lead", "deepseek-v4-pro", 0),
+        ("#8", "Forge", "Dedicated Sandbox Builder", "kimi-k2.7-code", 0),
+        ("Forge", "Forge", "Dedicated Sandbox Builder", "kimi-k2.7-code", 0),
+        ("pool_fast", "pool_fast", "Contract Worker Data", "deepseek-v4.1-flash", 0),
+        ("pool_deep", "pool_deep", "Research Scout", "gemini-3.8-flash", 0),
+    ]
+    for query, exp_name, exp_role, exp_model, exp_weight in cases:
+        res = tool_ping_seat(
+            seat=query,
+            question="Status and bound model?",
+            ledger=ledger,
+            settings=settings,
+        )
+        assert res["ok"] is True
+        assert res["name"] == exp_name
+        assert res["role"] == exp_role
+        assert res["model"] == exp_model
+        assert res["vote_weight"] == exp_weight
+        assert res["governance_quorum"] == GOVERNANCE_QUORUM
+        assert res["recent_records"] == []
+        binding = get_runtime_seat_binding(res["seat_id"])
+        assert binding["model"] == exp_model
+
+    executed_rows: list[tuple[Any, ...]] = []
+
+    class _FakeConn:
+        def execute(self, sql: str, params: tuple[Any, ...]) -> None:
+            assert "INSERT INTO seats_registry" in sql
+            executed_rows.append(params)
+
+    class _FakePool:
+        def connection(self) -> Any:
+            from contextlib import nullcontext
+
+            return nullcontext(_FakeConn())
+
+    assert sync_seats_registry(_FakePool()) == len(AURELIA_SEAT_ROSTER)
+    assert len(executed_rows) == len(AURELIA_SEAT_ROSTER)

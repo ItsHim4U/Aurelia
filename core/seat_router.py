@@ -16,6 +16,7 @@ from aurelia.config import (
     CONTEXT_OVERFLOW_THRESHOLD_TOKENS,
     ESCALATION_ELIGIBLE_SEATS,
     ESCALATION_MODEL,
+    GOVERNANCE_QUORUM,
     normalize_roster_seat_key,
 )
 
@@ -128,6 +129,102 @@ class SeatResponse:
     latency_ms: int
     cost_usd: float
     tool_calls: list[dict[str, Any]] | None = None
+
+
+_SEAT_POD_MAP: dict[str, str] = {
+    "#0": "sovereign",
+    "+1": "front_office",
+    "#1": "architecture",
+    "#2": "career",
+    "#3": "engineering",
+    "#4": "quant",
+    "#5": "quant",
+    "#6": "qa",
+    "#7": "ops",
+    "#8": "dev",
+    "pool_fast": "pool",
+    "pool_deep": "pool",
+}
+
+_SEAT_DAILY_CAPS: dict[str, float] = {
+    "#0": 0.0,
+    "+1": 0.25,
+    "#1": 0.50,
+    "#2": 0.40,
+    "#3": 1.30,
+    "#4": 1.30,
+    "#5": 1.30,
+    "#6": 0.40,
+    "#7": 0.10,
+    "#8": 1.30,
+    "pool_fast": 0.25,
+    "pool_deep": 0.50,
+}
+
+
+def get_runtime_seat_binding(seat_id: str) -> dict[str, Any]:
+    """Return authoritative runtime binding from `AURELIA_SEAT_ROSTER` and `GOVERNANCE_QUORUM`."""
+    normalized = normalize_roster_seat_key(seat_id)
+    if normalized not in AURELIA_SEAT_ROSTER:
+        raise KeyError(f"Seat {seat_id!r} not found in AURELIA_SEAT_ROSTER.")
+    entry = AURELIA_SEAT_ROSTER[normalized]
+    return {
+        "seat_id": normalized,
+        "name": entry.get("name", normalized),
+        "role": entry["role"],
+        "model": entry["model"],
+        "escalation": entry.get("escalation"),
+        "vote_weight": int(entry.get("vote_weight", 0)),
+        "governance_quorum": dict(GOVERNANCE_QUORUM),
+    }
+
+
+def sync_seats_registry(db_pool: Any) -> int:
+    """Idempotently sync `seats_registry` rows in Postgres to match `AURELIA_SEAT_ROSTER`."""
+    if db_pool is None:
+        return 0
+    upsert_sql = """
+        INSERT INTO seats_registry (
+            seat_id, role, pod, primary_name, primary_model,
+            standby_name, standby_model, standby_badge,
+            daily_cap_usd, is_active, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE, NOW())
+        ON CONFLICT (seat_id) DO UPDATE SET
+            role = EXCLUDED.role,
+            pod = EXCLUDED.pod,
+            primary_name = EXCLUDED.primary_name,
+            primary_model = EXCLUDED.primary_model,
+            standby_name = EXCLUDED.standby_name,
+            standby_model = EXCLUDED.standby_model,
+            standby_badge = EXCLUDED.standby_badge,
+            daily_cap_usd = EXCLUDED.daily_cap_usd,
+            is_active = TRUE,
+            updated_at = NOW()
+    """
+    synced = 0
+    with db_pool.connection() as conn:
+        for roster_key, entry in AURELIA_SEAT_ROSTER.items():
+            db_seat_id = roster_key.lstrip("#")
+            escalation = entry.get("escalation")
+            standby_name = "Escalation" if escalation else None
+            standby_badge = f"[Escalation: {escalation}]" if escalation else None
+            conn.execute(
+                upsert_sql,
+                (
+                    db_seat_id,
+                    str(entry["role"]),
+                    _SEAT_POD_MAP.get(roster_key, "core"),
+                    str(entry.get("name", roster_key)),
+                    str(entry["model"]),
+                    standby_name,
+                    escalation,
+                    standby_badge,
+                    float(_SEAT_DAILY_CAPS.get(roster_key, 0.25)),
+                ),
+            )
+            synced += 1
+    return synced
 
 
 def build_standby_system_guard(
