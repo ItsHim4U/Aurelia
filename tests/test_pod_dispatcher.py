@@ -1817,3 +1817,46 @@ async def test_track_a_lineage_equality_and_strict_mode_nova_cosign() -> None:
 
     assert cosigned is False
     assert "Strict mode veto" in veto_reason
+
+
+def test_daemon_tick_wires_shadow_health_and_alpha_ideation() -> None:
+    from aurelia.ledger import InMemoryLedgerRepository
+    from aurelia.models import SeatModelRouter
+    from aurelia.scheduler import ISTGovernanceScheduler
+    from aurelia.telegram_bridge import TelegramBridge
+    from scripts.run_ist_daemon import run_daemon_tick
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    bridge = TelegramBridge(
+        settings=settings,
+        ledger=ledger,
+        router=SeatModelRouter(ledger=ledger, settings=settings),
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json={"ok": True, "result": []})
+            )
+        ),
+    )
+    scheduler = ISTGovernanceScheduler(
+        ledger=ledger,
+        router=SeatModelRouter(ledger=ledger, settings=settings),
+        telegram_bridge=bridge,
+        settings=settings,
+    )
+    health_calls: list[datetime] = []
+    alpha_calls: list[datetime] = []
+    tick_out = run_daemon_tick(
+        scheduler=scheduler,
+        ledger=ledger,
+        bridge=bridge,
+        now_ist=datetime(2026, 6, 15, 12, 0),
+        completed_slots=set(),
+        poll_timeout=1,
+        shadow_health_hook=lambda ts: health_calls.append(ts) or [{"action": "HOLD"}],
+        alpha_ideation_hook=lambda ts: alpha_calls.append(ts) or {"triggered": False},
+    )
+    assert len(health_calls) == 1
+    assert len(alpha_calls) == 1
+    assert tick_out["shadow_health"] == [{"action": "HOLD"}]
+    assert tick_out["alpha_ideation"] == {"triggered": False}

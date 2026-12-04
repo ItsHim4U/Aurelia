@@ -28,7 +28,7 @@ from aurelia.telegram_bridge import TelegramBridge
 
 logger = logging.getLogger(__name__)
 
-OnceAction = Literal["reset", "scrum", "eod", "poll"]
+OnceAction = Literal["reset", "scrum", "eod", "poll", "audit-legacy-shadow"]
 
 
 def _coerce_strict_msgpack(settings: Settings) -> None:
@@ -128,7 +128,7 @@ def run_once(
 ) -> dict[str, Any]:
     """Execute a single governance step or Telegram poll iteration."""
     with ExitStack() as stack:
-        _, _, active_bridge, active_scheduler = build_runtime_components(
+        _, active_ledger, active_bridge, active_scheduler = build_runtime_components(
             settings=settings,
             ledger=ledger,
             checkpointer=checkpointer,
@@ -146,6 +146,12 @@ def run_once(
         if action == "poll":
             updates = active_bridge.poll_once(timeout=poll_timeout)
             return {"action": "poll", "processed_count": len(updates), "results": updates}
+        if action == "audit-legacy-shadow":
+            from aurelia.shadow_tracker import audit_legacy_shadow_candidates
+
+            db_pool = getattr(active_ledger, "_pool", None)
+            audit_res = audit_legacy_shadow_candidates(db_pool, retire=True)
+            return {"action": "audit-legacy-shadow", **audit_res}
         raise ValueError(f"Unsupported --once action: {action!r}")
 
 
@@ -173,6 +179,7 @@ def run_daemon_tick(
     pod_worker_hook: Callable[[], Any] | None = None,
     daily_report_hook: Callable[[datetime], Any] | None = None,
     shadow_tracker_hook: Callable[[datetime], Any] | None = None,
+    shadow_health_hook: Callable[[datetime], Any] | None = None,
     alpha_ideation_hook: Callable[[datetime], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one IST schedule evaluation + Telegram poll tick."""
@@ -226,6 +233,12 @@ def run_daemon_tick(
             shadow_tick_result = shadow_tracker_hook(now_ist)
         except Exception as exc:  # pragma: no cover - defensive background sweep
             logger.warning("ShadowTracker tick hook failed: %s", exc)
+    shadow_health_result: Any = None
+    if shadow_health_hook is not None:
+        try:
+            shadow_health_result = shadow_health_hook(now_ist)
+        except Exception as exc:  # pragma: no cover - defensive background sweep
+            logger.warning("Shadow health evaluation hook failed: %s", exc)
     alpha_ideation_result: Any = None
     if alpha_ideation_hook is not None:
         try:
@@ -239,6 +252,7 @@ def run_daemon_tick(
         "pod_cycle": pod_cycle_result,
         "daily_report": daily_report_result,
         "shadow_tick": shadow_tick_result,
+        "shadow_health": shadow_health_result,
         "alpha_ideation": alpha_ideation_result,
     }
 
@@ -280,9 +294,13 @@ def run_daemon(
         pod_worker_hook: Callable[[], Any] | None = None
         daily_report_hook: Callable[[datetime], Any] | None = None
         shadow_tracker_hook: Callable[[datetime], Any] | None = None
+        shadow_health_hook: Callable[[datetime], Any] | None = None
         alpha_ideation_hook: Callable[[datetime], Any] | None = None
         if db_pool is not None:
-            from aurelia.shadow_tracker import ShadowTracker
+            from aurelia.shadow_tracker import (
+                ShadowTracker,
+                evaluate_shadow_candidate_health,
+            )
             from bot.luna_fast_lane import _run_awaitable_sync
             from core.daily_ledger_report import run_scheduled_daily_report
             from core.nova_gate import process_queued_luna_tasks
@@ -299,15 +317,16 @@ def run_daemon(
                 wake_reason: str | None = None,
                 now_utc: datetime | None = None,
             ) -> Any:
+                alpha_router = SeatRouter(db_pool=db_pool, settings=active_settings)
                 try:
                     return await trigger_alpha_ideation_if_slot_open(
                         db_pool,
-                        pod_seat_router,
+                        alpha_router,
                         now_utc=now_utc,
                         wake_reason=wake_reason,
                     )
                 finally:
-                    await pod_seat_router.aclose()
+                    await alpha_router.aclose()
 
             def _wake_alpha(**kwargs: Any) -> Any:
                 return _run_awaitable_sync(
@@ -324,16 +343,19 @@ def run_daemon(
                 wake_alpha_fn=_wake_alpha,
             )
             last_shadow_tick_utc: datetime | None = None
+            last_shadow_health_utc: datetime | None = None
+            last_alpha_check_utc: datetime | None = None
 
             async def _nova_sweep_async() -> Any:
+                nova_router = SeatRouter(db_pool=db_pool, settings=active_settings)
                 try:
                     return await process_queued_luna_tasks(
                         db_pool=db_pool,
-                        seat_router=pod_seat_router,
+                        seat_router=nova_router,
                         limit=10,
                     )
                 finally:
-                    await pod_seat_router.aclose()
+                    await nova_router.aclose()
 
             def _run_nova_sweep() -> Any:
                 verdicts = _run_awaitable_sync(_nova_sweep_async())
@@ -367,11 +389,41 @@ def run_daemon(
                 last_shadow_tick_utc = current_utc
                 return shadow_tracker.tick(now_utc=current_utc)
 
+            def _run_shadow_health(current_ist: datetime) -> Any:
+                nonlocal last_shadow_health_utc
+                current_utc = current_ist.astimezone(UTC)
+                if (
+                    last_shadow_health_utc is not None
+                    and (current_utc - last_shadow_health_utc).total_seconds() < 60.0
+                ):
+                    return None
+                last_shadow_health_utc = current_utc
+                reports: list[dict[str, Any]] = []
+                for cand in shadow_tracker._list_active_candidates():
+                    reports.append(
+                        evaluate_shadow_candidate_health(
+                            db_pool,
+                            cand,
+                            now_utc=current_utc,
+                            send_telegram_fn=active_bridge.send_message,
+                            wake_alpha_fn=_wake_alpha,
+                        )
+                    )
+                return reports
+
             def _run_alpha_ideation(current_ist: datetime) -> Any:
+                nonlocal last_alpha_check_utc
+                current_utc = current_ist.astimezone(UTC)
+                if (
+                    last_alpha_check_utc is not None
+                    and (current_utc - last_alpha_check_utc).total_seconds() < 60.0
+                ):
+                    return None
+                last_alpha_check_utc = current_utc
                 return _run_awaitable_sync(
                     _alpha_wake_async(
                         wake_reason="daemon_slot_check",
-                        now_utc=current_ist.astimezone(UTC),
+                        now_utc=current_utc,
                     )
                 )
 
@@ -379,6 +431,7 @@ def run_daemon(
             pod_worker_hook = _run_pod_sweep
             daily_report_hook = _run_daily_report
             shadow_tracker_hook = _run_shadow_tick
+            shadow_health_hook = _run_shadow_health
             alpha_ideation_hook = _run_alpha_ideation
 
         try:
@@ -401,6 +454,7 @@ def run_daemon(
                     pod_worker_hook=pod_worker_hook,
                     daily_report_hook=daily_report_hook,
                     shadow_tracker_hook=shadow_tracker_hook,
+                    shadow_health_hook=shadow_health_hook,
                     alpha_ideation_hook=alpha_ideation_hook,
                 )
                 tick_summaries.append(tick_result)
@@ -423,8 +477,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode_group = parser.add_mutually_exclusive_group(required=True)
     mode_group.add_argument(
         "--once",
-        choices=("reset", "scrum", "eod", "poll"),
-        help="Run a single IST governance routine or Telegram poll iteration and exit.",
+        choices=("reset", "scrum", "eod", "poll", "audit-legacy-shadow"),
+        help="Run a single IST governance routine, legacy #6C audit, or Telegram poll and exit.",
     )
     mode_group.add_argument(
         "--daemon",

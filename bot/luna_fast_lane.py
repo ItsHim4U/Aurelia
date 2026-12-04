@@ -187,9 +187,10 @@ FAST_LANE_CHAT_SYSTEM_PROMPT = (
     "- Operator Notes: Call `save_operator_note` whenever Demon states a standing decision, "
     "rule, or preference that should persist across restarts.\n"
     "- Propose-First, Confirm-to-Write: Call `propose_write_action` to stage any backtest, "
-    "pod task, seat rerun, or #6C shadow pause/resume. Never execute writes, DDL, or merges "
-    "without explicit #0 Demon approval, and never claim a job was queued or DB mutated unless "
-    "Demon confirms.\n"
+    "pod task, seat rerun, or #6C shadow pause/resume, or call `trigger_alpha_cycle` when #0 Demon "
+    "wants to run or stage #2 Alpha ideation (if #6C slots < 3). Never execute writes, DDL, or "
+    "merges without explicit #0 Demon approval, and never claim a job was queued or DB mutated "
+    "unless Demon confirms.\n"
     "- Guardrails: XAU/USD | 1 pip = $0.10 (100 pips = $10.00) | 20:45 UTC daily flat cutoff "
     "| >= 100 trades | 24-month 5m window.\n"
     "- Principal-Only Boundary: Decline root/destructive changes (DDL, .env edits, risk cap "
@@ -338,13 +339,37 @@ LUNA_OPENAI_TOOLS: list[dict[str, Any]] = [
             "name": "get_system_visibility",
             "description": (
                 "Return live system visibility: current HEAD git commit/branch, active git "
-                "worktrees (e.g. au-playground), implemented vs. unimplemented archetypes in "
-                "xau_backtester.py, and recent counts/statuses from pod_executions, "
-                "paper_candidates, and shadow_tracker."
+                "worktrees (e.g. au-playground), backtester archetype inventory "
+                "(implemented_in_code vs research_status such as DROPPED for ny_po3_ifvg), "
+                "strategy_proposals, seat_scorecards, pod_executions, paper_candidates, "
+                "and #6C shadow_tracker slot capacity."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "trigger_alpha_cycle",
+            "description": (
+                "Trigger or stage a #2 Alpha strategy ideation cycle on demand when #6C shadow "
+                "slots are open. Directly invokes #2 Alpha when slots are open and a runtime "
+                "router is bound, or stages #0 Demon confirmation when force=True or unconfirmed."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "force": {
+                        "type": "boolean",
+                        "description": (
+                            "Bypass the 30-minute cooldown (default false). Triggers or stages "
+                            "an immediate #2 Alpha check when #6C slots are available."
+                        ),
+                    },
+                },
             },
         },
     },
@@ -551,7 +576,165 @@ def _fetch_shadow_snapshot(
         except Exception:
             pass
 
+    if status or db_pool is not None:
+        max_slots = int(status.get("max_slots") or 3)
+        active_list = status.get("active_candidates") or []
+        occupied_slots = (
+            int(status["occupied_slots"])
+            if "occupied_slots" in status
+            else sum(1 for c in active_list if not c.get("shadow_paused"))
+        )
+        open_slots = max(0, max_slots - occupied_slots)
+        status["max_slots"] = max_slots
+        status["occupied_slots"] = occupied_slots
+        status["open_slots"] = open_slots
+        if isinstance(status.get("stats"), dict):
+            status["stats"].setdefault("max_slots", max_slots)
+            status["stats"].setdefault("occupied_slots", occupied_slots)
+            status["stats"].setdefault("open_slots", open_slots)
+
     return status or None
+
+
+def _fetch_strategy_proposals(ledger: LedgerRepository, limit: int = 10) -> dict[str, Any]:
+    """Read recent `strategy_proposals` rows and status counts separately from `pod_executions`."""
+    db_pool = getattr(ledger, "_pool", None)
+    if db_pool is None:
+        return {"available": False, "total": 0, "by_status": {}, "recent": []}
+    try:
+        with db_pool.connection() as conn:
+            total_row = conn.execute("SELECT COUNT(*) FROM strategy_proposals").fetchone()
+            count_rows = conn.execute(
+                "SELECT status, COUNT(*) FROM strategy_proposals GROUP BY status"
+            ).fetchall()
+            rows = conn.execute(
+                """
+                SELECT proposal_id::text, spec_hash, archetype, timeframe,
+                       session_start_utc, session_end_utc, status, failure_reason,
+                       proposed_by, approved_by, created_at, updated_at
+                FROM strategy_proposals
+                ORDER BY created_at DESC
+                LIMIT %s
+                """,
+                (limit,),
+            ).fetchall()
+    except Exception as exc:
+        return {
+            "available": False,
+            "total": 0,
+            "by_status": {},
+            "recent": [],
+            "error": str(exc),
+        }
+
+    total = (
+        int(next(iter(total_row.values())) or 0)
+        if isinstance(total_row, Mapping)
+        else (int(total_row[0] or 0) if total_row else 0)
+    )
+    by_status: dict[str, int] = {}
+    for cr in count_rows or []:
+        if isinstance(cr, Mapping):
+            st = str(cr.get("status") or "UNKNOWN")
+            cnt = int(cr.get("count") or 0)
+        else:
+            st = str(cr[0] or "UNKNOWN")
+            cnt = int(cr[1] or 0)
+        by_status[st] = cnt
+
+    recent: list[dict[str, Any]] = []
+    for r in rows or []:
+        if isinstance(r, Mapping):
+            recent.append(
+                {
+                    "proposal_id": str(r.get("proposal_id") or "")[:12],
+                    "spec_hash": str(r.get("spec_hash") or ""),
+                    "archetype": str(r.get("archetype") or ""),
+                    "timeframe": str(r.get("timeframe") or ""),
+                    "session_window": (
+                        f"{r.get('session_start_utc') or ''}-{r.get('session_end_utc') or ''} UTC"
+                    ),
+                    "status": str(r.get("status") or ""),
+                    "failure_reason": r.get("failure_reason"),
+                    "proposed_by": str(r.get("proposed_by") or "#2"),
+                    "approved_by": r.get("approved_by"),
+                    "created_at": str(r.get("created_at") or ""),
+                    "updated_at": str(r.get("updated_at") or ""),
+                }
+            )
+        else:
+            recent.append(
+                {
+                    "proposal_id": str(r[0] or "")[:12],
+                    "spec_hash": str(r[1] or ""),
+                    "archetype": str(r[2] or ""),
+                    "timeframe": str(r[3] or ""),
+                    "session_window": f"{r[4] or ''}-{r[5] or ''} UTC",
+                    "status": str(r[6] or ""),
+                    "failure_reason": r[7],
+                    "proposed_by": str(r[8] or "#2"),
+                    "approved_by": r[9],
+                    "created_at": str(r[10] or ""),
+                    "updated_at": str(r[11] or ""),
+                }
+            )
+    return {
+        "available": True,
+        "total": total,
+        "by_status": by_status,
+        "recent": recent,
+    }
+
+
+def _fetch_seat_scorecards(ledger: LedgerRepository) -> list[dict[str, Any]]:
+    """Query all rows from `seat_scorecards` safely via `get_seat_scorecards`."""
+    db_pool = getattr(ledger, "_pool", None)
+    if db_pool is None:
+        return []
+    try:
+        from core.pod_dispatcher import get_seat_scorecards
+
+        return get_seat_scorecards(db_pool)
+    except Exception:
+        return []
+
+
+def _archetype_research_status_map(repo_root: Path | None = None) -> dict[str, str]:
+    """Return research lifecycle status (`ACTIVE`, `QUEUED`, `DROPPED`) per archetype."""
+    statuses: dict[str, str] = {
+        "volume_profile_va": "ACTIVE",
+        "three_candle_breakout": "ACTIVE",
+        "sma_18_2candle_breakout": "ACTIVE",
+        "asian_breakout": "QUEUED",
+        "london_breakout": "QUEUED",
+        "ny_po3_ifvg": "DROPPED",
+    }
+    doc_path = (
+        (repo_root or _repo_root())
+        / "docs"
+        / "strategies"
+        / "Active_and_Queued_Archetypes.md"
+    )
+    if doc_path.exists():
+        try:
+            for line in doc_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                if not line.strip().startswith("| `"):
+                    continue
+                parts = [p.strip().strip("`") for p in line.strip().strip("|").split("|")]
+                if len(parts) < 2:
+                    continue
+                key = parts[0].strip().lower()
+                raw_status = parts[1].upper()
+                if "DROPPED" in raw_status:
+                    statuses[key] = "DROPPED"
+                elif "QUEUED" in raw_status:
+                    statuses[key] = "QUEUED"
+                elif "ACTIVE" in raw_status or "RESEARCH" in raw_status:
+                    statuses[key] = "ACTIVE"
+        except Exception:
+            pass
+    statuses["ny_po3_ifvg"] = "DROPPED"
+    return statuses
 
 
 def _fetch_recent_pod_runs(ledger: LedgerRepository, limit: int = 5) -> list[dict[str, Any]]:
@@ -643,8 +826,11 @@ def build_luna_org_context(
     now_utc = datetime.now(UTC)
     now_ist = now_utc.astimezone(ist_tz)
 
+    research_status_map = _archetype_research_status_map()
     arch_summaries = [
-        f"{name} ({cfg['session_window']}, R:R {cfg['default_rr']}, min {cfg['min_rr']})"
+        f"{name} [code={'yes' if name in IMPLEMENTED_ARCHETYPES else 'stub'}, "
+        f"research={research_status_map.get(name, 'ACTIVE')}] "
+        f"({cfg['session_window']}, R:R {cfg['default_rr']}, min {cfg['min_rr']})"
         for name, cfg in STRATEGY_ARCHETYPES.items()
     ]
 
@@ -697,8 +883,12 @@ def build_luna_org_context(
         lines.append(
             "Shadow #6C Candidates: " + (", ".join(cand_strs) if cand_strs else "none")
         )
+        max_slots = int(shadow_snap.get("max_slots") or 3)
+        occupied_slots = int(shadow_snap.get("occupied_slots") or len(active_cands))
+        open_slots = int(shadow_snap.get("open_slots") or max(0, max_slots - occupied_slots))
         lines.append(
-            f"Shadow #6C Trades: open={len(open_trades)}, closed={stats.get('closed_count', 0)}, "
+            f"Shadow #6C Slots: {occupied_slots}/{max_slots} occupied ({open_slots} open) | "
+            f"Trades: open={len(open_trades)}, closed={stats.get('closed_count', 0)}, "
             f"win_rate={stats.get('win_rate_pct', 0.0)}%, "
             f"net_pnl=${stats.get('net_pnl_usd', 0.0):.2f}"
         )
@@ -728,6 +918,15 @@ def build_luna_org_context(
                     f"{strict_tag})"
                 )
             lines.append("Lead Scorecards: " + "; ".join(sc_parts))
+
+        proposals_info = _fetch_strategy_proposals(ledger, limit=5)
+        if proposals_info.get("available") and proposals_info.get("recent"):
+            prop_parts = [
+                f"{p.get('proposal_id', '')[:8]}:{p.get('archetype')}({p.get('timeframe')},"
+                f"status={p.get('status')})"
+                for p in proposals_info["recent"]
+            ]
+            lines.append("Strategy Proposals (#2 Alpha): " + "; ".join(prop_parts))
 
     # Last 5 pod_runs (Postgres) or open tasks (InMemory fallback)
     pod_runs = _fetch_recent_pod_runs(ledger, limit=5)
@@ -826,6 +1025,8 @@ def tool_ping_seat(
             "seat": "all",
             "question": question,
             "roster": roster_bindings,
+            "seat_scorecards": _fetch_seat_scorecards(ledger),
+            "strategy_proposals": _fetch_strategy_proposals(ledger, limit=5),
             "governance_quorum": dict(GOVERNANCE_QUORUM),
             "seat_router_class": SeatRouter.__name__,
         }
@@ -908,14 +1109,30 @@ def tool_ping_seat(
                 }
             )
 
+    scorecards = _fetch_seat_scorecards(ledger)
+    seat_scorecard = next(
+        (sc for sc in scorecards if str(sc.get("seat_id") or "").upper() == canonical.upper()),
+        None,
+    )
+
     result: dict[str, Any] = {
         "ok": True,
         "seat": canonical,
         "question": question,
         "open_queue": seat_tasks,
         "recent_records": recent_records,
+        "scorecard": seat_scorecard,
+        "seat_scorecards": scorecards,
         "governance_quorum": dict(GOVERNANCE_QUORUM),
     }
+    if canonical == "#2":
+        snap = _fetch_shadow_snapshot(ledger, settings)
+        result["strategy_proposals"] = _fetch_strategy_proposals(ledger, limit=10)
+        result["shadow_slots"] = {
+            "max_slots": int((snap or {}).get("max_slots") or 3),
+            "occupied_slots": int((snap or {}).get("occupied_slots") or 0),
+            "open_slots": int((snap or {}).get("open_slots") or 3),
+        }
     if runtime_binding is not None:
         result.update(
             {
@@ -1070,16 +1287,23 @@ def tool_get_system_visibility(
     worktrees_raw = _run_git_readonly(["worktree", "list", "--porcelain"], cwd=root)
     worktrees = _parse_git_worktrees(worktrees_raw)
 
+    research_status_map = _archetype_research_status_map(repo_root=root)
     implemented_archetypes: list[dict[str, Any]] = []
     unimplemented_archetypes: list[dict[str, Any]] = []
+    archetype_inventory: list[dict[str, Any]] = []
     for name, cfg in sorted(STRATEGY_ARCHETYPES.items()):
+        is_impl = name in IMPLEMENTED_ARCHETYPES
+        r_status = research_status_map.get(name, "ACTIVE" if is_impl else "QUEUED")
         summary = {
             "archetype": name,
+            "implemented_in_code": is_impl,
+            "research_status": r_status,
             "session_window": cfg.get("session_window"),
             "default_rr": cfg.get("default_rr"),
             "min_rr": cfg.get("min_rr"),
         }
-        if name in IMPLEMENTED_ARCHETYPES:
+        archetype_inventory.append(summary)
+        if is_impl:
             implemented_archetypes.append(summary)
         else:
             unimplemented_archetypes.append(summary)
@@ -1140,6 +1364,8 @@ def tool_get_system_visibility(
             cand_info["error"] = str(exc)
 
     shadow_snap = _fetch_shadow_snapshot(ledger, settings)
+    proposals_info = _fetch_strategy_proposals(ledger, limit=10)
+    scorecards = _fetch_seat_scorecards(ledger)
 
     return {
         "ok": True,
@@ -1152,7 +1378,15 @@ def tool_get_system_visibility(
         "archetypes": {
             "implemented": implemented_archetypes,
             "unimplemented": unimplemented_archetypes,
+            "inventory": archetype_inventory,
+            "dropped": sorted(
+                a["archetype"]
+                for a in archetype_inventory
+                if a.get("research_status") == "DROPPED"
+            ),
         },
+        "strategy_proposals": proposals_info,
+        "seat_scorecards": scorecards,
         "pod_executions": pod_exec_info,
         "paper_candidates": cand_info,
         "shadow_tracker": shadow_snap or {"status": "unavailable"},
@@ -1550,6 +1784,128 @@ def tool_propose_write_action(
     return {"valid": False, "error": f"Unsupported action_type {action_type!r}."}
 
 
+def _run_alpha_cycle_sync(
+    *,
+    db_pool: Any,
+    settings: Settings,
+    router: SeatRouter | None = None,
+    force: bool = False,
+    wake_reason: str = "telegram_trigger_alpha_cycle",
+) -> dict[str, Any]:
+    """Execute `trigger_alpha_ideation_if_slot_open` synchronously with clean SeatRouter scoping."""
+    from core.pod_dispatcher import (
+        ALPHA_COOLDOWN_MINUTES,
+        trigger_alpha_ideation_if_slot_open,
+    )
+
+    cooldown = 0 if force else ALPHA_COOLDOWN_MINUTES
+
+    async def _runner() -> dict[str, Any]:
+        if router is not None:
+            return await trigger_alpha_ideation_if_slot_open(
+                db_pool,
+                router,
+                cooldown_minutes=cooldown,
+                wake_reason=wake_reason,
+            )
+        scoped_router = SeatRouter(db_pool=db_pool, settings=settings)
+        try:
+            return await trigger_alpha_ideation_if_slot_open(
+                db_pool,
+                scoped_router,
+                cooldown_minutes=cooldown,
+                wake_reason=wake_reason,
+            )
+        finally:
+            await scoped_router.aclose()
+
+    return _run_awaitable_sync(_runner())
+
+
+def tool_trigger_alpha_cycle(
+    *,
+    chat_id: str,
+    ledger: LedgerRepository,
+    settings: Settings,
+    force: bool = False,
+    router: SeatModelRouter | Any | None = None,
+    require_confirmation: bool | None = None,
+) -> dict[str, Any]:
+    """Read slot capacity and either invoke #2 Alpha directly or stage #0 Demon confirmation."""
+    db_pool = getattr(ledger, "_pool", None)
+    snap = _fetch_shadow_snapshot(ledger, settings)
+    max_slots = int((snap or {}).get("max_slots") or 3)
+    occupied_slots = int((snap or {}).get("occupied_slots") or 0)
+    open_slots = int((snap or {}).get("open_slots") or max(0, max_slots - occupied_slots))
+
+    if db_pool is None:
+        return {
+            "ok": False,
+            "triggered": False,
+            "reason": "no_db_pool",
+            "max_slots": max_slots,
+            "occupied_slots": occupied_slots,
+            "open_slots": open_slots,
+        }
+
+    if open_slots <= 0 and not force:
+        return {
+            "ok": False,
+            "triggered": False,
+            "reason": "slots_full",
+            "max_slots": max_slots,
+            "occupied_slots": occupied_slots,
+            "open_slots": 0,
+            "hint": "All #6C slots are full; run legacy #6C audit or wait for retirement.",
+        }
+
+    should_stage = bool(require_confirmation is True) or (
+        require_confirmation is not False
+        and (force or not isinstance(router, SeatRouter))
+    )
+    if should_stage:
+        proposal = {
+            "action_type": "trigger_alpha_cycle",
+            "target_seat": "#2",
+            "force": bool(force),
+            "max_slots": max_slots,
+            "occupied_slots": occupied_slots,
+            "open_slots": open_slots,
+            "user_prompt": (
+                f"Trigger #2 Alpha ideation cycle "
+                f"(force={bool(force)}, open_slots={open_slots}/{max_slots})"
+            ),
+        }
+        _set_pending_proposal(chat_id, proposal)
+        return {
+            "ok": True,
+            "valid": True,
+            "pending_confirmation": True,
+            "expires_in_seconds": int(PROPOSAL_TTL_SECONDS),
+            "max_slots": max_slots,
+            "occupied_slots": occupied_slots,
+            "open_slots": open_slots,
+            "proposal": proposal,
+        }
+
+    alpha_router = router if isinstance(router, SeatRouter) else None
+    outcome = _run_alpha_cycle_sync(
+        db_pool=db_pool,
+        settings=settings,
+        router=alpha_router,
+        force=bool(force),
+        wake_reason="telegram_direct_trigger",
+    )
+    return {
+        "ok": True,
+        "mode": "direct_invocation",
+        "max_slots": max_slots,
+        "occupied_slots": occupied_slots,
+        "open_slots": open_slots,
+        **outcome,
+    }
+
+
 def _execute_luna_tool(
     *,
     name: str,
@@ -1557,6 +1913,7 @@ def _execute_luna_tool(
     chat_id: str,
     ledger: LedgerRepository,
     settings: Settings,
+    router: SeatModelRouter | Any | None = None,
 ) -> dict[str, Any]:
     if name == "ping_seat":
         return tool_ping_seat(
@@ -1588,6 +1945,14 @@ def _execute_luna_tool(
         return tool_read_aurelia_docs(path=str(args.get("path") or ""))
     if name == "get_system_visibility":
         return tool_get_system_visibility(ledger=ledger, settings=settings)
+    if name == "trigger_alpha_cycle":
+        return tool_trigger_alpha_cycle(
+            chat_id=chat_id,
+            ledger=ledger,
+            settings=settings,
+            force=bool(args.get("force", False)),
+            router=router,
+        )
     return {"ok": False, "error": f"Unknown tool {name!r}."}
 
 
@@ -1648,11 +2013,14 @@ def _build_status_card(
             paused_c = snap.get("paused_candidates") or []
             open_t = snap.get("open_trades") or []
             stats = snap.get("stats") or {}
+            max_slots = int(snap.get("max_slots") or 3)
+            occupied_slots = int(snap.get("occupied_slots") or len(active_c))
+            open_slots = int(snap.get("open_slots") or max(0, max_slots - occupied_slots))
             body = "\n".join(
                 [
                     (
-                        f"• #6C Bench: {len(active_c)} active | {len(paused_c)} paused | "
-                        f"{len(open_t)} open trades"
+                        f"• #6C Slots: {occupied_slots}/{max_slots} ({open_slots} open) | "
+                        f"{len(paused_c)} paused | {len(open_t)} open trades"
                     ),
                     (
                         f"• Closed: {stats.get('closed_count', 0)} | "
@@ -1717,6 +2085,39 @@ def _execute_proposal(
 ) -> FastLaneResult:
     start = time.perf_counter()
     action_type = str(proposal.get("action_type") or "queue_backtest")
+
+    if action_type == "trigger_alpha_cycle":
+        db_pool = getattr(ledger, "_pool", None)
+        if db_pool is None:
+            return _deterministic_card(
+                intent="task_intake",
+                body="• #2 Alpha unavailable (no database pool configured).",
+                footer="alpha | 0 tokens",
+                action="fast_lane:alpha_unavailable",
+                start_ts=start,
+                target_seat="#2",
+            )
+        outcome = _run_alpha_cycle_sync(
+            db_pool=db_pool,
+            settings=settings,
+            force=bool(proposal.get("force", False)),
+            wake_reason="demon_confirm",
+        )
+        if outcome.get("triggered"):
+            prop_id = str(outcome.get("proposal_id") or "")[:8]
+            arch = outcome.get("archetype") or "?"
+            tf = outcome.get("timeframe") or "?"
+            body = f"• #2 Alpha Triggered ({prop_id}): PROPOSED `{arch}` ({tf})"
+        else:
+            body = f"• #2 Alpha Not Triggered: `{outcome.get('reason') or 'skipped'}`"
+        return _deterministic_card(
+            intent="task_intake",
+            body=body,
+            footer="alpha cycle | 0 tokens",
+            action="fast_lane:trigger_alpha_cycle",
+            start_ts=start,
+            target_seat="#2",
+        )
 
     if action_type in {"shadow_pause", "shadow_resume"}:
         target_id = str(proposal.get("target_id") or "")
@@ -2187,6 +2588,7 @@ def route_luna_message(
                 chat_id=chat_id,
                 ledger=ledger,
                 settings=active_settings,
+                router=router,
             )
             tool_outcomes.append(f"{tool_name}({json.dumps(tool_args, default=str)})")
             messages.append(

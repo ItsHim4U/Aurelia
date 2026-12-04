@@ -965,7 +965,9 @@ def test_turn_to_turn_memory_continuity_and_operator_notes_and_propose_confirm()
             self._step = 0
 
         def bind_tools(self, tools: list[Any]) -> _ToolAwareFakeLuna:
-            assert len(tools) == 4
+            from bot.luna_fast_lane import LUNA_OPENAI_TOOLS
+
+            assert len(tools) == len(LUNA_OPENAI_TOOLS)
             return self
 
         def invoke(self, messages: list[Any]) -> AIMessage:
@@ -1199,3 +1201,284 @@ def test_ping_seat_all_roster_and_seat_router_metadata() -> None:
     sylvie_res = tool_ping_seat(seat="#3", question="Model?", ledger=ledger, settings=settings)
     assert sylvie_res["ok"] is True
     assert sylvie_res["seat_router_config"]["primary_model"] == "gpt-5.6-sol"
+
+
+def test_luna_visibility_proposals_scorecards_slots_and_trigger_alpha_cycle(
+    monkeypatch: Any,
+) -> None:
+    from uuid import uuid4
+
+    import bot.luna_fast_lane as fast_lane_mod
+    from bot.luna_fast_lane import (
+        LUNA_OPENAI_TOOLS,
+        tool_get_system_visibility,
+        tool_ping_seat,
+        tool_trigger_alpha_cycle,
+    )
+    from core.seat_router import SeatConfig
+
+    clear_chat_buffer()
+    clear_pending_proposal("555000111")
+
+    assert "trigger_alpha_cycle" in {t["function"]["name"] for t in LUNA_OPENAI_TOOLS}
+
+    class _FakeCursor:
+        def __init__(self, row: Any = None, rows: list[Any] | None = None) -> None:
+            self._row = row
+            self._rows = rows or []
+
+        def fetchone(self) -> Any:
+            return self._row
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+    class _FakeDb:
+        def __init__(self) -> None:
+            self.candidates: list[dict[str, Any]] = [
+                {
+                    "candidate_id": str(uuid4()),
+                    "task_id": str(uuid4()),
+                    "strategy_name": "Valid VA",
+                    "timeframe": "15m",
+                    "metrics_json": {
+                        "archetype": "volume_profile_va",
+                        "session_window": "07:00-18:00 UTC",
+                        "rr_target": 2.0,
+                    },
+                    "status": "promoted",
+                    "shadow_paused": False,
+                    "created_at": datetime.now(UTC),
+                }
+            ]
+            self.proposals: list[dict[str, Any]] = [
+                {
+                    "proposal_id": str(uuid4()),
+                    "spec_hash": "abc123def456",
+                    "archetype": "three_candle_breakout",
+                    "timeframe": "5m",
+                    "session_start_utc": "08:00",
+                    "session_end_utc": "17:00",
+                    "status": "PROPOSED",
+                    "failure_reason": None,
+                    "proposed_by": "#2",
+                    "approved_by": None,
+                    "created_at": datetime.now(UTC),
+                    "updated_at": datetime.now(UTC),
+                }
+            ]
+            self.scorecards: list[dict[str, Any]] = [
+                {
+                    "seat_id": "#4",
+                    "seat_name": "Aegis",
+                    "approvals": 2,
+                    "rejections_caught": 0,
+                    "shadow_wins": 1,
+                    "shadow_retirements": 0,
+                    "consecutive_failures": 0,
+                    "strict_mode": False,
+                    "updated_at": datetime.now(UTC),
+                },
+                {
+                    "seat_id": "#6",
+                    "seat_name": "Veritas",
+                    "approvals": 0,
+                    "rejections_caught": 3,
+                    "shadow_wins": 0,
+                    "shadow_retirements": 0,
+                    "consecutive_failures": 0,
+                    "strict_mode": False,
+                    "updated_at": datetime.now(UTC),
+                },
+            ]
+
+        @contextmanager
+        def connection(self) -> Any:
+            db = self
+
+            class _Conn:
+                def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakeCursor:
+                    norm = " ".join(sql.split())
+                    if "FROM seat_scorecards" in norm:
+                        rows = [
+                            (
+                                s["seat_id"],
+                                s["seat_name"],
+                                s["approvals"],
+                                s["rejections_caught"],
+                                s["shadow_wins"],
+                                s["shadow_retirements"],
+                                s["consecutive_failures"],
+                                s["strict_mode"],
+                                s["updated_at"],
+                            )
+                            for s in db.scorecards
+                        ]
+                        return _FakeCursor(rows=rows)
+                    if "SELECT COUNT(*) FROM strategy_proposals" in norm:
+                        return _FakeCursor(row=(len(db.proposals),))
+                    if "FROM strategy_proposals GROUP BY status" in norm:
+                        return _FakeCursor(row=None, rows=[("PROPOSED", len(db.proposals))])
+                    if "FROM strategy_proposals" in norm and "ORDER BY created_at DESC" in norm:
+                        rows = [
+                            (
+                                p["proposal_id"],
+                                p["spec_hash"],
+                                p["archetype"],
+                                p["timeframe"],
+                                p["session_start_utc"],
+                                p["session_end_utc"],
+                                p["status"],
+                                p["failure_reason"],
+                                p["proposed_by"],
+                                p["approved_by"],
+                                p["created_at"],
+                                p["updated_at"],
+                            )
+                            for p in db.proposals
+                        ]
+                        return _FakeCursor(rows=rows)
+                    if "SELECT COUNT(*) FROM pod_executions" in norm:
+                        return _FakeCursor(row=(0,))
+                    if "FROM pod_executions" in norm:
+                        return _FakeCursor(rows=[])
+                    if "FROM paper_candidates" in norm and "GROUP BY status" in norm:
+                        return _FakeCursor(rows=[("promoted", False, len(db.candidates))])
+                    if "FROM paper_candidates" in norm and "WHERE LOWER(status) IN" in norm:
+                        rows = [
+                            (
+                                c["candidate_id"],
+                                c["task_id"],
+                                None,
+                                None,
+                                c["strategy_name"],
+                                c["timeframe"],
+                                c["metrics_json"],
+                                None,
+                                c["status"],
+                                c["created_at"],
+                                c["created_at"],
+                                c["shadow_paused"],
+                            )
+                            for c in db.candidates
+                            if not c["shadow_paused"]
+                        ]
+                        return _FakeCursor(rows=rows)
+                    if "FROM paper_candidates" in norm:
+                        rows = [
+                            (
+                                c["candidate_id"],
+                                c["task_id"],
+                                c["strategy_name"],
+                                c["timeframe"],
+                                c["metrics_json"],
+                                None,
+                                c["status"],
+                                c["created_at"],
+                                c["shadow_paused"],
+                            )
+                            for c in db.candidates
+                        ]
+                        return _FakeCursor(rows=rows)
+                    if "FROM paper_trades" in norm:
+                        if "FILTER" in norm:
+                            return _FakeCursor(row=(0, 0, 0.0), rows=[(0, 0, 0.0)])
+                        return _FakeCursor(rows=[])
+                    return _FakeCursor(row=(0,), rows=[])
+
+            yield _Conn()
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    fake_db = _FakeDb()
+    ledger._pool = fake_db  # type: ignore[attr-defined]
+
+    vis = tool_get_system_visibility(ledger=ledger, settings=settings)
+    assert vis["strategy_proposals"]["total"] == 1
+    assert vis["strategy_proposals"]["recent"][0]["spec_hash"] == "abc123def456"
+    assert len(vis["seat_scorecards"]) == 2
+    assert {s["seat_id"] for s in vis["seat_scorecards"]} == {"#4", "#6"}
+    assert vis["shadow_tracker"]["max_slots"] == 3
+    assert vis["shadow_tracker"]["occupied_slots"] == 1
+    assert vis["shadow_tracker"]["open_slots"] == 2
+    inv = {item["archetype"]: item for item in vis["archetypes"]["inventory"]}
+    assert inv["ny_po3_ifvg"]["implemented_in_code"] is True
+    assert inv["ny_po3_ifvg"]["research_status"] == "DROPPED"
+    assert inv["asian_breakout"]["implemented_in_code"] is False
+    assert inv["asian_breakout"]["research_status"] == "QUEUED"
+
+    alpha_ping = tool_ping_seat(
+        seat="#2",
+        question="Proposals?",
+        ledger=ledger,
+        settings=settings,
+    )
+    assert alpha_ping["strategy_proposals"]["total"] == 1
+    assert alpha_ping["shadow_slots"] == {"max_slots": 3, "occupied_slots": 1, "open_slots": 2}
+
+    aegis_ping = tool_ping_seat(
+        seat="#4",
+        question="Scorecard?",
+        ledger=ledger,
+        settings=settings,
+    )
+    assert aegis_ping["scorecard"]["approvals"] == 2
+
+    # 1. Direct invocation via SeatRouter when slots are open
+    monkeypatch.setattr(
+        fast_lane_mod,
+        "_run_alpha_cycle_sync",
+        lambda **kw: {
+            "triggered": True,
+            "proposal_id": "prop-1234",
+            "archetype": "three_candle_breakout",
+            "timeframe": "5m",
+            "force": kw.get("force"),
+        },
+    )
+    seat_router = SeatRouter(
+        db_pool=fake_db,
+        settings=settings,
+        seat_loader=lambda: {
+            "#2": SeatConfig(
+                seat_id="#2",
+                name="Alpha",
+                role="XAU Strategy Architect",
+                model="glm-5.3",
+                escalation="claude-sonnet-5.5",
+                vote_weight=0,
+            )
+        },
+    )
+    direct = tool_trigger_alpha_cycle(
+        chat_id="555000111",
+        ledger=ledger,
+        settings=settings,
+        force=False,
+        router=seat_router,
+    )
+    assert direct["ok"] is True
+    assert direct["mode"] == "direct_invocation"
+    assert direct["triggered"] is True
+    assert direct["open_slots"] == 2
+
+    # 2. Staged #0 Demon confirmation when force=True -> 'confirm' executes
+    staged = tool_trigger_alpha_cycle(
+        chat_id="555000111",
+        ledger=ledger,
+        settings=settings,
+        force=True,
+        router=seat_router,
+    )
+    assert staged["pending_confirmation"] is True
+    assert get_pending_proposal("555000111") is not None
+
+    confirmed = route_luna_message(
+        chat_id="555000111",
+        text="confirm",
+        ledger=ledger,
+        router=_CountingRunnable(),
+        settings=settings,
+    )
+    assert confirmed.action == "fast_lane:trigger_alpha_cycle"
+    assert "PROPOSED" in confirmed.html_text

@@ -359,6 +359,10 @@ def test_migration_010_and_root_cleanup() -> None:
     upper = "\n".join(sql_lines).upper()
     assert "CREATE TABLE IF NOT EXISTS STRATEGY_PROPOSALS" in upper
     assert "CREATE TABLE IF NOT EXISTS SEAT_SCORECARDS" in upper
+    assert "INSERT INTO SEAT_SCORECARDS" in upper
+    for sid in ("'#4'", "'#1'", "'#3'", "'#6'"):
+        assert sid in upper
+    assert "ON CONFLICT (SEAT_ID) DO NOTHING" in upper
     assert "PROPOSAL_ID" in upper and "SPEC_HASH" in upper
     assert "CONSECUTIVE_FAILURES" in upper and "STRICT_MODE" in upper
     assert "DROP TABLE" not in upper

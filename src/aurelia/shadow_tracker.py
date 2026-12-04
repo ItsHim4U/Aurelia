@@ -26,12 +26,14 @@ from aurelia.xau_backtester import (
     _detect_three_candle_signal,
     _has_htf_context_confluence,
     _OhlcBar,
+    is_archetype_implemented,
     pips_to_price,
     price_to_pips,
 )
 
 logger = logging.getLogger(__name__)
 
+SHADOW_MAX_SLOTS: int = 3
 MAX_BUFFER_BARS: int = 300
 SHADOW_SPREAD_PIPS: float = 1.8
 SHADOW_SLIPPAGE_PIPS: float = 0.3
@@ -929,6 +931,203 @@ def evaluate_shadow_candidate_health(
     }
 
 
+def audit_legacy_shadow_candidates(
+    db_pool: Any,
+    *,
+    retire: bool = True,
+    now_utc: datetime | None = None,
+    wake_alpha_fn: Callable[..., Any] | None = None,
+    max_slots: int = SHADOW_MAX_SLOTS,
+) -> dict[str, Any]:
+    """One-time/on-demand #4 Aegis hygiene audit of active #6C candidates.
+
+    Flags or retires active #6C candidates whose:
+      1. `archetype` has no real simulator (`not is_archetype_implemented(archetype)` ->
+         raises `NotImplementedError` in `xau_backtester.py`), or
+      2. any `OPEN` trade in `paper_trades` has an `entry_time_utc` outside the
+         candidate's declared `[session_start_utc, session_end_utc)` window.
+    """
+    if db_pool is None:
+        return {
+            "audited": 0,
+            "flagged": [],
+            "retired_count": 0,
+            "retired_ids": [],
+            "max_slots": max_slots,
+            "occupied_slots": 0,
+            "open_slots": max_slots,
+            "woke_alpha": False,
+        }
+
+    with db_pool.connection() as conn:
+        cand_rows = conn.execute(
+            """
+            SELECT candidate_id, task_id, execution_id, qa_id, strategy_name,
+                   timeframe, metrics_json, red_team_notes, status, promoted_at, created_at,
+                   COALESCE(shadow_paused, FALSE) AS shadow_paused
+            FROM paper_candidates
+            WHERE LOWER(status) IN ('promoted', 'active')
+              AND NOT COALESCE(shadow_paused, FALSE)
+            ORDER BY created_at DESC
+            """
+        ).fetchall()
+        open_rows = conn.execute(
+            f"""
+            SELECT {", ".join(_PAPER_TRADE_COLUMNS)}
+            FROM paper_trades
+            WHERE status = 'OPEN'
+            ORDER BY entry_time_utc ASC
+            """
+        ).fetchall()
+
+    candidates: list[dict[str, Any]] = []
+    for row in cand_rows or []:
+        if isinstance(row, Mapping):
+            candidates.append(dict(row))
+        else:
+            candidates.append(
+                {
+                    "candidate_id": str(row[0]),
+                    "task_id": str(row[1]),
+                    "execution_id": str(row[2]) if row[2] else None,
+                    "qa_id": str(row[3]) if row[3] else None,
+                    "strategy_name": str(row[4] or ""),
+                    "timeframe": str(row[5] or "15m"),
+                    "metrics_json": row[6] if isinstance(row[6], Mapping) else {},
+                    "red_team_notes": row[7],
+                    "status": str(row[8] or "promoted"),
+                    "promoted_at": row[9],
+                    "created_at": row[10],
+                    "shadow_paused": bool(row[11]) if len(row) > 11 else False,
+                }
+            )
+
+    open_by_cid: dict[str, list[dict[str, Any]]] = {}
+    for raw_trade in open_rows or []:
+        parsed = _row_to_trade(raw_trade)
+        if parsed is not None:
+            open_by_cid.setdefault(str(parsed["candidate_id"]), []).append(parsed)
+
+    flagged: list[dict[str, Any]] = []
+    retired_ids: list[str] = []
+    utc_now = _ensure_utc(now_utc or datetime.now(UTC))
+
+    for cand in candidates:
+        cid = str(cand.get("candidate_id") or "")
+        archetype, _, _ = resolve_candidate_config(cand)
+        sess_start, sess_end = resolve_candidate_session_bounds(cand)
+        reasons: list[str] = []
+
+        if not is_archetype_implemented(archetype):
+            reasons.append(
+                f"unimplemented_archetype:{archetype} "
+                f"(NotImplementedError in xau_backtester.py)"
+            )
+
+        for trade in open_by_cid.get(cid, []):
+            entry_raw = trade.get("entry_time_utc")
+            if entry_raw is None:
+                continue
+            entry_ts = _ensure_utc(entry_raw)
+            if not is_within_session_utc(entry_ts, sess_start, sess_end):
+                reasons.append(
+                    f"session_utc_violation: open trade at {entry_ts:%H:%M} UTC "
+                    f"outside [{sess_start}, {sess_end}) UTC"
+                )
+
+        if not reasons:
+            continue
+
+        reason_text = "Legacy #6C audit: " + "; ".join(reasons)
+        item: dict[str, Any] = {
+            "candidate_id": cid,
+            "strategy_name": cand.get("strategy_name"),
+            "archetype": archetype,
+            "session_window": f"{sess_start}-{sess_end} UTC",
+            "reasons": reasons,
+            "failure_reason": reason_text,
+            "retired": False,
+        }
+
+        if retire and cid:
+            with db_pool.connection() as conn:
+                try:
+                    conn.execute(
+                        """
+                        UPDATE paper_candidates
+                        SET status = 'RETIRED',
+                            shadow_paused = TRUE,
+                            failure_reason = %s
+                        WHERE candidate_id = %s
+                        """,
+                        (reason_text, cid),
+                    )
+                except Exception:
+                    conn.execute(
+                        """
+                        UPDATE paper_candidates
+                        SET status = 'RETIRED',
+                            shadow_paused = TRUE
+                        WHERE candidate_id = %s
+                        """,
+                        (cid,),
+                    )
+
+                metrics = cand.get("metrics_json")
+                spec_hash = metrics.get("spec_hash") if isinstance(metrics, Mapping) else None
+                if spec_hash:
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE strategy_proposals
+                            SET status = 'RETIRED',
+                                failure_reason = %s,
+                                updated_at = NOW()
+                            WHERE spec_hash = %s
+                            """,
+                            (reason_text, str(spec_hash)),
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Skipping strategy_proposals update in legacy #6C audit",
+                            exc_info=True,
+                        )
+            try:
+                from core.pod_dispatcher import update_seat_scorecard
+
+                update_seat_scorecard(db_pool, "#4", "shadow_retirement")
+            except Exception:
+                logger.debug("Skipping #4 scorecard update in legacy #6C audit", exc_info=True)
+            item["retired"] = True
+            retired_ids.append(cid)
+
+        flagged.append(item)
+
+    occupied_after = max(0, len(candidates) - len(retired_ids))
+    open_after = max(0, max_slots - occupied_after)
+    woke_alpha = False
+    if retire and retired_ids and open_after > 0 and wake_alpha_fn is not None:
+        try:
+            wake_alpha_fn(
+                reason=f"legacy_audit_retired:{len(retired_ids)}",
+                now_utc=utc_now,
+            )
+            woke_alpha = True
+        except Exception:
+            logger.warning("Failed to wake #2 Alpha after legacy #6C audit", exc_info=True)
+
+    return {
+        "audited": len(candidates),
+        "flagged": flagged,
+        "retired_count": len(retired_ids),
+        "retired_ids": retired_ids,
+        "max_slots": max_slots,
+        "occupied_slots": occupied_after,
+        "open_slots": open_after,
+        "woke_alpha": woke_alpha,
+    }
+
+
 def _row_to_trade(row: Any) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -1579,11 +1778,17 @@ class ShadowTracker:
         )
         net_pnl_usd = round(sum(float(t.get("pnl_usd") or 0.0) for t in closed_trades), 2)
         net_pnl_pips = round(sum(float(t.get("pnl_pips") or 0.0) for t in closed_trades), 2)
+        occupied_slots = sum(1 for c in active_candidates if not c.get("shadow_paused"))
+        max_slots = SHADOW_MAX_SLOTS
+        open_slots = max(0, max_slots - occupied_slots)
 
         return {
             "active_candidates": active_candidates,
             "open_trades": open_trades,
             "closed_trades": closed_trades,
+            "max_slots": max_slots,
+            "occupied_slots": occupied_slots,
+            "open_slots": open_slots,
             "stats": {
                 "closed_count": total_closed,
                 "wins": wins,
@@ -1592,5 +1797,8 @@ class ShadowTracker:
                 "profit_factor": profit_factor,
                 "net_pnl_usd": net_pnl_usd,
                 "net_pnl_pips": net_pnl_pips,
+                "max_slots": max_slots,
+                "occupied_slots": occupied_slots,
+                "open_slots": open_slots,
             },
         }

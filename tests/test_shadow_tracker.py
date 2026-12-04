@@ -749,3 +749,133 @@ def test_shadow_candidate_health_auto_retire_and_winner_dossier() -> None:
     )
     assert win_res2["dossier_sent"] is False
     assert len(dossiers) == 1
+
+
+def test_shadow_status_slot_capacity_and_legacy_audit() -> None:
+    from aurelia.config import Settings
+    from aurelia.shadow_tracker import audit_legacy_shadow_candidates
+
+    db = _FakeShadowDbPool()
+    # 1. Valid implemented candidate in session (07:00-18:00 UTC) with open trade at 09:00 UTC
+    cand_valid = db.add_candidate(
+        strategy_name="Valid VA",
+        archetype="volume_profile_va",
+        timeframe="15m",
+        rr_target=2.0,
+    )
+    cand_valid["metrics_json"]["session_window"] = "07:00-18:00 UTC"
+    db.paper_trades.append(
+        {
+            "trade_id": str(uuid4()),
+            "candidate_id": cand_valid["candidate_id"],
+            "archetype": "volume_profile_va",
+            "direction": "LONG",
+            "status": "OPEN",
+            "entry_time_utc": datetime(2026, 6, 15, 9, 0, tzinfo=UTC),
+            "entry_price": 3500.0,
+            "stop_loss": 3495.0,
+            "take_profit": 3510.0,
+            "stop_pips": 50.0,
+            "rr_target": 2.0,
+            "exit_time_utc": None,
+            "exit_price": None,
+            "exit_reason": None,
+            "pnl_pips": None,
+            "pnl_usd": None,
+            "bar_timestamp_utc": datetime(2026, 6, 15, 9, 0, tzinfo=UTC),
+        }
+    )
+
+    # 2. Legacy unimplemented candidate (asian_breakout) + off-session open trade at 07:00 UTC
+    cand_legacy_arch = db.add_candidate(
+        strategy_name="Legacy Asian",
+        archetype="asian_breakout",
+        timeframe="15m",
+        rr_target=2.0,
+    )
+    cand_legacy_arch["metrics_json"]["session_window"] = "00:00-06:00 UTC"
+    db.paper_trades.append(
+        {
+            "trade_id": str(uuid4()),
+            "candidate_id": cand_legacy_arch["candidate_id"],
+            "archetype": "asian_breakout",
+            "direction": "LONG",
+            "status": "OPEN",
+            "entry_time_utc": datetime(2026, 6, 15, 7, 0, tzinfo=UTC),
+            "entry_price": 3505.0,
+            "stop_loss": 3500.0,
+            "take_profit": 3515.0,
+            "stop_pips": 50.0,
+            "rr_target": 2.0,
+            "exit_time_utc": None,
+            "exit_price": None,
+            "exit_reason": None,
+            "pnl_pips": None,
+            "pnl_usd": None,
+            "bar_timestamp_utc": datetime(2026, 6, 15, 7, 0, tzinfo=UTC),
+        }
+    )
+
+    # 3. Implemented candidate with an open trade violating its session window
+    cand_bad_session = db.add_candidate(
+        strategy_name="Three Candle Off-Session",
+        archetype="three_candle_breakout",
+        timeframe="5m",
+        rr_target=2.3,
+    )
+    cand_bad_session["metrics_json"]["session_window"] = "08:00-17:00 UTC"
+    db.paper_trades.append(
+        {
+            "trade_id": str(uuid4()),
+            "candidate_id": cand_bad_session["candidate_id"],
+            "archetype": "three_candle_breakout",
+            "direction": "SHORT",
+            "status": "OPEN",
+            "entry_time_utc": datetime(2026, 6, 15, 19, 0, tzinfo=UTC),
+            "entry_price": 3510.0,
+            "stop_loss": 3515.0,
+            "take_profit": 3498.5,
+            "stop_pips": 50.0,
+            "rr_target": 2.3,
+            "exit_time_utc": None,
+            "exit_price": None,
+            "exit_reason": None,
+            "pnl_pips": None,
+            "pnl_usd": None,
+            "bar_timestamp_utc": datetime(2026, 6, 15, 19, 0, tzinfo=UTC),
+        }
+    )
+
+    tracker = ShadowTracker(
+        db_pool=db,
+        settings=Settings(_env_file=None),
+        bar_fetcher=lambda _tf, _now: [],
+    )
+    status_before = tracker.get_shadow_status()
+    assert status_before["max_slots"] == 3
+    assert status_before["occupied_slots"] == 3
+    assert status_before["open_slots"] == 0
+
+    woke_calls: list[dict[str, Any]] = []
+    audit_res = audit_legacy_shadow_candidates(
+        db,
+        retire=True,
+        wake_alpha_fn=lambda **kw: woke_calls.append(kw),
+    )
+    assert audit_res["audited"] == 3
+    assert audit_res["retired_count"] == 2
+    assert set(audit_res["retired_ids"]) == {
+        cand_legacy_arch["candidate_id"],
+        cand_bad_session["candidate_id"],
+    }
+    assert cand_legacy_arch["status"] == "RETIRED"
+    assert cand_bad_session["status"] == "RETIRED"
+    assert cand_valid["status"] == "promoted"
+    assert audit_res["occupied_slots"] == 1
+    assert audit_res["open_slots"] == 2
+    assert audit_res["woke_alpha"] is True
+    assert len(woke_calls) == 1
+
+    status_after = tracker.get_shadow_status()
+    assert status_after["occupied_slots"] == 1
+    assert status_after["open_slots"] == 2

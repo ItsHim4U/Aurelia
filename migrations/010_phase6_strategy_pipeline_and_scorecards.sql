@@ -38,15 +38,24 @@ CREATE TABLE IF NOT EXISTS seat_scorecards (
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
-INSERT INTO seat_scorecards (seat_id, seat_name)
+INSERT INTO seat_scorecards (
+    seat_id,
+    seat_name,
+    approvals,
+    rejections_caught,
+    shadow_wins,
+    shadow_retirements,
+    consecutive_failures,
+    strict_mode
+)
 VALUES
-    ('#1', 'Nova'),
-    ('#2', 'Alpha'),
-    ('#3', 'Sylvie'),
-    ('#4', 'Aegis'),
-    ('#5', 'Chronos'),
-    ('#6', 'Veritas'),
-    ('#8', 'Forge')
+    ('#4', 'Aegis', 0, 0, 0, 0, 0, FALSE),
+    ('#1', 'Nova', 0, 0, 0, 0, 0, FALSE),
+    ('#3', 'Sylvie', 0, 0, 0, 0, 0, FALSE),
+    ('#6', 'Veritas', 0, 0, 0, 0, 0, FALSE),
+    ('#2', 'Alpha', 0, 0, 0, 0, 0, FALSE),
+    ('#5', 'Chronos', 0, 0, 0, 0, 0, FALSE),
+    ('#8', 'Forge', 0, 0, 0, 0, 0, FALSE)
 ON CONFLICT (seat_id) DO NOTHING;
 
 -- 3. Repurpose Seat #2 -> #2 Alpha (XAU Strategy Architect, glm-5.3) in seats_registry
