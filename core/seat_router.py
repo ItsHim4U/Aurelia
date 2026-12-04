@@ -41,6 +41,8 @@ _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
     "claude-sonnet-5.5": (2.00, 10.00),
     "claude-haiku-5.5": (0.10, 0.50),
     "kimi-k2.7-code": (0.95, 4.00),
+    "moonshotai/Kimi-K2.7-Code": (0.95, 4.00),
+    "moonshotai/kimi-k2.7-code": (0.95, 4.00),
     "deepseek-v4-pro": (0.66, 1.98),
     "deepseek/deepseek-v4-pro": (0.66, 1.98),
     "deepseek-v4-flash": (0.15, 0.50),
@@ -77,11 +79,12 @@ def _resolve_standby_metadata(
     has_dedicated = bool(entry.get("standby_model"))
     fallback_name = "Standby" if has_dedicated else default_escalation_name
     standby_name = str(entry.get("standby_name") or fallback_name)
-    standby_badge = (
+    default_badge = (
         f"[Standby: {standby_model}]"
         if has_dedicated
         else f"[Escalation: {standby_model}]"
     )
+    standby_badge = str(entry.get("standby_badge") or default_badge)
     return standby_name, str(standby_model), standby_badge
 
 
@@ -94,17 +97,22 @@ def build_aurelia_seat_configs() -> list[SeatConfig]:
             entry,
             default_escalation_name=str(entry.get("name") or raw_key),
         )
+        default_pod = "governance" if raw_key in {"#0", "#1", "#3"} else "operations"
         configs.append(
             SeatConfig(
                 seat_id=seat_id,
                 role=str(entry["role"]),
-                pod="governance" if raw_key in {"#0", "#1", "#3"} else "operations",
+                pod=str(entry.get("pod") or default_pod),
                 primary_name=str(entry.get("name") or raw_key),
                 primary_model=str(entry["model"]),
                 standby_name=standby_name,
                 standby_model=standby_model,
                 standby_badge=standby_badge,
-                daily_cap_usd=0.50 if raw_key == "#1" else 0.25,
+                daily_cap_usd=float(
+                    entry.get("daily_cap_usd")
+                    if entry.get("daily_cap_usd") is not None
+                    else (0.50 if raw_key == "#1" else 0.25)
+                ),
                 is_active=True,
             )
         )
@@ -176,7 +184,7 @@ _SEAT_POD_MAP: dict[str, str] = {
     "#5": "quant",
     "#6": "qa",
     "#7": "ops",
-    "#8": "dev",
+    "#8": "engineering",
     "pool_fast": "pool",
     "pool_deep": "pool",
 }
@@ -451,6 +459,8 @@ class SeatRouter:
                 if self.settings is not None
                 else DEFAULT_LUNA_MAX_TOKENS
             )
+        if _is_reasoning_model(model_id):
+            effective_max_tokens = max(DEFAULT_MAX_TOKENS, effective_max_tokens)
 
         payload: dict[str, Any] = {
             "model": model_id,

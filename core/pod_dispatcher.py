@@ -1575,7 +1575,7 @@ async def _compile_aegis_strategy_spec(
     seat4_resp: SeatResponse = await router.invoke_seat(
         QUANT_SEAT_ID,
         quant_messages,
-        max_tokens=1000,
+        max_tokens=4096,
     )
 
     try:
@@ -1868,7 +1868,7 @@ async def _execute_single_shot_seat(
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": effective_spec},
     ]
-    resp: SeatResponse = await router.invoke_seat(seat_id, messages, max_tokens=1000)
+    resp: SeatResponse = await router.invoke_seat(seat_id, messages, max_tokens=4096)
 
     try:
         artifact = _parse_json_object(resp.text)
@@ -2345,7 +2345,7 @@ async def _run_track_b_diff_review(
             },
             {"role": "user", "content": review_prompt},
         ],
-        max_tokens=300,
+        max_tokens=4096,
     )
 
     def _approved(resp: SeatResponse) -> tuple[bool, str]:
@@ -2405,7 +2405,7 @@ async def _execute_forge_sandbox_pipeline(
                 {"role": "system", "content": FORGE_SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
-            max_tokens=1500,
+            max_tokens=4096,
         )
         persona_used = resp.persona_name
         model_used = resp.model_id
@@ -2933,7 +2933,7 @@ async def verify_nova_cosign_for_aegis(
             },
             {"role": "user", "content": json.dumps(payload, default=str)},
         ],
-        max_tokens=300,
+        max_tokens=4096,
     )
     try:
         parsed = _parse_json_object(resp.text)

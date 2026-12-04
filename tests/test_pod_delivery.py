@@ -594,7 +594,7 @@ def test_run_pod_cycle_engine5_max_tokens_chat_id_fallback_and_back_to_back_loop
     assert r1 is not None and r1["status"] == "done"
     assert r2 is not None and r2["status"] == "done"
     assert router._http_client is None  # closed cleanly after each cycle
-    assert ("deepseek/deepseek-v4-pro", 1000) in captured_models
+    assert ("deepseek/deepseek-v4-pro", 4096) in captured_models
     assert ("deepseek/deepseek-v4-flash", 700) in captured_models
     assert ("google/gemini-3.8-flash", 1600) in captured_models
     assert ("xai/grok-4.5", 1000) in captured_models

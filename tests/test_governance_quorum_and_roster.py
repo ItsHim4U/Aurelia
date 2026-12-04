@@ -42,7 +42,7 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
         "#5": "gemini-3.8-flash",
         "#6": "glm-5.3",
         "#7": "claude-haiku-5.5",
-        "#8": "kimi-k2.7-code",
+        "#8": "moonshotai/Kimi-K2.7-Code",
         "pool_fast": "deepseek-v4.1-flash",
         "pool_deep": "gemini-3.8-flash",
     }
@@ -76,7 +76,8 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
         assert roster["5"].model_name == "gemini-3.8-flash"
         assert roster["6"].model_name == "glm-5.3"
         assert roster["7"].model_name == "claude-haiku-5.5"
-        assert roster["8"].model_name == "kimi-k2.7-code"
+        assert roster["8"].model_name == "moonshotai/Kimi-K2.7-Code"
+        assert roster["8"].fallback_model_name == "zai-org/GLM-5.3"
         assert roster["pool_fast"].model_name == "deepseek-v4.1-flash"
         assert roster["pool_deep"].model_name == "gemini-3.8-flash"
 
@@ -306,8 +307,8 @@ def test_ping_seat_returns_runtime_bindings_with_empty_db_history() -> None:
         ("Sylvie", "Sylvie", "CTO & GitHub Ops", "gpt-5.6-sol", 1),
         ("#4", "Aegis", "XAU Desk Lead", "deepseek-v4-pro", 0),
         ("Aegis", "Aegis", "XAU Desk Lead", "deepseek-v4-pro", 0),
-        ("#8", "Forge", "Dedicated Sandbox Builder", "kimi-k2.7-code", 0),
-        ("Forge", "Forge", "Dedicated Sandbox Builder", "kimi-k2.7-code", 0),
+        ("#8", "Forge", "Dedicated Sandbox Builder", "moonshotai/Kimi-K2.7-Code", 0),
+        ("Forge", "Forge", "Dedicated Sandbox Builder", "moonshotai/Kimi-K2.7-Code", 0),
         ("pool_fast", "pool_fast", "Contract Worker Data", "deepseek-v4.1-flash", 0),
         ("pool_deep", "pool_deep", "Research Scout", "gemini-3.8-flash", 0),
     ]

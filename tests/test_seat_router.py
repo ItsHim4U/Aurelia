@@ -344,13 +344,25 @@ def test_call_chat_completions_reasoning_models_budget_effort_and_empty_diag(
     assert seat2_cfg.primary_model == "deepseek/deepseek-v4-pro"
     assert seat2_cfg.standby_model == "zai-org/GLM-5.3"
 
+    seat8_cfg = next(cfg for cfg in build_aurelia_seat_configs() if cfg.seat_id == "8")
+    assert seat8_cfg.role == "Dedicated Sandbox Builder"
+    assert seat8_cfg.pod == "engineering"
+    assert seat8_cfg.primary_name == "Forge"
+    assert seat8_cfg.primary_model == "moonshotai/Kimi-K2.7-Code"
+    assert seat8_cfg.standby_name == "Cipher"
+    assert seat8_cfg.standby_model == "zai-org/GLM-5.3"
+    assert seat8_cfg.standby_badge == "[Standby: Cipher]"
+    assert seat8_cfg.daily_cap_usd == 1.30
+    assert seat8_cfg.is_active is True
+
     async def _run() -> None:
         captured_payloads: list[dict[str, Any]] = []
 
         def _handler(request: httpx.Request) -> httpx.Response:
             body = json.loads(request.content.decode("utf-8"))
             captured_payloads.append(body)
-            if body["model"] == "zai-org/GLM-5.3" and body.get("max_tokens") == 128:
+            user_text = str((body.get("messages") or [{}])[-1].get("content") or "")
+            if body["model"] == "zai-org/GLM-5.3" and "Starved call" in user_text:
                 return httpx.Response(
                     200,
                     json={
@@ -365,8 +377,8 @@ def test_call_chat_completions_reasoning_models_budget_effort_and_empty_diag(
                         ],
                         "usage": {
                             "prompt_tokens": 220,
-                            "completion_tokens": 128,
-                            "total_tokens": 348,
+                            "completion_tokens": 4096,
+                            "total_tokens": 4316,
                         },
                     },
                 )
@@ -403,26 +415,34 @@ def test_call_chat_completions_reasoning_models_budget_effort_and_empty_diag(
                     messages=[{"role": "user", "content": "Propose XAU strategy JSON."}],
                 )
 
-            # 2. Explicit per-call overrides for max_tokens and reasoning_effort are honored
+            # 2. Reasoning model enforces 4096 floor even if caller passes max_tokens=1000
             await router._call_chat_completions(
                 model_id="deepseek/deepseek-v4-pro",
-                messages=[{"role": "user", "content": "Override check"}],
-                max_tokens=2048,
+                messages=[{"role": "user", "content": "Small budget override"}],
+                max_tokens=1000,
                 reasoning_effort="medium",
             )
 
-            # 3. Non-reasoning / flash models omit reasoning_effort while still defaulting >= 4096
+            # 3. Reasoning model honors explicit max_tokens > 4096
+            await router._call_chat_completions(
+                model_id="deepseek/deepseek-v4-pro",
+                messages=[{"role": "user", "content": "Large budget override"}],
+                max_tokens=8192,
+            )
+
+            # 4. Non-reasoning / flash models omit reasoning_effort and allow < 4096 max_tokens
             await router._call_chat_completions(
                 model_id="z-ai/glm-5.3-flash",
                 messages=[{"role": "user", "content": "Flash check"}],
+                max_tokens=700,
             )
 
-            # 4. Empty content with reasoning_content / finish_reason="length" logs diagnostics
+            # 5. Empty content with reasoning_content / finish_reason="length" logs diagnostics
             with caplog.at_level("WARNING"):
                 text, _, _ = await router._call_chat_completions(
                     model_id="zai-org/GLM-5.3",
                     messages=[{"role": "user", "content": "Starved call"}],
-                    max_tokens=128,
+                    max_tokens=1000,
                 )
             assert text == ""
 
@@ -430,12 +450,16 @@ def test_call_chat_completions_reasoning_models_budget_effort_and_empty_diag(
             assert captured_payloads[idx]["max_tokens"] >= 4096
             assert captured_payloads[idx]["reasoning_effort"] == "low"
 
-        assert captured_payloads[3]["max_tokens"] == 2048
+        assert captured_payloads[3]["max_tokens"] == 4096
         assert captured_payloads[3]["reasoning_effort"] == "medium"
 
-        assert captured_payloads[4]["max_tokens"] >= 4096
-        assert "reasoning_effort" not in captured_payloads[4]
+        assert captured_payloads[4]["max_tokens"] == 8192
+        assert captured_payloads[4]["reasoning_effort"] == "low"
 
+        assert captured_payloads[5]["max_tokens"] == 700
+        assert "reasoning_effort" not in captured_payloads[5]
+
+        assert captured_payloads[6]["max_tokens"] == 4096
         assert "finish_reason='length'" in caplog.text
         assert "completion_tokens" in caplog.text
 

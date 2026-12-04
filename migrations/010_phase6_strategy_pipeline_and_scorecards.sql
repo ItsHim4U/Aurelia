@@ -72,19 +72,33 @@ INSERT INTO seats_registry (
     is_active,
     updated_at
 )
-VALUES (
-    '2',
-    'XAU Strategy Architect',
-    'quant',
-    'Alpha',
-    'deepseek/deepseek-v4-pro',
-    'Standby',
-    'zai-org/GLM-5.3',
-    '[Standby: zai-org/GLM-5.3]',
-    0.4000,
-    TRUE,
-    NOW()
-)
+VALUES
+    (
+        '2',
+        'XAU Strategy Architect',
+        'quant',
+        'Alpha',
+        'deepseek/deepseek-v4-pro',
+        'Standby',
+        'zai-org/GLM-5.3',
+        '[Standby: zai-org/GLM-5.3]',
+        0.4000,
+        TRUE,
+        NOW()
+    ),
+    (
+        '8',
+        'Dedicated Sandbox Builder',
+        'engineering',
+        'Forge',
+        'moonshotai/Kimi-K2.7-Code',
+        'Cipher',
+        'zai-org/GLM-5.3',
+        '[Standby: Cipher]',
+        1.3000,
+        TRUE,
+        NOW()
+    )
 ON CONFLICT (seat_id) DO UPDATE SET
     role = EXCLUDED.role,
     pod = EXCLUDED.pod,

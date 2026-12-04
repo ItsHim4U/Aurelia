@@ -591,7 +591,7 @@ async def test_nova_gate_parses_fenced_json_and_requests_high_max_tokens() -> No
 
     assert len(captured_requests) == 1
     assert captured_requests[0]["max_tokens"] >= 800
-    assert captured_requests[0]["max_tokens"] == 900
+    assert captured_requests[0]["max_tokens"] == 4096
     assert verdict.verdict == "greenlit"
     assert verdict.task_status == "awaiting_approval"
     assert verdict.risk_flags == ["single_worker_ok"]

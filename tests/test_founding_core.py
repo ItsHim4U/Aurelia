@@ -567,7 +567,7 @@ def test_goat_m1_dual_protocol_routing_and_zdr_header() -> None:
         ("4", "deepseek-v4-pro"),
         ("5", "gemini-3.8-flash"),
         ("6", "glm-5.3"),
-        ("8", "kimi-k2.7-code"),
+        ("8", "moonshotai/Kimi-K2.7-Code"),
         ("pool_fast", "deepseek-v4.1-flash"),
         ("pool_deep", "gemini-3.8-flash"),
     ):
