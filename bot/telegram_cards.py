@@ -582,3 +582,28 @@ def format_forge_merge_packet_card(packet: Mapping[str, Any]) -> tuple[str, Inli
         ]
     }
     return "\n".join(lines), keyboard
+
+
+def build_alpha_confirm_keyboard(*, force: bool = False) -> InlineKeyboardMarkup:
+    """Build inline Telegram confirmation buttons for #2 Alpha ideation cycle."""
+    flag = "1" if force else "0"
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Confirm & Run #2 Alpha", "callback_data": f"alpha:confirm:{flag}"},
+                {"text": "Cancel", "callback_data": "alpha:cancel"},
+            ]
+        ]
+    }
+
+
+def build_orphan_close_confirm_keyboard() -> InlineKeyboardMarkup:
+    """Build inline Telegram confirmation buttons for closing orphan #6C shadow trades."""
+    return {
+        "inline_keyboard": [
+            [
+                {"text": "Confirm Close Orphan Trades", "callback_data": "shadow_close:confirm"},
+                {"text": "Cancel", "callback_data": "shadow_close:cancel"},
+            ]
+        ]
+    }

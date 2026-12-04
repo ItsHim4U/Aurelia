@@ -253,7 +253,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         rr_target DOUBLE PRECISION NOT NULL,
         exit_time_utc TIMESTAMPTZ NULL,
         exit_price DOUBLE PRECISION NULL,
-        exit_reason TEXT NULL CHECK (exit_reason IN ('TP', 'SL', 'FLAT_CUTOFF')),
+        exit_reason TEXT NULL,
         pnl_pips DOUBLE PRECISION NULL,
         pnl_usd DOUBLE PRECISION NULL,
         bar_timestamp_utc TIMESTAMPTZ NOT NULL,

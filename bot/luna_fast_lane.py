@@ -11,7 +11,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -37,7 +37,9 @@ from aurelia.xau_backtester import (
     TIMEFRAME_PROFILES,
 )
 from bot.telegram_cards import (
+    build_alpha_confirm_keyboard,
     build_luna_card_keyboard,
+    build_orphan_close_confirm_keyboard,
     format_luna_card,
 )
 from core.seat_router import (
@@ -187,10 +189,12 @@ FAST_LANE_CHAT_SYSTEM_PROMPT = (
     "- Operator Notes: Call `save_operator_note` whenever Demon states a standing decision, "
     "rule, or preference that should persist across restarts.\n"
     "- Propose-First, Confirm-to-Write: Call `propose_write_action` to stage any backtest, "
-    "pod task, seat rerun, or #6C shadow pause/resume, or call `trigger_alpha_cycle` when #0 Demon "
-    "wants to run or stage #2 Alpha ideation (if #6C slots < 3). Never execute writes, DDL, or "
-    "merges without explicit #0 Demon approval, and never claim a job was queued or DB mutated "
-    "unless Demon confirms.\n"
+    "pod task, seat rerun, or #6C shadow pause/resume; call `trigger_alpha_cycle` when #0 Demon "
+    "wants to run or stage #2 Alpha ideation (if #6C slots < 3, passing `confirmed=False` first "
+    "and `confirmed=True` only after explicit confirmation); and call `close_orphan_shadow_trades` "
+    "to stage/confirm closing open trades on retired or paused #6C candidates. Never execute "
+    "writes, DDL, or merges without explicit #0 Demon approval, and never claim a job was queued "
+    "or DB mutated unless Demon confirms.\n"
     "- Guardrails: XAU/USD | 1 pip = $0.10 (100 pips = $10.00) | 20:45 UTC daily flat cutoff "
     "| >= 100 trades | 24-month 5m window.\n"
     "- Principal-Only Boundary: Decline root/destructive changes (DDL, .env edits, risk cap "
@@ -356,8 +360,10 @@ LUNA_OPENAI_TOOLS: list[dict[str, Any]] = [
             "name": "trigger_alpha_cycle",
             "description": (
                 "Trigger or stage a #2 Alpha strategy ideation cycle on demand when #6C shadow "
-                "slots are open. Directly invokes #2 Alpha when slots are open and a runtime "
-                "router is bound, or stages #0 Demon confirmation when force=True or unconfirmed."
+                "slots are open. When confirmed=False (default), stages inline Telegram "
+                "[Confirm & Run #2 Alpha] / [Cancel] confirmation buttons and returns "
+                "pending_confirmation=True. Pass confirmed=True only after #0 Demon explicitly "
+                "confirms execution."
             ),
             "parameters": {
                 "type": "object",
@@ -365,8 +371,53 @@ LUNA_OPENAI_TOOLS: list[dict[str, Any]] = [
                     "force": {
                         "type": "boolean",
                         "description": (
-                            "Bypass the 30-minute cooldown (default false). Triggers or stages "
-                            "an immediate #2 Alpha check when #6C slots are available."
+                            "Bypass the 30-minute cooldown and slot check (default false)."
+                        ),
+                    },
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": (
+                            "Set true ONLY after #0 Demon explicitly confirms in chat; "
+                            "when false (default), stages inline confirmation buttons."
+                        ),
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "close_orphan_shadow_trades",
+            "description": (
+                "Stage or confirm closing orphan #6C shadow trades (open paper_trades on "
+                "retired or paused candidates, e.g. ['f70ce283', 'bf2e3354']) as CLOSED with "
+                "pnl_pips=0.0. When confirmed=False (default), stages Telegram confirmation; "
+                "pass confirmed=True only after #0 Demon explicitly confirms."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "trade_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": (
+                            "Optional list of open trade IDs or 8-char prefixes (e.g. "
+                            "['f70ce283', 'bf2e3354']). Omit to target all open trades on "
+                            "retired or paused candidates."
+                        ),
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": (
+                            "Exit reason recorded on closure (default 'manual_founder_close')."
+                        ),
+                    },
+                    "confirmed": {
+                        "type": "boolean",
+                        "description": (
+                            "Set true ONLY after #0 Demon explicitly confirms in chat; "
+                            "when false (default), stages Telegram confirmation."
                         ),
                     },
                 },
@@ -1645,15 +1696,35 @@ def _resolve_archetype(raw: str | None) -> str | None:
     return _ARCHETYPE_ALIASES.get(cleaned)
 
 
+def _normalize_trade_ids(raw_tids: Any) -> list[str] | None:
+    if isinstance(raw_tids, (list, tuple)):
+        cleaned = [str(tid).strip() for tid in raw_tids if str(tid).strip()]
+        return cleaned or None
+    if isinstance(raw_tids, str) and raw_tids.strip():
+        return [raw_tids.strip()]
+    return None
+
+
 def tool_propose_write_action(
     *,
     chat_id: str,
     action_type: str,
     params: Mapping[str, Any],
+    ledger: LedgerRepository | None = None,
 ) -> dict[str, Any]:
     """Validate coded archetypes & guardrails, and stage a pending_proposal (5-min TTL)."""
     act = str(action_type or "").strip().lower()
     p = dict(params or {})
+
+    if act == "close_orphan_shadow_trades":
+        reason = str(p.get("reason") or "manual_founder_close").strip() or "manual_founder_close"
+        return tool_close_orphan_shadow_trades(
+            chat_id=chat_id,
+            ledger=ledger,
+            trade_ids=_normalize_trade_ids(p.get("trade_ids")),
+            reason=reason,
+            confirmed=False,
+        )
 
     if act in {"shadow_pause", "shadow_resume"}:
         target_id = str(p.get("target_id") or p.get("candidate_id") or "").strip()
@@ -1762,17 +1833,42 @@ def tool_propose_write_action(
         }
 
     if act in {"queue_task", "rerun_seat"}:
+        from aurelia.shadow_tracker import (
+            build_candidate_evidence_bundle,
+            is_shadow_or_candidate_audit,
+        )
+
         target_seat = _normalize_seat_key(str(p.get("target_seat") or "")) or str(
             p.get("target_seat") or "#3"
         )
         user_prompt = str(p.get("user_prompt") or p.get("task") or "").strip()
         if not user_prompt:
             return {"valid": False, "error": "Missing `user_prompt` for queued task."}
-        proposal = {
+        raw_cids = p.get("candidate_ids")
+        candidate_ids = (
+            [str(cid).strip() for cid in raw_cids if str(cid).strip()]
+            if isinstance(raw_cids, (list, tuple))
+            else None
+        )
+        proposal: dict[str, Any] = {
             "action_type": act,
             "target_seat": target_seat,
             "user_prompt": user_prompt,
         }
+        if candidate_ids:
+            proposal["candidate_ids"] = candidate_ids
+        if is_shadow_or_candidate_audit(
+            user_prompt,
+            target_seat=target_seat,
+            action_type=act,
+        ):
+            proposal["attach_evidence_bundle"] = True
+            db_pool = getattr(ledger, "_pool", None) if ledger is not None else None
+            if db_pool is not None:
+                proposal["evidence_bundle"] = build_candidate_evidence_bundle(
+                    candidate_ids=candidate_ids,
+                    db_pool=db_pool,
+                )
         _set_pending_proposal(chat_id, proposal)
         return {
             "valid": True,
@@ -1805,6 +1901,7 @@ def _run_alpha_cycle_sync(
             return await trigger_alpha_ideation_if_slot_open(
                 db_pool,
                 router,
+                force=bool(force),
                 cooldown_minutes=cooldown,
                 wake_reason=wake_reason,
             )
@@ -1813,6 +1910,7 @@ def _run_alpha_cycle_sync(
             return await trigger_alpha_ideation_if_slot_open(
                 db_pool,
                 scoped_router,
+                force=bool(force),
                 cooldown_minutes=cooldown,
                 wake_reason=wake_reason,
             )
@@ -1824,25 +1922,34 @@ def _run_alpha_cycle_sync(
 
 def tool_trigger_alpha_cycle(
     *,
-    chat_id: str,
-    ledger: LedgerRepository,
-    settings: Settings,
+    chat_id: str = "default",
+    ledger: LedgerRepository | None = None,
+    db_pool: Any | None = None,
+    settings: Settings | None = None,
     force: bool = False,
+    confirmed: bool = False,
     router: SeatModelRouter | Any | None = None,
     require_confirmation: bool | None = None,
 ) -> dict[str, Any]:
-    """Read slot capacity and either invoke #2 Alpha directly or stage #0 Demon confirmation."""
-    db_pool = getattr(ledger, "_pool", None)
-    snap = _fetch_shadow_snapshot(ledger, settings)
+    """Read slot capacity and either stage confirmation or invoke #2 Alpha ideation."""
+    active_settings = settings or get_settings()
+    resolved_pool = (
+        db_pool
+        if db_pool is not None
+        else (getattr(ledger, "_pool", None) if ledger is not None else None)
+    )
+    snap = _fetch_shadow_snapshot(ledger, active_settings) if ledger is not None else None
     max_slots = int((snap or {}).get("max_slots") or 3)
     occupied_slots = int((snap or {}).get("occupied_slots") or 0)
     open_slots = int((snap or {}).get("open_slots") or max(0, max_slots - occupied_slots))
 
-    if db_pool is None:
+    if resolved_pool is None:
         return {
             "ok": False,
             "triggered": False,
+            "pending_confirmation": False,
             "reason": "no_db_pool",
+            "routing_status": "no_db_pool",
             "max_slots": max_slots,
             "occupied_slots": occupied_slots,
             "open_slots": open_slots,
@@ -1852,18 +1959,18 @@ def tool_trigger_alpha_cycle(
         return {
             "ok": False,
             "triggered": False,
+            "pending_confirmation": False,
             "reason": "slots_full",
+            "routing_status": "slots_full",
             "max_slots": max_slots,
             "occupied_slots": occupied_slots,
             "open_slots": 0,
             "hint": "All #6C slots are full; run legacy #6C audit or wait for retirement.",
         }
 
-    should_stage = bool(require_confirmation is True) or (
-        require_confirmation is not False
-        and (force or not isinstance(router, SeatRouter))
-    )
-    if should_stage:
+    is_confirmed = bool(confirmed) or (require_confirmation is False)
+    if not is_confirmed:
+        keyboard = build_alpha_confirm_keyboard(force=bool(force))
         proposal = {
             "action_type": "trigger_alpha_cycle",
             "target_seat": "#2",
@@ -1871,6 +1978,7 @@ def tool_trigger_alpha_cycle(
             "max_slots": max_slots,
             "occupied_slots": occupied_slots,
             "open_slots": open_slots,
+            "reply_markup": keyboard,
             "user_prompt": (
                 f"Trigger #2 Alpha ideation cycle "
                 f"(force={bool(force)}, open_slots={open_slots}/{max_slots})"
@@ -1885,23 +1993,154 @@ def tool_trigger_alpha_cycle(
             "max_slots": max_slots,
             "occupied_slots": occupied_slots,
             "open_slots": open_slots,
+            "reply_markup": keyboard,
             "proposal": proposal,
         }
 
-    alpha_router = router if isinstance(router, SeatRouter) else None
+    clear_pending_proposal(chat_id)
+    is_async_router = router is not None and inspect.iscoroutinefunction(
+        getattr(router, "invoke_seat", None)
+    )
+    alpha_router = router if (isinstance(router, SeatRouter) or is_async_router) else None
     outcome = _run_alpha_cycle_sync(
-        db_pool=db_pool,
-        settings=settings,
+        db_pool=resolved_pool,
+        settings=active_settings,
         router=alpha_router,
         force=bool(force),
-        wake_reason="telegram_direct_trigger",
+        wake_reason="telegram_confirmed_trigger",
+    )
+    routing_status = str(
+        outcome.get("routing_status")
+        or outcome.get("status")
+        or outcome.get("reason")
+        or ("PROPOSED" if outcome.get("triggered") else "SKIPPED")
     )
     return {
         "ok": True,
         "mode": "direct_invocation",
+        "pending_confirmation": False,
         "max_slots": max_slots,
         "occupied_slots": occupied_slots,
         "open_slots": open_slots,
+        "proposal_id": outcome.get("proposal_id"),
+        "archetype": outcome.get("archetype"),
+        "spec_hash": outcome.get("spec_hash"),
+        "routing_status": routing_status,
+        **outcome,
+    }
+
+
+def trigger_alpha_cycle(
+    force: bool = False,
+    confirmed: bool = False,
+    *,
+    chat_id: str = "default",
+    ledger: LedgerRepository | None = None,
+    db_pool: Any | None = None,
+    settings: Settings | None = None,
+    router: SeatModelRouter | Any | None = None,
+) -> dict[str, Any]:
+    """Trigger or stage a #2 Alpha ideation cycle."""
+    return tool_trigger_alpha_cycle(
+        chat_id=chat_id,
+        ledger=ledger,
+        db_pool=db_pool,
+        settings=settings,
+        force=force,
+        confirmed=confirmed,
+        router=router,
+    )
+
+
+def tool_close_orphan_shadow_trades(
+    *,
+    chat_id: str = "default",
+    ledger: LedgerRepository | None = None,
+    db_pool: Any | None = None,
+    trade_ids: Sequence[str] | None = None,
+    reason: str = "manual_founder_close",
+    confirmed: bool = False,
+) -> dict[str, Any]:
+    """Stage or execute closing open #6C shadow trades on retired/paused candidates."""
+    from aurelia.shadow_tracker import (
+        close_shadow_trades,
+        find_orphan_open_shadow_trades,
+    )
+
+    resolved_pool = (
+        db_pool
+        if db_pool is not None
+        else (getattr(ledger, "_pool", None) if ledger is not None else None)
+    )
+    normalized_ids = (
+        [str(tid).strip() for tid in trade_ids if str(tid).strip()]
+        if trade_ids is not None
+        else None
+    )
+    if normalized_ids == []:
+        normalized_ids = None
+    resolved_reason = str(reason or "manual_founder_close").strip() or "manual_founder_close"
+
+    if resolved_pool is None:
+        return {
+            "ok": False,
+            "pending_confirmation": False,
+            "closed_count": 0,
+            "reason": "no_db_pool",
+        }
+
+    if not confirmed:
+        matched_preview: list[dict[str, Any]] = []
+        skipped_active: list[str] = []
+        not_found: list[str] = []
+        try:
+            matched_preview, skipped_active, not_found = find_orphan_open_shadow_trades(
+                resolved_pool,
+                trade_ids=normalized_ids,
+                only_retired_or_paused=True,
+            )
+        except Exception:
+            matched_preview, skipped_active, not_found = [], [], []
+
+        matched_ids = [str(t.get("trade_id") or "") for t in matched_preview if t.get("trade_id")]
+        keyboard = build_orphan_close_confirm_keyboard()
+        target_label = ", ".join(normalized_ids) if normalized_ids else "all retired/paused"
+        proposal = {
+            "action_type": "close_orphan_shadow_trades",
+            "target_seat": "#6C",
+            "trade_ids": normalized_ids,
+            "reason": resolved_reason,
+            "matched_trade_ids": matched_ids,
+            "reply_markup": keyboard,
+            "user_prompt": (
+                f"Close orphan #6C shadow trades ({target_label}) "
+                f"with exit_reason={resolved_reason!r}, pnl_pips=0.0"
+            ),
+        }
+        _set_pending_proposal(chat_id, proposal)
+        return {
+            "ok": True,
+            "valid": True,
+            "pending_confirmation": True,
+            "expires_in_seconds": int(PROPOSAL_TTL_SECONDS),
+            "matched_trade_ids": matched_ids,
+            "matched_count": len(matched_ids),
+            "skipped_active_trade_ids": skipped_active,
+            "not_found_trade_ids": not_found,
+            "reason": resolved_reason,
+            "reply_markup": keyboard,
+            "proposal": proposal,
+        }
+
+    clear_pending_proposal(chat_id)
+    outcome = close_shadow_trades(
+        resolved_pool,
+        trade_ids=normalized_ids,
+        reason=resolved_reason,
+        only_retired_or_paused=True,
+    )
+    return {
+        "pending_confirmation": False,
         **outcome,
     }
 
@@ -1940,6 +2179,7 @@ def _execute_luna_tool(
             chat_id=chat_id,
             action_type=str(args.get("action_type") or ""),
             params=params,
+            ledger=ledger,
         )
     if name == "read_aurelia_docs":
         return tool_read_aurelia_docs(path=str(args.get("path") or ""))
@@ -1951,7 +2191,16 @@ def _execute_luna_tool(
             ledger=ledger,
             settings=settings,
             force=bool(args.get("force", False)),
+            confirmed=bool(args.get("confirmed", False)),
             router=router,
+        )
+    if name == "close_orphan_shadow_trades":
+        return tool_close_orphan_shadow_trades(
+            chat_id=chat_id,
+            ledger=ledger,
+            trade_ids=_normalize_trade_ids(args.get("trade_ids")),
+            reason=str(args.get("reason") or "manual_founder_close"),
+            confirmed=bool(args.get("confirmed", False)),
         )
     return {"ok": False, "error": f"Unknown tool {name!r}."}
 
@@ -2107,7 +2356,12 @@ def _execute_proposal(
             prop_id = str(outcome.get("proposal_id") or "")[:8]
             arch = outcome.get("archetype") or "?"
             tf = outcome.get("timeframe") or "?"
-            body = f"• #2 Alpha Triggered ({prop_id}): PROPOSED `{arch}` ({tf})"
+            spec_short = str(outcome.get("spec_hash") or "")[:12]
+            status_label = str(outcome.get("routing_status") or outcome.get("status") or "PROPOSED")
+            body = (
+                f"• #2 Alpha Triggered ({prop_id}): {status_label} `{arch}` ({tf})"
+                + (f" [{spec_short}]" if spec_short else "")
+            )
         else:
             body = f"• #2 Alpha Not Triggered: `{outcome.get('reason') or 'skipped'}`"
         return _deterministic_card(
@@ -2117,6 +2371,42 @@ def _execute_proposal(
             action="fast_lane:trigger_alpha_cycle",
             start_ts=start,
             target_seat="#2",
+        )
+
+    if action_type == "close_orphan_shadow_trades":
+        db_pool = getattr(ledger, "_pool", None)
+        if db_pool is None:
+            return _deterministic_card(
+                intent="task_intake",
+                body="• #6C ShadowTracker unavailable (no database pool configured).",
+                footer="shadow | 0 tokens",
+                action="fast_lane:shadow_unavailable",
+                start_ts=start,
+                target_seat="#6C",
+            )
+        from aurelia.shadow_tracker import close_shadow_trades
+
+        outcome = close_shadow_trades(
+            db_pool,
+            trade_ids=proposal.get("trade_ids"),
+            reason=str(proposal.get("reason") or "manual_founder_close"),
+            only_retired_or_paused=True,
+        )
+        closed_ids = [str(tid)[:8] for tid in outcome.get("closed_trade_ids") or []]
+        if closed_ids:
+            body = (
+                f"• Closed {len(closed_ids)} orphan #6C shadow trade(s) "
+                f"[{outcome.get('reason')}]: {', '.join(closed_ids)}"
+            )
+        else:
+            body = "• No matching open orphan #6C shadow trades found to close."
+        return _deterministic_card(
+            intent="task_intake",
+            body=body,
+            footer="shadow cleanup | 0 tokens",
+            action="fast_lane:close_orphan_shadow_trades",
+            start_ts=start,
+            target_seat="#6C",
         )
 
     if action_type in {"shadow_pause", "shadow_resume"}:
@@ -2163,20 +2453,47 @@ def _execute_proposal(
     ist_date_str = datetime.now(ist_tz).date().isoformat()
     target_seat = str(proposal.get("target_seat") or "#4")
     user_prompt = str(proposal.get("user_prompt") or "")
+    task_metadata: dict[str, Any] = {
+        "source": "telegram_fast_lane",
+        "chat_id": chat_id,
+        "ist_date": ist_date_str,
+        "confirmed": True,
+        "archetype": proposal.get("archetype"),
+        "timeframe": proposal.get("timeframe"),
+        "rr_target": proposal.get("rr_target"),
+    }
+
+    from aurelia.shadow_tracker import (
+        build_candidate_evidence_bundle,
+        format_evidence_bundle_prompt_block,
+        is_shadow_or_candidate_audit,
+    )
+
+    if proposal.get("attach_evidence_bundle") or is_shadow_or_candidate_audit(
+        user_prompt,
+        target_seat=target_seat,
+        action_type=action_type,
+    ):
+        db_pool = getattr(ledger, "_pool", None)
+        cids = proposal.get("candidate_ids")
+        evidence_bundle = proposal.get("evidence_bundle") or build_candidate_evidence_bundle(
+            candidate_ids=cids,
+            db_pool=db_pool,
+        )
+        if "AUTHORITATIVE READ-ONLY POSTGRES SNAPSHOT" not in user_prompt:
+            snapshot_block = format_evidence_bundle_prompt_block(evidence_bundle)
+            user_prompt = f"{user_prompt}\n\n{snapshot_block}".strip()
+        task_metadata["evidence_bundle"] = evidence_bundle
+        task_metadata["evidence_bundle_attached"] = True
+        if cids:
+            task_metadata["candidate_ids"] = cids
+
     task_row = ledger.insert_luna_task(
         user_prompt=user_prompt,
         intent_lane="task_intake",
         target_seat=target_seat,
         status="queued",
-        metadata={
-            "source": "telegram_fast_lane",
-            "chat_id": chat_id,
-            "ist_date": ist_date_str,
-            "confirmed": True,
-            "archetype": proposal.get("archetype"),
-            "timeframe": proposal.get("timeframe"),
-            "rr_target": proposal.get("rr_target"),
-        },
+        metadata=task_metadata,
     )
     if nova_dispatch_hook is not None:
         try:
@@ -2665,11 +2982,18 @@ def route_luna_message(
 
     footer_meta = f"{seat_resp.persona_name.lower()} | {seat_resp.model_id}"
     html_text = format_luna_card(seat_resp, reply_body, footer_meta, max_lines=None)
+    staged_proposal = get_pending_proposal(chat_id)
+    staged_markup = (
+        dict(staged_proposal["reply_markup"])
+        if isinstance(staged_proposal, Mapping)
+        and isinstance(staged_proposal.get("reply_markup"), Mapping)
+        else build_luna_card_keyboard(resolved_run_id)
+    )
 
     return FastLaneResult(
         intent="chat",
         html_text=html_text,
-        reply_markup=build_luna_card_keyboard(resolved_run_id),
+        reply_markup=staged_markup,
         seat_response=seat_resp,
         llm_invoked=True,
         action="luna_chat",

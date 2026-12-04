@@ -344,3 +344,256 @@ def handle_merge_callback(
         "reply": updated_text,
         "llm_invoked": False,
     }
+
+
+def _deliver_callback_card_update(
+    *,
+    telegram_bridge: Any | None,
+    callback_query_id: str,
+    chat_id: str | int,
+    message_id: int | None,
+    updated_text: str,
+    toast_text: str,
+) -> None:
+    if telegram_bridge is None:
+        return
+    if callback_query_id:
+        telegram_bridge.answer_callback_query(callback_query_id, text=toast_text[:200])
+    if message_id is not None and hasattr(telegram_bridge, "edit_message_text"):
+        telegram_bridge.edit_message_text(
+            updated_text,
+            chat_id=chat_id,
+            message_id=int(message_id),
+            parse_mode="HTML",
+            reply_markup={"inline_keyboard": []},
+        )
+    else:
+        telegram_bridge.send_message(
+            updated_text,
+            chat_id=chat_id,
+            parse_mode="HTML",
+        )
+
+
+def handle_alpha_callback(
+    data: str,
+    *,
+    ledger: LedgerRepository | None = None,
+    db_pool: Any | None = None,
+    settings: Any | None = None,
+    chat_id: str | int,
+    message_id: int | None = None,
+    original_text: str | None = None,
+    telegram_bridge: Any | None = None,
+    callback_query_id: str = "",
+    router: Any | None = None,
+) -> dict[str, Any]:
+    """Process `alpha:{confirm|cancel}[:force]` inline button presses for #2 Alpha ideation."""
+    from bot.luna_fast_lane import (
+        clear_pending_proposal,
+        get_pending_proposal,
+        tool_trigger_alpha_cycle,
+    )
+
+    parts = (data or "").split(":", 2)
+    action = parts[1].strip().lower() if len(parts) >= 2 else ""
+    if parts[0] != "alpha" or action not in {"confirm", "cancel"}:
+        if telegram_bridge is not None and callback_query_id:
+            telegram_bridge.answer_callback_query(
+                callback_query_id,
+                text="Unsupported Alpha action.",
+            )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "alpha:unknown",
+            "llm_invoked": False,
+        }
+
+    chat_key = str(chat_id).strip()
+    pending = get_pending_proposal(chat_key)
+
+    if action == "cancel":
+        clear_pending_proposal(chat_key)
+        footer_text = "❌ #2 Alpha Cycle Cancelled by #0 Demon"
+        updated_text = update_card_footer(original_text, footer_text)
+        _deliver_callback_card_update(
+            telegram_bridge=telegram_bridge,
+            callback_query_id=callback_query_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            updated_text=updated_text,
+            toast_text=footer_text,
+        )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "alpha:cancel",
+            "pending_confirmation": False,
+            "triggered": False,
+            "footer": footer_text,
+            "reply": updated_text,
+            "llm_invoked": False,
+        }
+
+    raw_force = parts[2].strip().lower() if len(parts) >= 3 else ""
+    if raw_force in {"1", "true", "yes"}:
+        force = True
+    elif raw_force in {"0", "false", "no"}:
+        force = False
+    else:
+        force = bool((pending or {}).get("force", False))
+
+    outcome = tool_trigger_alpha_cycle(
+        chat_id=chat_key,
+        ledger=ledger,
+        db_pool=db_pool,
+        settings=settings,
+        force=force,
+        confirmed=True,
+        router=router,
+    )
+    if outcome.get("triggered"):
+        prop_short = str(outcome.get("proposal_id") or "")[:8]
+        arch = str(outcome.get("archetype") or "?")
+        spec_short = str(outcome.get("spec_hash") or "")[:12]
+        routing_status = str(outcome.get("routing_status") or outcome.get("status") or "PROPOSED")
+        footer_text = (
+            f"✅ #2 Alpha Triggered ({prop_short}): {arch} "
+            f"[{routing_status}]" + (f" | {spec_short}" if spec_short else "")
+        )
+    else:
+        reason = str(outcome.get("reason") or "skipped")
+        footer_text = f"⚠️ #2 Alpha Not Triggered: {reason}"
+
+    updated_text = update_card_footer(original_text, footer_text)
+    _deliver_callback_card_update(
+        telegram_bridge=telegram_bridge,
+        callback_query_id=callback_query_id,
+        chat_id=chat_id,
+        message_id=message_id,
+        updated_text=updated_text,
+        toast_text=footer_text,
+    )
+    return {
+        "ok": bool(outcome.get("ok", True)),
+        "authorized": True,
+        "update_type": "callback_query",
+        "action": "alpha:confirm",
+        "pending_confirmation": False,
+        "triggered": bool(outcome.get("triggered")),
+        "proposal_id": outcome.get("proposal_id"),
+        "archetype": outcome.get("archetype"),
+        "spec_hash": outcome.get("spec_hash"),
+        "status": outcome.get("status"),
+        "routing_status": outcome.get("routing_status"),
+        "reason": outcome.get("reason"),
+        "footer": footer_text,
+        "reply": updated_text,
+        "llm_invoked": False,
+    }
+
+
+def handle_shadow_close_callback(
+    data: str,
+    *,
+    ledger: LedgerRepository | None = None,
+    db_pool: Any | None = None,
+    chat_id: str | int,
+    message_id: int | None = None,
+    original_text: str | None = None,
+    telegram_bridge: Any | None = None,
+    callback_query_id: str = "",
+) -> dict[str, Any]:
+    """Process `shadow_close:{confirm|cancel}` inline button presses for orphan trades."""
+    from bot.luna_fast_lane import (
+        clear_pending_proposal,
+        get_pending_proposal,
+        tool_close_orphan_shadow_trades,
+    )
+
+    parts = (data or "").split(":", 1)
+    action = parts[1].strip().lower() if len(parts) == 2 else ""
+    if parts[0] != "shadow_close" or action not in {"confirm", "cancel"}:
+        if telegram_bridge is not None and callback_query_id:
+            telegram_bridge.answer_callback_query(
+                callback_query_id,
+                text="Unsupported shadow close action.",
+            )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "shadow_close:unknown",
+            "llm_invoked": False,
+        }
+
+    chat_key = str(chat_id).strip()
+    pending = get_pending_proposal(chat_key)
+
+    if action == "cancel":
+        clear_pending_proposal(chat_key)
+        footer_text = "❌ Orphan Shadow Close Cancelled by #0 Demon"
+        updated_text = update_card_footer(original_text, footer_text)
+        _deliver_callback_card_update(
+            telegram_bridge=telegram_bridge,
+            callback_query_id=callback_query_id,
+            chat_id=chat_id,
+            message_id=message_id,
+            updated_text=updated_text,
+            toast_text=footer_text,
+        )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "shadow_close:cancel",
+            "pending_confirmation": False,
+            "closed_count": 0,
+            "footer": footer_text,
+            "reply": updated_text,
+            "llm_invoked": False,
+        }
+
+    trade_ids = (pending or {}).get("trade_ids")
+    reason = str((pending or {}).get("reason") or "manual_founder_close")
+    outcome = tool_close_orphan_shadow_trades(
+        chat_id=chat_key,
+        ledger=ledger,
+        db_pool=db_pool,
+        trade_ids=trade_ids,
+        reason=reason,
+        confirmed=True,
+    )
+    closed_ids = [str(tid)[:8] for tid in outcome.get("closed_trade_ids") or []]
+    if closed_ids:
+        footer_text = (
+            f"✅ Closed {len(closed_ids)} Orphan Trade(s) [{reason}]: {', '.join(closed_ids)}"
+        )
+    else:
+        footer_text = "ℹ️ No matching open orphan shadow trades to close."
+
+    updated_text = update_card_footer(original_text, footer_text)
+    _deliver_callback_card_update(
+        telegram_bridge=telegram_bridge,
+        callback_query_id=callback_query_id,
+        chat_id=chat_id,
+        message_id=message_id,
+        updated_text=updated_text,
+        toast_text=footer_text,
+    )
+    return {
+        "ok": bool(outcome.get("ok", True)),
+        "authorized": True,
+        "update_type": "callback_query",
+        "action": "shadow_close:confirm",
+        "pending_confirmation": False,
+        "closed_count": int(outcome.get("closed_count") or 0),
+        "closed_trade_ids": outcome.get("closed_trade_ids") or [],
+        "reason": outcome.get("reason") or reason,
+        "footer": footer_text,
+        "reply": updated_text,
+        "llm_invoked": False,
+    }

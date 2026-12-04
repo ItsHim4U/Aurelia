@@ -10,6 +10,17 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
+from aurelia.shadow_tracker import build_candidate_evidence_bundle
+
+__all__ = [
+    "MAX_PAPER_DD_PCT",
+    "MIN_PAPER_PROFIT_FACTOR",
+    "MIN_PAPER_TRADES",
+    "build_candidate_evidence_bundle",
+    "evaluate_and_register_paper_candidate",
+    "promote_paper_candidate",
+]
+
 logger = logging.getLogger(__name__)
 
 MIN_PAPER_TRADES = 100

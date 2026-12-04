@@ -1455,22 +1455,27 @@ def test_luna_visibility_proposals_scorecards_slots_and_trigger_alpha_cycle(
         ledger=ledger,
         settings=settings,
         force=False,
+        confirmed=True,
         router=seat_router,
     )
     assert direct["ok"] is True
     assert direct["mode"] == "direct_invocation"
+    assert direct["pending_confirmation"] is False
     assert direct["triggered"] is True
     assert direct["open_slots"] == 2
 
-    # 2. Staged #0 Demon confirmation when force=True -> 'confirm' executes
+    # 2. Staged #0 Demon confirmation when confirmed=False -> 'confirm' executes
     staged = tool_trigger_alpha_cycle(
         chat_id="555000111",
         ledger=ledger,
         settings=settings,
         force=True,
+        confirmed=False,
         router=seat_router,
     )
     assert staged["pending_confirmation"] is True
+    assert staged["reply_markup"]["inline_keyboard"][0][0]["text"] == "Confirm & Run #2 Alpha"
+    assert staged["reply_markup"]["inline_keyboard"][0][1]["text"] == "Cancel"
     assert get_pending_proposal("555000111") is not None
 
     confirmed = route_luna_message(
@@ -1482,3 +1487,702 @@ def test_luna_visibility_proposals_scorecards_slots_and_trigger_alpha_cycle(
     )
     assert confirmed.action == "fast_lane:trigger_alpha_cycle"
     assert "PROPOSED" in confirmed.html_text
+
+
+def test_luna_delegation_auto_attaches_candidate_evidence_bundle_for_nova_and_aegis() -> None:
+    import asyncio
+    from uuid import uuid4
+
+    from bot.luna_fast_lane import tool_propose_write_action
+    from core.nova_gate import build_nova_brief
+    from core.pod_dispatcher import execute_claimed_task
+
+    clear_chat_buffer()
+    clear_pending_proposal("555000111")
+
+    cid = str(uuid4())
+    tid = str(uuid4())
+    eid = str(uuid4())
+    qid = str(uuid4())
+    now = datetime.now(UTC)
+
+    class _AuditDb:
+        @contextmanager
+        def connection(self) -> Any:
+            class _Cur:
+                def __init__(self, row: Any = None, rows: list[Any] | None = None) -> None:
+                    self._row = row
+                    self._rows = rows or []
+
+                def fetchone(self) -> Any:
+                    return self._row
+
+                def fetchall(self) -> list[Any]:
+                    return self._rows
+
+            class _Conn:
+                def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _Cur:
+                    norm = " ".join(sql.split())
+                    if "FROM paper_candidates" in norm:
+                        return _Cur(
+                            rows=[
+                                (
+                                    cid,
+                                    tid,
+                                    eid,
+                                    qid,
+                                    "Legacy Asian",
+                                    "15m",
+                                    {
+                                        "archetype": "asian_breakout",
+                                        "session_window": "00:00-06:00 UTC",
+                                        "audit_hash": "hash_audit_777",
+                                        "trade_count": 115,
+                                        "profit_factor": 1.24,
+                                    },
+                                    "Red-Team: high Asian spread risk",
+                                    "promoted",
+                                    now,
+                                    now,
+                                    False,
+                                )
+                            ]
+                        )
+                    if "FROM pod_executions" in norm:
+                        return _Cur(
+                            row=(
+                                eid,
+                                tid,
+                                "4",
+                                "Quant -> Engine-5",
+                                "deepseek-v4-pro",
+                                "asian_breakout 15m",
+                                "115 trades, PF 1.24",
+                                {
+                                    "backtest_metrics": {
+                                        "trade_count": 115,
+                                        "audit_hash": "hash_audit_777",
+                                    }
+                                },
+                                120,
+                                0.01,
+                                now,
+                            )
+                        )
+                    if "FROM qa_verdicts" in norm:
+                        return _Cur(
+                            row=(
+                                qid,
+                                eid,
+                                "Veritas",
+                                "glm-5.3",
+                                True,
+                                [],
+                                "Red-Team: high Asian spread risk",
+                                80,
+                                0.005,
+                                now,
+                            )
+                        )
+                    if "FROM paper_trades" in norm and "status = 'OPEN'" in norm:
+                        return _Cur(
+                            rows=[
+                                (
+                                    str(uuid4()),
+                                    cid,
+                                    "asian_breakout",
+                                    "LONG",
+                                    "OPEN",
+                                    datetime(2026, 6, 15, 7, 0, tzinfo=UTC),
+                                    3505.0,
+                                    3500.0,
+                                    3515.0,
+                                    50.0,
+                                    2.0,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                    datetime(2026, 6, 15, 7, 0, tzinfo=UTC),
+                                )
+                            ]
+                        )
+                    if "FROM paper_trades" in norm and "status = 'CLOSED'" in norm:
+                        return _Cur(
+                            rows=[
+                                (
+                                    str(uuid4()),
+                                    cid,
+                                    "asian_breakout",
+                                    "LONG",
+                                    "CLOSED",
+                                    datetime(2026, 6, 14, 1, 0, tzinfo=UTC),
+                                    3490.0,
+                                    3485.0,
+                                    3500.0,
+                                    50.0,
+                                    2.0,
+                                    datetime(2026, 6, 14, 1, 30, tzinfo=UTC),
+                                    3485.0,
+                                    "SL",
+                                    -50.0,
+                                    -100.0,
+                                    datetime(2026, 6, 14, 1, 0, tzinfo=UTC),
+                                )
+                            ]
+                        )
+                    if "INSERT INTO pod_executions" in norm:
+                        return _Cur(row=(str(uuid4()),))
+                    if "SELECT strict_mode FROM seat_scorecards" in norm:
+                        return _Cur(row=(False,))
+                    if "SELECT COUNT(*) FROM luna_tasks" in norm:
+                        return _Cur(row=(0,))
+                    if "SELECT daily_cap_usd FROM seats_registry" in norm:
+                        return _Cur(row=(0.5,))
+                    if "COALESCE(SUM(cost_usd), 0)" in norm:
+                        return _Cur(row=(0.0,))
+                    return _Cur(row=None, rows=[])
+
+            yield _Conn()
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    audit_db = _AuditDb()
+    ledger._pool = audit_db  # type: ignore[attr-defined]
+
+    # 1. Stage #6C candidate audit delegation to #4 Aegis via Luna -> confirm inserts bundle
+    staged = tool_propose_write_action(
+        chat_id="555000111",
+        action_type="queue_task",
+        params={
+            "target_seat": "#4",
+            "user_prompt": "Audit #6C shadow candidates for legacy issues or retirement.",
+        },
+        ledger=ledger,
+    )
+    assert staged["valid"] is True
+    assert staged["proposal"]["attach_evidence_bundle"] is True
+    assert staged["proposal"]["evidence_bundle"]["candidate_count"] == 1
+
+    confirmed = route_luna_message(
+        chat_id="555000111",
+        text="confirm",
+        ledger=ledger,
+        router=_CountingRunnable(),
+        settings=settings,
+    )
+    assert confirmed.action == "fast_lane:task_intake"
+    queued_task = ledger.luna_tasks[-1]
+    assert queued_task["metadata"]["evidence_bundle_attached"] is True
+    assert "AUTHORITATIVE READ-ONLY POSTGRES SNAPSHOT" in queued_task["user_prompt"]
+    assert "hash_audit_777" in queued_task["user_prompt"]
+    assert "3505.0" in queued_task["user_prompt"]
+
+    # 2. Verify #1 Nova brief auto-attaches candidate_evidence_bundle even on raw task row
+    raw_nova_task = {
+        "task_id": str(uuid4()),
+        "user_prompt": "Audit active #6C shadow candidates and open positions.",
+        "target_seat": "#1",
+        "intent_lane": "task_intake",
+        "metadata": {},
+    }
+    nova_brief = build_nova_brief(raw_nova_task, audit_db)
+    assert nova_brief["evidence_snapshot_complete"] is True
+    assert "RETIRE" in nova_brief["verdict_guidance"]
+    cand_entry = nova_brief["candidate_evidence_bundle"]["candidates"][0]
+    assert cand_entry["backtest"]["audit_hash"] == "hash_audit_777"
+    assert cand_entry["blind_qa"]["red_team_critique"] == "Red-Team: high Asian spread risk"
+    assert cand_entry["shadow_stats"]["closed_trades"] == 1
+    assert cand_entry["open_positions"][0]["entry_price"] == 3505.0
+    assert cand_entry["is_archetype_implemented"] is False
+
+    # 3. Verify execute_claimed_task sends complete bundle directly to #4 Aegis prompt
+    seen_aegis_messages: list[list[dict[str, Any]]] = []
+
+    def _mock_aegis(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_aegis_messages.append(body["messages"])
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "summary": (
+                                        f"Retire {cid} "
+                                        "(unimplemented + off-session open trade)"
+                                    ),
+                                    "verdicts": [
+                                        {
+                                            "candidate_id": cid,
+                                            "verdict": "RETIRE",
+                                            "reason": (
+                                                "unimplemented_archetype & off-session trade"
+                                            ),
+                                        }
+                                    ],
+                                    "key_points": ["Slot freed for #2 Alpha"],
+                                }
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 40},
+            },
+        )
+
+    async def _run_aegis_audit() -> Any:
+        from core.seat_router import build_aurelia_seat_configs
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_aegis)) as client:
+            seat_router = SeatRouter(
+                db_pool=audit_db,
+                settings=settings,
+                http_client=client,
+                seat_loader=build_aurelia_seat_configs,
+                api_base_url="https://mock.goat.local/v1",
+                api_key="test-key",
+            )
+            return await execute_claimed_task(queued_task, audit_db, seat_router)
+
+    aegis_res = asyncio.run(_run_aegis_audit())
+    assert aegis_res.ready_for_blind_qa is False
+    assert aegis_res.artifact_json["audit_mode"] == "shadow_candidate_audit"
+    assert len(seen_aegis_messages) == 1
+    user_payload = seen_aegis_messages[0][-1]["content"]
+    assert "AUTHORITATIVE READ-ONLY POSTGRES SNAPSHOT" in user_payload
+    assert "hash_audit_777" in user_payload
+    assert "Red-Team: high Asian spread risk" in user_payload
+    assert '"closed_trades": 1' in user_payload
+    assert '"entry_price": 3505.0' in user_payload
+    assert '"is_archetype_implemented": false' in user_payload
+
+
+def test_trigger_alpha_cycle_staged_inline_buttons_and_real_execution(
+    monkeypatch: Any,
+) -> None:
+    from uuid import uuid4
+
+    import core.pod_dispatcher as pod_dispatcher_mod
+    from bot.luna_fast_lane import LUNA_OPENAI_TOOLS, trigger_alpha_cycle
+
+    clear_chat_buffer()
+    clear_pending_proposal("555000111")
+
+    alpha_tool = next(
+        t["function"] for t in LUNA_OPENAI_TOOLS if t["function"]["name"] == "trigger_alpha_cycle"
+    )
+    assert "confirmed" in alpha_tool["parameters"]["properties"]
+
+    class _FakeCur:
+        def __init__(self, row: Any = None, rows: list[Any] | None = None) -> None:
+            self._row = row
+            self._rows = rows or []
+
+        def fetchone(self) -> Any:
+            return self._row
+
+        def fetchall(self) -> list[Any]:
+            return self._rows
+
+    class _AlphaDb:
+        @contextmanager
+        def connection(self) -> Any:
+            class _Conn:
+                def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakeCur:
+                    norm = " ".join(sql.split())
+                    if "FROM paper_candidates" in norm:
+                        return _FakeCur(rows=[])
+                    if "FILTER" in norm and "FROM paper_trades" in norm:
+                        return _FakeCur(row=(0, 0, 0.0), rows=[(0, 0, 0.0)])
+                    return _FakeCur(row=(0,), rows=[])
+
+            yield _Conn()
+
+    alpha_calls: list[dict[str, Any]] = []
+    prop_id = str(uuid4())
+
+    async def _fake_trigger_alpha(
+        db_pool: Any,
+        router: Any = None,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        alpha_calls.append({"db_pool": db_pool, "router": router, **kwargs})
+        return {
+            "triggered": True,
+            "proposal_id": prop_id,
+            "archetype": "vwap_reclaim_breakout",
+            "spec_hash": "deadbeef12345678",
+            "timeframe": "5m",
+            "status": "PROPOSED",
+            "routing_status": "PROPOSED",
+        }
+
+    monkeypatch.setattr(
+        pod_dispatcher_mod,
+        "trigger_alpha_ideation_if_slot_open",
+        _fake_trigger_alpha,
+    )
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    ledger._pool = _AlphaDb()  # type: ignore[attr-defined]
+
+    # 1. Luna calls trigger_alpha_cycle(force=True, confirmed=False) -> inline buttons attached
+    class _StageAlphaRouter:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def invoke_seat(self, seat: str, messages: list[Any], **kwargs: Any) -> Any:
+            self.step += 1
+            if self.step == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_alpha_stage",
+                            "name": "trigger_alpha_cycle",
+                            "args": {"force": True, "confirmed": False},
+                        }
+                    ],
+                )
+            return AIMessage(content="Staged #2 Alpha cycle. Tap Confirm & Run #2 Alpha to run.")
+
+    staged_turn = route_luna_message(
+        chat_id="555000111",
+        text="Run #2 Alpha cycle now",
+        ledger=ledger,
+        router=_StageAlphaRouter(),
+        settings=settings,
+    )
+    kb_buttons = staged_turn.reply_markup["inline_keyboard"][0]
+    assert kb_buttons[0]["text"] == "Confirm & Run #2 Alpha"
+    assert kb_buttons[0]["callback_data"] == "alpha:confirm:1"
+    assert kb_buttons[1]["text"] == "Cancel"
+    assert kb_buttons[1]["callback_data"] == "alpha:cancel"
+    assert len(alpha_calls) == 0
+
+    # 2. Cancel callback clears proposal without invoking #2 Alpha
+    recorded_http: list[tuple[str, dict[str, Any]]] = []
+    bridge = TelegramBridge(
+        settings=settings,
+        ledger=ledger,
+        router=_CountingRunnable(),
+        http_client=_make_mock_telegram_client(recorded_http),
+    )
+    cancel_res = bridge.handle_update(
+        {
+            "update_id": 100,
+            "callback_query": {
+                "id": "cq-alpha-cancel",
+                "data": "alpha:cancel",
+                "from": {"id": 555000111},
+                "message": {
+                    "message_id": 50,
+                    "chat": {"id": 555000111},
+                    "text": "Staged #2 Alpha cycle.",
+                },
+            },
+        }
+    )
+    assert cancel_res["action"] == "alpha:cancel"
+    assert cancel_res["triggered"] is False
+    assert get_pending_proposal("555000111") is None
+    assert len(alpha_calls) == 0
+
+    # 3. Confirm button tap executes trigger_alpha_ideation_if_slot_open(force=True)
+    confirm_res = bridge.handle_update(
+        {
+            "update_id": 101,
+            "callback_query": {
+                "id": "cq-alpha-confirm",
+                "data": "alpha:confirm:1",
+                "from": {"id": 555000111},
+                "message": {
+                    "message_id": 51,
+                    "chat": {"id": 555000111},
+                    "text": "Staged #2 Alpha cycle.",
+                },
+            },
+        }
+    )
+    assert confirm_res["action"] == "alpha:confirm"
+    assert confirm_res["pending_confirmation"] is False
+    assert confirm_res["triggered"] is True
+    assert confirm_res["proposal_id"] == prop_id
+    assert confirm_res["archetype"] == "vwap_reclaim_breakout"
+    assert confirm_res["spec_hash"] == "deadbeef12345678"
+    assert confirm_res["routing_status"] == "PROPOSED"
+    assert len(alpha_calls) == 1
+    assert alpha_calls[0]["force"] is True
+
+    # 4. Direct confirmed=True invocation (e.g. after Demon explicit chat confirmation)
+    direct_res = trigger_alpha_cycle(
+        force=False,
+        confirmed=True,
+        chat_id="555000111",
+        ledger=ledger,
+        settings=settings,
+    )
+    assert direct_res["pending_confirmation"] is False
+    assert direct_res["proposal_id"] == prop_id
+    assert direct_res["archetype"] == "vwap_reclaim_breakout"
+    assert direct_res["spec_hash"] == "deadbeef12345678"
+    assert direct_res["routing_status"] == "PROPOSED"
+    assert len(alpha_calls) == 2
+    assert alpha_calls[1]["force"] is False
+
+
+def test_close_orphan_shadow_trades_staged_and_confirmed() -> None:
+    from uuid import uuid4
+
+    from bot.luna_fast_lane import LUNA_OPENAI_TOOLS, tool_close_orphan_shadow_trades
+
+    clear_chat_buffer()
+    clear_pending_proposal("555000111")
+
+    assert "close_orphan_shadow_trades" in {t["function"]["name"] for t in LUNA_OPENAI_TOOLS}
+
+    cid_retired = str(uuid4())
+    cid_active = str(uuid4())
+    tid_1 = f"f70ce283-{str(uuid4())[9:]}"
+    tid_2 = f"bf2e3354-{str(uuid4())[9:]}"
+    tid_active = f"aaaa1111-{str(uuid4())[9:]}"
+    now = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+
+    class _OrphanDb:
+        def __init__(self) -> None:
+            self.trades: list[dict[str, Any]] = [
+                {
+                    "trade_id": tid_1,
+                    "candidate_id": cid_retired,
+                    "archetype": "asian_breakout",
+                    "direction": "LONG",
+                    "status": "OPEN",
+                    "entry_time_utc": now,
+                    "entry_price": 3500.0,
+                    "stop_loss": 3495.0,
+                    "take_profit": 3510.0,
+                    "stop_pips": 50.0,
+                    "rr_target": 2.0,
+                    "exit_time_utc": None,
+                    "exit_price": None,
+                    "exit_reason": None,
+                    "pnl_pips": None,
+                    "pnl_usd": None,
+                    "bar_timestamp_utc": now,
+                },
+                {
+                    "trade_id": tid_2,
+                    "candidate_id": cid_retired,
+                    "archetype": "asian_breakout",
+                    "direction": "SHORT",
+                    "status": "OPEN",
+                    "entry_time_utc": now,
+                    "entry_price": 3505.0,
+                    "stop_loss": 3510.0,
+                    "take_profit": 3495.0,
+                    "stop_pips": 50.0,
+                    "rr_target": 2.0,
+                    "exit_time_utc": None,
+                    "exit_price": None,
+                    "exit_reason": None,
+                    "pnl_pips": None,
+                    "pnl_usd": None,
+                    "bar_timestamp_utc": now,
+                },
+                {
+                    "trade_id": tid_active,
+                    "candidate_id": cid_active,
+                    "archetype": "volume_profile_va",
+                    "direction": "LONG",
+                    "status": "OPEN",
+                    "entry_time_utc": now,
+                    "entry_price": 3510.0,
+                    "stop_loss": 3505.0,
+                    "take_profit": 3520.0,
+                    "stop_pips": 50.0,
+                    "rr_target": 2.0,
+                    "exit_time_utc": None,
+                    "exit_price": None,
+                    "exit_reason": None,
+                    "pnl_pips": None,
+                    "pnl_usd": None,
+                    "bar_timestamp_utc": now,
+                },
+            ]
+
+        @contextmanager
+        def connection(self) -> Any:
+            db = self
+
+            class _Cur:
+                def __init__(self, row: Any = None, rows: list[Any] | None = None) -> None:
+                    self._row = row
+                    self._rows = rows or []
+
+                def fetchone(self) -> Any:
+                    return self._row
+
+                def fetchall(self) -> list[Any]:
+                    return self._rows
+
+            def _t_tuple(t: dict[str, Any]) -> tuple[Any, ...]:
+                return (
+                    t["trade_id"],
+                    t["candidate_id"],
+                    t["archetype"],
+                    t["direction"],
+                    t["status"],
+                    t["entry_time_utc"],
+                    t["entry_price"],
+                    t["stop_loss"],
+                    t["take_profit"],
+                    t["stop_pips"],
+                    t["rr_target"],
+                    t["exit_time_utc"],
+                    t["exit_price"],
+                    t["exit_reason"],
+                    t["pnl_pips"],
+                    t["pnl_usd"],
+                    t["bar_timestamp_utc"],
+                )
+
+            class _Conn:
+                def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _Cur:
+                    norm = " ".join(sql.split())
+                    if "FROM paper_trades WHERE status = 'OPEN'" in norm:
+                        return _Cur(rows=[_t_tuple(t) for t in db.trades if t["status"] == "OPEN"])
+                    if "FROM paper_candidates" in norm:
+                        return _Cur(
+                            rows=[
+                                (
+                                    cid_retired,
+                                    str(uuid4()),
+                                    None,
+                                    None,
+                                    "Retired Asian",
+                                    "15m",
+                                    {},
+                                    None,
+                                    "RETIRED",
+                                    now,
+                                    now,
+                                    True,
+                                ),
+                                (
+                                    cid_active,
+                                    str(uuid4()),
+                                    None,
+                                    None,
+                                    "Active VA",
+                                    "15m",
+                                    {},
+                                    None,
+                                    "promoted",
+                                    now,
+                                    now,
+                                    False,
+                                ),
+                            ]
+                        )
+                    if "UPDATE paper_trades SET status = 'CLOSED'" in norm:
+                        trade_id = str(params[5])
+                        for t in db.trades:
+                            if t["trade_id"] == trade_id and t["status"] == "OPEN":
+                                t["status"] = "CLOSED"
+                                t["exit_time_utc"] = params[0]
+                                t["exit_price"] = float(params[1])
+                                t["exit_reason"] = params[2]
+                                t["pnl_pips"] = float(params[3])
+                                t["pnl_usd"] = float(params[4])
+                                return _Cur(row=_t_tuple(t))
+                        return _Cur(row=None)
+                    return _Cur(row=(0,), rows=[])
+
+            yield _Conn()
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    orphan_db = _OrphanDb()
+    ledger._pool = orphan_db  # type: ignore[attr-defined]
+
+    # 1. Stage via Luna tool loop -> attaches [Confirm Close Orphan Trades] / [Cancel]
+    class _StageCloseRouter:
+        def __init__(self) -> None:
+            self.step = 0
+
+        def invoke_seat(self, seat: str, messages: list[Any], **kwargs: Any) -> Any:
+            self.step += 1
+            if self.step == 1:
+                return AIMessage(
+                    content="",
+                    tool_calls=[
+                        {
+                            "id": "call_close_orphans",
+                            "name": "close_orphan_shadow_trades",
+                            "args": {
+                                "trade_ids": ["f70ce283", "bf2e3354"],
+                                "confirmed": False,
+                            },
+                        }
+                    ],
+                )
+            return AIMessage(content="Staged closing orphan trades f70ce283 and bf2e3354.")
+
+    staged_res = route_luna_message(
+        chat_id="555000111",
+        text="Close orphan shadow trades f70ce283 and bf2e3354",
+        ledger=ledger,
+        router=_StageCloseRouter(),
+        settings=settings,
+    )
+    buttons = staged_res.reply_markup["inline_keyboard"][0]
+    assert buttons[0]["callback_data"] == "shadow_close:confirm"
+    assert buttons[1]["callback_data"] == "shadow_close:cancel"
+    assert all(t["status"] == "OPEN" for t in orphan_db.trades)
+
+    # 2. Tap [Confirm Close Orphan Trades] button -> closes f70ce283 & bf2e3354, keeps active open
+    recorded_http: list[tuple[str, dict[str, Any]]] = []
+    bridge = TelegramBridge(
+        settings=settings,
+        ledger=ledger,
+        router=_CountingRunnable(),
+        http_client=_make_mock_telegram_client(recorded_http),
+    )
+    cb_res = bridge.handle_update(
+        {
+            "update_id": 200,
+            "callback_query": {
+                "id": "cq-shadow-close",
+                "data": "shadow_close:confirm",
+                "from": {"id": 555000111},
+                "message": {
+                    "message_id": 60,
+                    "chat": {"id": 555000111},
+                    "text": "Staged closing orphan trades.",
+                },
+            },
+        }
+    )
+    assert cb_res["action"] == "shadow_close:confirm"
+    assert cb_res["closed_count"] == 2
+    assert set(cb_res["closed_trade_ids"]) == {tid_1, tid_2}
+    assert orphan_db.trades[0]["status"] == "CLOSED"
+    assert orphan_db.trades[0]["exit_reason"] == "manual_founder_close"
+    assert orphan_db.trades[0]["pnl_pips"] == 0.0
+    assert orphan_db.trades[1]["status"] == "CLOSED"
+    assert orphan_db.trades[2]["status"] == "OPEN"
+
+    # 3. Direct confirmed=True call handles already-closed cleanly
+    direct_noop = tool_close_orphan_shadow_trades(
+        chat_id="555000111",
+        ledger=ledger,
+        trade_ids=["f70ce283"],
+        confirmed=True,
+    )
+    assert direct_noop["pending_confirmation"] is False
+    assert direct_noop["closed_count"] == 0

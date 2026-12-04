@@ -47,6 +47,11 @@ Enforce these THREE RUTHLESS WALLS:
      lookahead bias, or curve-fit parameters.
 3. Scope Creep:
    - Return `counter` with a lean, single-step MVP when scope is bloated or over-engineered.
+4. Attached #6C Candidate Evidence Bundle:
+   - When `candidate_evidence_bundle` is present in the brief, it is the COMPLETE read-only
+     Postgres snapshot (backtests, blind_qa/audit_hash, Red-Team critiques, shadow trade stats,
+     open positions, and is_archetype_implemented status). Issue a definitive verdict
+     (APPROVE/RETIRE/PAUSE mapped via greenlit/veto) instead of `counter` for missing artifacts.
 
 Keep `blunt_reason` and `counter_proposal` crisp (1-2 sentences each, under 180 characters)
 and limit `action_plan` to max 3 short bullets so output stays compact and fast.
@@ -227,7 +232,7 @@ def build_nova_brief(task_row: dict[str, Any], db_pool: Any | None) -> dict[str,
 
     remaining_pod_budget_usd = round(max(0.0, daily_cap_usd - today_spend_usd), 6)
 
-    return {
+    brief: dict[str, Any] = {
         "task_id": task_id,
         "user_prompt": user_prompt,
         "target_seat": target_seat,
@@ -239,6 +244,33 @@ def build_nova_brief(task_row: dict[str, Any], db_pool: Any | None) -> dict[str,
         "remaining_pod_budget_usd": remaining_pod_budget_usd,
         "aegis_strict_mode": aegis_strict_mode,
     }
+
+    raw_meta = task_row.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+    intent_lane = str(task_row.get("intent_lane") or "")
+    from aurelia.shadow_tracker import (
+        build_candidate_evidence_bundle,
+        is_shadow_or_candidate_audit,
+    )
+
+    if meta.get("evidence_bundle") is not None or is_shadow_or_candidate_audit(
+        user_prompt,
+        target_seat=target_seat,
+        intent_lane=intent_lane,
+    ):
+        bundle = meta.get("evidence_bundle") or build_candidate_evidence_bundle(
+            candidate_ids=meta.get("candidate_ids"),
+            db_pool=db_pool,
+        )
+        brief["candidate_evidence_bundle"] = bundle
+        brief["evidence_snapshot_complete"] = True
+        brief["verdict_guidance"] = (
+            "The attached candidate_evidence_bundle is the COMPLETE read-only Postgres snapshot. "
+            "Issue a definitive verdict (APPROVE / RETIRE / PAUSE mapped via greenlit/veto) "
+            "instead of COUNTER claiming missing artifacts."
+        )
+
+    return brief
 
 
 def _parse_nova_json(raw_text: str) -> dict[str, Any]:

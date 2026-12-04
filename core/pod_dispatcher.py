@@ -126,7 +126,20 @@ FORGE_BRANCH_PREFIX = "exp/"
 ALPHA_MAX_ACTIVE_CANDIDATES = 3
 ALPHA_COOLDOWN_MINUTES = 30
 ALPHA_DAILY_CAP = 6
-SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
+SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"1", "2", "3", "3B"})
+
+_CANDIDATE_AUDIT_SYSTEM_PROMPT = """You are auditing Aurelia #6C Paper-Sim candidates.
+The user prompt contains the COMPLETE, authoritative read-only snapshot from Postgres
+(paper_candidates, pod_executions/backtests, blind_qa/audit_hash, red_team_critique,
+closed shadow trade stats, open positions, and xau_backtester.is_archetype_implemented).
+Do NOT return COUNTER requesting missing artifacts.
+Issue a definitive verdict (APPROVE, RETIRE, or PAUSE per candidate) grounded in the snapshot.
+Respond ONLY with a single valid JSON object:
+{
+  "summary": "Concise 1-3 sentence executive audit summary with exact candidate IDs & verdicts",
+  "verdicts": [{"candidate_id": "...", "verdict": "APPROVE | RETIRE | PAUSE", "reason": "..."}],
+  "key_points": ["bullet 1", "bullet 2"]
+}"""
 
 ALPHA_SYSTEM_PROMPT = """You are Seat #2 (Alpha, XAU Strategy Architect) for Aurelia.
 Propose ONE novel, testable XAU/USD trading strategy specification as strict JSON.
@@ -591,6 +604,7 @@ async def trigger_alpha_ideation_if_slot_open(
     cooldown_minutes: int = ALPHA_COOLDOWN_MINUTES,
     daily_cap: int = ALPHA_DAILY_CAP,
     wake_reason: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Wake #2 Alpha to propose a new XAU strategy iff active #6C < 3, cooldown/cap allow."""
     if db_pool is None:
@@ -609,7 +623,7 @@ async def trigger_alpha_ideation_if_slot_open(
             """
         ).fetchone()
         active_count = int(_first_col(active_row) or 0) if active_row is not None else 0
-        if active_count >= max_active_candidates:
+        if active_count >= max_active_candidates and not force:
             return {
                 "triggered": False,
                 "reason": "slots_full",
@@ -619,7 +633,7 @@ async def trigger_alpha_ideation_if_slot_open(
         latest_row = conn.execute(
             "SELECT created_at FROM strategy_proposals ORDER BY created_at DESC LIMIT 1"
         ).fetchone()
-        if latest_row is not None and _first_col(latest_row) is not None:
+        if not force and latest_row is not None and _first_col(latest_row) is not None:
             latest_ts = _first_col(latest_row)
             if isinstance(latest_ts, str):
                 latest_ts = datetime.fromisoformat(latest_ts)
@@ -791,6 +805,7 @@ async def trigger_alpha_ideation_if_slot_open(
         "session_start_utc": session_start_utc,
         "session_end_utc": session_end_utc,
         "status": "PROPOSED",
+        "routing_status": "PROPOSED",
         "cost_usd": float(resp.cost_usd),
     }
 
@@ -1527,9 +1542,10 @@ async def _execute_single_shot_seat(
     seat_id: str,
     effective_spec: str,
     router: SeatRouter,
+    system_prompt: str = POD_SINGLE_SHOT_SYSTEM_PROMPT,
 ) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
     messages = [
-        {"role": "system", "content": POD_SINGLE_SHOT_SYSTEM_PROMPT},
+        {"role": "system", "content": system_prompt},
         {"role": "user", "content": effective_spec},
     ]
     resp: SeatResponse = await router.invoke_seat(seat_id, messages, max_tokens=1000)
@@ -2279,6 +2295,46 @@ def _persist_pod_execution(
     return execution_id
 
 
+def _resolve_audit_evidence_payload(
+    *,
+    seat_id: str,
+    task_row: Mapping[str, Any],
+    effective_spec: str,
+    db_pool: Any | None,
+) -> tuple[str, dict[str, Any] | None]:
+    """Auto-attach Postgres #6C candidate evidence bundle for #1 Nova / #4 Aegis audits."""
+    from aurelia.shadow_tracker import (
+        build_candidate_evidence_bundle,
+        format_evidence_bundle_prompt_block,
+        is_shadow_or_candidate_audit,
+    )
+
+    if seat_id not in {"1", QUANT_SEAT_ID}:
+        return effective_spec, None
+
+    raw_meta = task_row.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+    intent_lane = str(task_row.get("intent_lane") or "")
+    has_existing = meta.get("evidence_bundle") is not None
+    if not has_existing and not is_shadow_or_candidate_audit(
+        effective_spec,
+        target_seat=seat_id,
+        intent_lane=intent_lane,
+    ):
+        return effective_spec, None
+
+    bundle = meta.get("evidence_bundle") or build_candidate_evidence_bundle(
+        candidate_ids=meta.get("candidate_ids"),
+        db_pool=db_pool,
+    )
+    if "AUTHORITATIVE READ-ONLY POSTGRES SNAPSHOT" not in effective_spec:
+        block = format_evidence_bundle_prompt_block(bundle)
+        enriched = f"{effective_spec}\n\n{block}".strip()
+    else:
+        enriched = effective_spec
+    return enriched, dict(bundle) if isinstance(bundle, Mapping) else None
+
+
 async def execute_claimed_task(
     task_row: dict[str, Any],
     db_pool: Any | None,
@@ -2297,12 +2353,47 @@ async def execute_claimed_task(
     if seat_id == QUANT_SEAT_ID and intent_lane in {"dev", "/dev", "sandbox", "pr_diff"}:
         assert_dev_context_isolated(seat_id, payload_kind=intent_lane)
 
+    from aurelia.shadow_tracker import is_shadow_or_candidate_audit
+
+    enriched_spec, attached_bundle = _resolve_audit_evidence_payload(
+        seat_id=seat_id,
+        task_row=task_row,
+        effective_spec=effective_spec,
+        db_pool=db_pool,
+    )
+
     ready_for_blind_qa = True
-    if seat_id == QUANT_SEAT_ID:
+    if seat_id == QUANT_SEAT_ID and attached_bundle is not None and is_shadow_or_candidate_audit(
+        effective_spec,
+        target_seat=seat_id,
+        intent_lane=intent_lane,
+    ):
+        (
+            persona_used,
+            model_used,
+            is_standby,
+            artifact_json,
+            summary_text,
+            latency_ms,
+            cost_usd,
+        ) = await _execute_single_shot_seat(
+            seat_id=QUANT_SEAT_ID,
+            effective_spec=enriched_spec,
+            router=router,
+            system_prompt=_CANDIDATE_AUDIT_SYSTEM_PROMPT,
+        )
+        artifact_json = {
+            **artifact_json,
+            "audit_mode": "shadow_candidate_audit",
+            "evidence_bundle_attached": True,
+            "candidate_count": int(attached_bundle.get("candidate_count") or 0),
+        }
+        ready_for_blind_qa = False
+    elif seat_id == QUANT_SEAT_ID:
         raw_meta = task_row.get("metadata")
         meta = raw_meta if isinstance(raw_meta, Mapping) else {}
         seat4_resp, strategy_spec, pip_bounds = await _compile_aegis_strategy_spec(
-            effective_spec=effective_spec,
+            effective_spec=enriched_spec,
             raw_prompt=raw_prompt,
             fallback_prompt=fallback_prompt,
             router=router,
@@ -2387,9 +2478,22 @@ async def execute_claimed_task(
             cost_usd,
         ) = await _execute_single_shot_seat(
             seat_id=seat_id,
-            effective_spec=effective_spec,
+            effective_spec=enriched_spec,
             router=router,
+            system_prompt=(
+                _CANDIDATE_AUDIT_SYSTEM_PROMPT
+                if attached_bundle is not None
+                else POD_SINGLE_SHOT_SYSTEM_PROMPT
+            ),
         )
+        if attached_bundle is not None:
+            artifact_json = {
+                **artifact_json,
+                "audit_mode": "shadow_candidate_audit",
+                "evidence_bundle_attached": True,
+                "candidate_count": int(attached_bundle.get("candidate_count") or 0),
+            }
+            ready_for_blind_qa = False
     else:
         raise ValueError(
             f"Unsupported target_seat {task_row.get('target_seat')!r} for pod execution."

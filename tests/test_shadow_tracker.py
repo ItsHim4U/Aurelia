@@ -85,7 +85,9 @@ class _FakeConn:
 
         if norm.startswith("CREATE TABLE") or norm.startswith("CREATE INDEX"):
             return _FakeResult()
-        if norm.startswith("ALTER TABLE paper_candidates"):
+        if norm.startswith("ALTER TABLE paper_candidates") or norm.startswith(
+            "ALTER TABLE paper_trades"
+        ):
             return _FakeResult()
 
         if "FROM paper_candidates" in norm and "WHERE LOWER(status) IN" in norm:
@@ -95,6 +97,10 @@ class _FakeConn:
                 if str(c.get("status", "")).lower() in {"promoted", "active"}
                 and not c.get("shadow_paused", False)
             ]
+            return _FakeResult(all_rows=rows)
+
+        if "FROM paper_candidates" in norm:
+            rows = [_cand_tuple(c) for c in self.db.paper_candidates.values()]
             return _FakeResult(all_rows=rows)
 
         if "UPDATE paper_candidates SET shadow_paused =" in norm:
@@ -879,3 +885,207 @@ def test_shadow_status_slot_capacity_and_legacy_audit() -> None:
     status_after = tracker.get_shadow_status()
     assert status_after["occupied_slots"] == 1
     assert status_after["open_slots"] == 2
+    assert "evidence_bundle" in audit_res
+    assert audit_res["evidence_bundle"]["snapshot_type"] == "postgres_candidate_evidence_bundle"
+
+
+def test_build_candidate_evidence_bundle_full_snapshot_and_duplicates() -> None:
+    import json as _json
+
+    from aurelia.shadow_tracker import build_candidate_evidence_bundle
+
+    db = _FakeShadowDbPool()
+    cand_a = db.add_candidate(
+        strategy_name="VA Active",
+        archetype="volume_profile_va",
+        timeframe="15m",
+        rr_target=2.0,
+    )
+    cand_b = db.add_candidate(
+        strategy_name="Asian Duplicate",
+        archetype="asian_breakout",
+        timeframe="15m",
+        rr_target=2.0,
+    )
+    cand_b["metrics_json"]["session_window"] = "00:00-06:00 UTC"
+    cand_a["metrics_json"]["audit_hash"] = "audit_hash_va_001"
+    cand_a["red_team_notes"] = "Red-Team: spread sensitivity healthy"
+    dup_ts = datetime(2026, 6, 15, 9, 0, tzinfo=UTC)
+    db.paper_trades.extend(
+        [
+            {
+                "trade_id": str(uuid4()),
+                "candidate_id": cand_a["candidate_id"],
+                "archetype": "volume_profile_va",
+                "direction": "LONG",
+                "status": "CLOSED",
+                "entry_time_utc": datetime(2026, 6, 14, 9, 0, tzinfo=UTC),
+                "entry_price": 3490.0,
+                "stop_loss": 3485.0,
+                "take_profit": 3500.0,
+                "stop_pips": 50.0,
+                "rr_target": 2.0,
+                "exit_time_utc": datetime(2026, 6, 14, 9, 30, tzinfo=UTC),
+                "exit_price": 3500.0,
+                "exit_reason": "TP",
+                "pnl_pips": 75.0,
+                "pnl_usd": 150.0,
+                "bar_timestamp_utc": datetime(2026, 6, 14, 9, 0, tzinfo=UTC),
+            },
+            {
+                "trade_id": str(uuid4()),
+                "candidate_id": cand_a["candidate_id"],
+                "archetype": "volume_profile_va",
+                "direction": "LONG",
+                "status": "OPEN",
+                "entry_time_utc": dup_ts,
+                "entry_price": 3500.0,
+                "stop_loss": 3495.0,
+                "take_profit": 3510.0,
+                "stop_pips": 50.0,
+                "rr_target": 2.0,
+                "exit_time_utc": None,
+                "exit_price": None,
+                "exit_reason": None,
+                "pnl_pips": None,
+                "pnl_usd": None,
+                "bar_timestamp_utc": dup_ts,
+            },
+            {
+                "trade_id": str(uuid4()),
+                "candidate_id": cand_b["candidate_id"],
+                "archetype": "asian_breakout",
+                "direction": "LONG",
+                "status": "OPEN",
+                "entry_time_utc": dup_ts,
+                "entry_price": 3500.0,
+                "stop_loss": 3495.0,
+                "take_profit": 3510.0,
+                "stop_pips": 50.0,
+                "rr_target": 2.0,
+                "exit_time_utc": None,
+                "exit_price": None,
+                "exit_reason": None,
+                "pnl_pips": None,
+                "pnl_usd": None,
+                "bar_timestamp_utc": dup_ts,
+            },
+        ]
+    )
+
+    bundle = build_candidate_evidence_bundle(db_pool=db)
+    serialized = _json.dumps(bundle)
+    assert bundle["read_only_complete"] is True
+    assert bundle["candidate_count"] == 2
+    by_id = {c["candidate_id"]: c for c in bundle["candidates"]}
+
+    va = by_id[cand_a["candidate_id"]]
+    assert va["is_archetype_implemented"] is True
+    assert va["blind_qa"]["audit_hash"] == "audit_hash_va_001"
+    assert "spread sensitivity healthy" in str(va["blind_qa"]["red_team_critique"])
+    assert va["shadow_stats"]["closed_trades"] == 1
+    assert va["shadow_stats"]["net_pnl_pips"] == 75.0
+    assert va["open_count"] == 1
+    assert va["duplicate_signals"] == 1
+    assert cand_b["candidate_id"] in va["open_positions"][0]["duplicate_with_candidates"]
+
+    asian = by_id[cand_b["candidate_id"]]
+    assert asian["is_archetype_implemented"] is False
+    assert "unimplemented_archetype" in asian["hygiene_flags"]
+    assert "duplicate_open_position" in asian["hygiene_flags"]
+    assert "open_trade_outside_session_utc" in asian["hygiene_flags"]
+    assert "audit_hash_va_001" in serialized
+
+
+def test_close_shadow_trades_marks_orphan_trades_closed_and_preserves_active() -> None:
+    from aurelia.shadow_tracker import close_shadow_trades
+
+    db = _FakeShadowDbPool()
+    cand_active = db.add_candidate(
+        strategy_name="Active VA",
+        archetype="volume_profile_va",
+        timeframe="15m",
+        status="promoted",
+    )
+    cand_retired = db.add_candidate(
+        strategy_name="Retired Asian",
+        archetype="asian_breakout",
+        timeframe="15m",
+        status="RETIRED",
+    )
+    cand_paused = db.add_candidate(
+        strategy_name="Paused Three Candle",
+        archetype="three_candle_breakout",
+        timeframe="5m",
+        status="promoted",
+    )
+    cand_paused["shadow_paused"] = True
+
+    t_active_id = f"11112222-{str(uuid4())[9:]}"
+    t_retired_id = f"f70ce283-{str(uuid4())[9:]}"
+    t_paused_id = f"bf2e3354-{str(uuid4())[9:]}"
+    now = datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+
+    for tid, cid, arch, entry in (
+        (t_active_id, cand_active["candidate_id"], "volume_profile_va", 3500.0),
+        (t_retired_id, cand_retired["candidate_id"], "asian_breakout", 3505.0),
+        (t_paused_id, cand_paused["candidate_id"], "three_candle_breakout", 3510.0),
+    ):
+        db.paper_trades.append(
+            {
+                "trade_id": tid,
+                "candidate_id": cid,
+                "archetype": arch,
+                "direction": "LONG",
+                "status": "OPEN",
+                "entry_time_utc": now,
+                "entry_price": entry,
+                "stop_loss": entry - 5.0,
+                "take_profit": entry + 10.0,
+                "stop_pips": 50.0,
+                "rr_target": 2.0,
+                "exit_time_utc": None,
+                "exit_price": None,
+                "exit_reason": None,
+                "pnl_pips": None,
+                "pnl_usd": None,
+                "bar_timestamp_utc": now,
+            }
+        )
+
+    # 1. Explicit short prefixes target only the specified orphan trades
+    res_pref = close_shadow_trades(
+        db,
+        trade_ids=["f70ce283", t_active_id[:8]],
+        reason="manual_founder_close",
+        now_utc=now + timedelta(hours=1),
+    )
+    assert res_pref["ok"] is True
+    assert res_pref["closed_count"] == 1
+    assert res_pref["closed_trade_ids"] == [t_retired_id]
+    assert res_pref["skipped_active_trade_ids"] == [t_active_id]
+    closed_ret = next(t for t in db.paper_trades if t["trade_id"] == t_retired_id)
+    assert closed_ret["status"] == "CLOSED"
+    assert closed_ret["exit_reason"] == "manual_founder_close"
+    assert closed_ret["pnl_pips"] == 0.0
+    assert closed_ret["pnl_usd"] == 0.0
+
+    # Active trade remains OPEN, paused trade still OPEN
+    assert next(t for t in db.paper_trades if t["trade_id"] == t_active_id)["status"] == "OPEN"
+    assert next(t for t in db.paper_trades if t["trade_id"] == t_paused_id)["status"] == "OPEN"
+
+    # 2. trade_ids=None via ShadowTracker method closes remaining orphan (paused) trade
+    tracker = ShadowTracker(
+        db_pool=db,
+        settings=Settings(_env_file=None),
+        bar_fetcher=lambda _tf, _now: [],
+    )
+    res_all = tracker.close_shadow_trades()
+    assert res_all["ok"] is True
+    assert res_all["closed_count"] == 1
+    assert res_all["closed_trade_ids"] == [t_paused_id]
+    closed_paused = next(t for t in db.paper_trades if t["trade_id"] == t_paused_id)
+    assert closed_paused["status"] == "CLOSED"
+    assert closed_paused["exit_reason"] == "manual_founder_close"
+    assert closed_paused["pnl_pips"] == 0.0
+    assert next(t for t in db.paper_trades if t["trade_id"] == t_active_id)["status"] == "OPEN"
