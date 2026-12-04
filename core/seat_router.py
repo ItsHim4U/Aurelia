@@ -28,7 +28,7 @@ DEFAULT_CACHE_TTL_SECONDS = 60.0
 DEFAULT_PRIMARY_TIMEOUT_SECONDS = 1.2
 DEFAULT_STANDBY_TIMEOUT_SECONDS = 1.2
 DEFAULT_MAX_TOKENS = 256
-DEFAULT_LUNA_MAX_TOKENS = 650
+DEFAULT_LUNA_MAX_TOKENS = 4096
 
 # Approximate per-1M token rates for fast-lane cost estimation when provider omits cost.
 _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
@@ -416,9 +416,12 @@ class SeatRouter:
         }
         if "luna" in model_id.lower():
             payload["reasoning_effort"] = "medium"
-            payload["max_tokens"] = (
-                DEFAULT_LUNA_MAX_TOKENS if max_tokens is None else int(max_tokens)
+            luna_default = int(
+                getattr(self.settings, "luna_max_tokens", DEFAULT_LUNA_MAX_TOKENS)
+                if self.settings is not None
+                else DEFAULT_LUNA_MAX_TOKENS
             )
+            payload["max_tokens"] = luna_default if max_tokens is None else int(max_tokens)
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"

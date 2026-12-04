@@ -34,7 +34,7 @@ FALLBACK_HTTP_STATUS_CODES: frozenset[int] = frozenset(
 )
 DEFAULT_MODEL_TIMEOUT_SECONDS = 60.0
 DEFAULT_MODEL_MAX_RETRIES = 0
-DEFAULT_LUNA_MAX_TOKENS = 650
+DEFAULT_LUNA_MAX_TOKENS = 4096
 
 _STATUS_CODE_MESSAGE_RE = re.compile(
     r"(?:"
@@ -160,13 +160,14 @@ def _build_goat_model(
 
     if protocol == "openai":
         is_luna = seat_id == "+1" or "luna" in model_name.lower()
+        luna_max_tokens = int(getattr(settings, "luna_max_tokens", DEFAULT_LUNA_MAX_TOKENS))
         return _build_chat_openai(
             model_name,
             api_key=api_key,
             base_url=normalized_base,
             default_headers=headers,
             reasoning_effort="medium" if is_luna else None,
-            max_tokens=DEFAULT_LUNA_MAX_TOKENS if is_luna else None,
+            max_tokens=luna_max_tokens if is_luna else None,
         )
 
     raise ValueError(f"Unsupported GOAT protocol {protocol!r} for seat {seat_id!r}")
@@ -182,11 +183,12 @@ def build_seat_model(
 
     if spec.provider == "openai":
         is_luna = spec.seat_id == "+1" or "luna" in spec.model_name.lower()
+        luna_max_tokens = int(getattr(settings, "luna_max_tokens", DEFAULT_LUNA_MAX_TOKENS))
         return _build_chat_openai(
             spec.model_name,
             api_key=settings.openai_api_key or None,
             reasoning_effort="medium" if is_luna else None,
-            max_tokens=DEFAULT_LUNA_MAX_TOKENS if is_luna else None,
+            max_tokens=luna_max_tokens if is_luna else None,
         )
 
     if spec.provider == "anthropic":

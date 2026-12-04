@@ -38,6 +38,7 @@ from aurelia.xau_backtester import (
 logger = logging.getLogger(__name__)
 
 TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+TELEGRAM_CHUNK_LENGTH = 3900
 
 LUNA_TELEGRAM_SYSTEM_PROMPT = (
     "You are Seat +1 (Luna, Founder's Board Liaison & Chief of Staff) for Aurelia, "
@@ -63,6 +64,68 @@ def _truncate_telegram_text(text: str, limit: int = TELEGRAM_MAX_MESSAGE_LENGTH)
         return text
     suffix = "\n...[truncated]"
     return text[: limit - len(suffix)] + suffix
+
+
+def chunk_telegram_text(
+    text: str,
+    *,
+    max_chars: int = TELEGRAM_CHUNK_LENGTH,
+) -> list[str]:
+    """Split long Telegram text into chunks <= `max_chars` along newline/markdown boundaries."""
+    if max_chars < 1:
+        raise ValueError(f"max_chars must be >= 1, got {max_chars}")
+    if not text:
+        return [""]
+    if len(text) <= max_chars:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    min_preferred_split = max(1, max_chars // 4)
+
+    while remaining:
+        if len(remaining) <= max_chars:
+            chunks.append(remaining)
+            break
+
+        window = remaining[:max_chars]
+        split_at = -1
+        skip_chars = 0
+
+        para_idx = window.rfind("\n\n")
+        if para_idx >= min_preferred_split:
+            split_at = para_idx
+            skip_chars = 2
+        else:
+            nl_idx = window.rfind("\n")
+            if nl_idx >= min_preferred_split:
+                split_at = nl_idx
+                skip_chars = 1
+            else:
+                space_idx = window.rfind(" ")
+                if space_idx >= min_preferred_split:
+                    split_at = space_idx
+                    skip_chars = 1
+                elif para_idx > 0:
+                    split_at = para_idx
+                    skip_chars = 2
+                elif nl_idx > 0:
+                    split_at = nl_idx
+                    skip_chars = 1
+                elif space_idx > 0:
+                    split_at = space_idx
+                    skip_chars = 1
+
+        if split_at <= 0:
+            chunks.append(remaining[:max_chars])
+            remaining = remaining[max_chars:]
+        else:
+            chunk = remaining[:split_at].rstrip()
+            if chunk:
+                chunks.append(chunk)
+            remaining = remaining[split_at + skip_chars :].lstrip("\n")
+
+    return chunks or [""]
 
 
 class TelegramBridge:
@@ -163,21 +226,27 @@ class TelegramBridge:
         reply_markup: dict[str, Any] | None = None,
         parse_mode: str | None = None,
     ) -> dict[str, Any] | None:
-        """Send a Telegram message to the configured Founder chat (no-op when disabled)."""
+        """Send a Telegram message to the configured Founder chat (chunked <= 3900 chars)."""
         if not self.is_enabled:
             return None
         target_chat_id = (chat_id or self.founder_chat_id).strip()
         if not target_chat_id:
             return None
-        payload: dict[str, Any] = {
-            "chat_id": target_chat_id,
-            "text": _truncate_telegram_text(text),
-        }
-        if reply_markup is not None:
-            payload["reply_markup"] = reply_markup
-        if parse_mode is not None:
-            payload["parse_mode"] = parse_mode
-        return self._post_bot_api("sendMessage", payload)
+        chunks = chunk_telegram_text(text, max_chars=TELEGRAM_CHUNK_LENGTH)
+        last_result: dict[str, Any] | None = None
+        for idx, chunk in enumerate(chunks):
+            payload: dict[str, Any] = {
+                "chat_id": target_chat_id,
+                "text": chunk,
+            }
+            if reply_markup is not None and idx == len(chunks) - 1:
+                payload["reply_markup"] = reply_markup
+            if parse_mode is not None:
+                payload["parse_mode"] = parse_mode
+            result = self._post_bot_api("sendMessage", payload)
+            if result is not None:
+                last_result = result
+        return last_result
 
     def edit_message_text(
         self,

@@ -457,8 +457,10 @@ def test_luna_reasoning_effort_and_max_tokens_budget() -> None:
     from aurelia.config import SeatSpec
     from aurelia.models import DEFAULT_LUNA_MAX_TOKENS, build_seat_model
 
-    assert DEFAULT_LUNA_MAX_TOKENS == 650
+    assert DEFAULT_LUNA_MAX_TOKENS >= 4096
+    assert DEFAULT_LUNA_MAX_TOKENS == 4096
     settings = _offline_settings(goat_api_key="test-goat-key")
+    assert settings.luna_max_tokens == 4096
     luna_spec = SeatSpec(
         seat_id="+1",
         role_name="Chief of Staff",
@@ -469,10 +471,14 @@ def test_luna_reasoning_effort_and_max_tokens_budget() -> None:
         output_cost_per_1m=0.50,
     )
     model = build_seat_model(luna_spec, settings)
-    assert getattr(model, "max_tokens", None) == 650
+    assert getattr(model, "max_tokens", None) == 4096
     assert getattr(model, "reasoning_effort", None) == "medium"
 
-    # Also verify core.seat_router.SeatRouter sends reasoning_effort="medium" and max_tokens=650
+    custom_settings = _offline_settings(goat_api_key="test-goat-key", luna_max_tokens=6144)
+    custom_model = build_seat_model(luna_spec, custom_settings)
+    assert getattr(custom_model, "max_tokens", None) == 6144
+
+    # Also verify core.seat_router.SeatRouter sends reasoning_effort="medium" and max_tokens=4096
     captured_payloads: list[dict[str, Any]] = []
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -507,7 +513,7 @@ def test_luna_reasoning_effort_and_max_tokens_budget() -> None:
 
     asyncio.run(seat_router.invoke_seat("+1", [{"role": "user", "content": "check"}]))
     assert captured_payloads[0]["reasoning_effort"] == "medium"
-    assert captured_payloads[0]["max_tokens"] == 650
+    assert captured_payloads[0]["max_tokens"] == 4096
 
 
 def test_casual_greetings_fast_path_under_50ms_zero_db_zero_llm() -> None:
@@ -1094,3 +1100,102 @@ def test_turn_to_turn_memory_continuity_and_operator_notes_and_propose_confirm()
     assert get_pending_proposal("555000111") is None
     assert len(ledger.luna_tasks) == 1
     assert ledger.luna_tasks[0]["metadata"]["archetype"] == "london_breakout"
+
+
+def test_luna_docs_read_visibility_and_path_traversal_guard() -> None:
+    from bot.luna_fast_lane import (
+        LUNA_OPENAI_TOOLS,
+        tool_get_system_visibility,
+        tool_read_aurelia_docs,
+    )
+
+    tool_names = {t["function"]["name"] for t in LUNA_OPENAI_TOOLS}
+    assert {
+        "ping_seat",
+        "inspect_run_or_candidate",
+        "read_aurelia_docs",
+        "get_system_visibility",
+    } <= tool_names
+
+    listing = tool_read_aurelia_docs(path="list")
+    assert listing["ok"] is True
+    assert any("Roster_and_Governance.md" in f for f in listing["files"])
+    assert any("Standing_Operator_Rules.md" in f for f in listing["files"])
+    assert any("Active_and_Queued_Archetypes.md" in f for f in listing["files"])
+    assert any("STRAT_PO3_15M_IFVG_V1.md" in f for f in listing["files"])
+
+    for doc_name in (
+        "Roster_and_Governance.md",
+        "decisions/Standing_Operator_Rules.md",
+        "strategies/Active_and_Queued_Archetypes.md",
+        "STRAT_PO3_15M_IFVG_V1.md",
+    ):
+        doc_res = tool_read_aurelia_docs(path=doc_name)
+        assert doc_res["ok"] is True
+        assert len(doc_res["content"]) > 20
+
+    bad_paths = (
+        "../.env",
+        "../../src/aurelia/config.py",
+        "/etc/passwd",
+        "C:\\Windows\\win.ini",
+    )
+    for bad_path in bad_paths:
+        blocked = tool_read_aurelia_docs(path=bad_path)
+        assert blocked["ok"] is False
+        assert "Access denied" in blocked["error"]
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    vis = tool_get_system_visibility(ledger=ledger, settings=settings)
+    assert vis["ok"] is True
+    assert vis["git"]["head_commit"] is not None
+    assert vis["git"]["branch"] is not None
+    assert isinstance(vis["git"]["worktrees"], list)
+    impl_names = {a["archetype"] for a in vis["archetypes"]["implemented"]}
+    unimpl_names = {a["archetype"] for a in vis["archetypes"]["unimplemented"]}
+    assert "volume_profile_va" in impl_names
+    assert "three_candle_breakout" in impl_names
+    assert "asian_breakout" in unimpl_names
+    assert "london_breakout" in unimpl_names
+
+
+def test_luna_full_conversational_card_does_not_truncate_lines() -> None:
+    resp = SeatResponse(
+        text="ok",
+        seat_id="+1",
+        persona_name="Luna",
+        model_id="gpt-6-luna",
+        is_standby=False,
+        badge="",
+        latency_ms=120,
+        cost_usd=0.002,
+    )
+    long_body = "\n\n".join(
+        f"Paragraph {idx}: Detailed executive update for Demon." for idx in range(1, 8)
+    )
+    card = format_luna_card(resp, long_body, "luna | gpt-6-luna", max_lines=None)
+    for idx in range(1, 8):
+        assert f"Paragraph {idx}:" in card
+
+
+def test_ping_seat_all_roster_and_seat_router_metadata() -> None:
+    from aurelia.config import AURELIA_SEAT_ROSTER, GOVERNANCE_QUORUM
+    from bot.luna_fast_lane import tool_ping_seat
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    all_res = tool_ping_seat(
+        seat="all",
+        question="Full roster check",
+        ledger=ledger,
+        settings=settings,
+    )
+    assert all_res["ok"] is True
+    assert set(all_res["roster"].keys()) == set(AURELIA_SEAT_ROSTER.keys())
+    assert all_res["governance_quorum"] == GOVERNANCE_QUORUM
+    assert all_res["roster"]["#3"]["seat_router"]["primary_model"] == "gpt-5.6-sol"
+
+    sylvie_res = tool_ping_seat(seat="#3", question="Model?", ledger=ledger, settings=settings)
+    assert sylvie_res["ok"] is True
+    assert sylvie_res["seat_router_config"]["primary_model"] == "gpt-5.6-sol"

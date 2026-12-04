@@ -983,3 +983,45 @@ def test_fastapi_governance_endpoints_telegram_webhook_and_daemon_cli(
     assert len(ticks) == 2
     assert ticks[0]["executed_jobs"] == ["DAILY_SCRUM"]
     assert ticks[1]["executed_jobs"] == []
+
+
+def test_telegram_chunking_over_4096_chars_splits_safely_and_sends_all_chunks() -> None:
+    from aurelia.telegram_bridge import TELEGRAM_CHUNK_LENGTH, chunk_telegram_text
+
+    # Build a > 8200-char markdown/HTML message with paragraph & newline boundaries
+    paragraphs = [
+        f"Section {i}: " + ("XAU/USD analysis and executive summary. " * 20)
+        for i in range(1, 14)
+    ]
+    long_text = "\n\n".join(paragraphs)
+    assert len(long_text) > 4096
+
+    chunks = chunk_telegram_text(long_text, max_chars=TELEGRAM_CHUNK_LENGTH)
+    assert len(chunks) >= 3
+    assert all(len(c) <= TELEGRAM_CHUNK_LENGTH for c in chunks)
+    assert "Section 1:" in chunks[0]
+    assert "Section 13:" in chunks[-1]
+
+    recorded_http: list[tuple[str, dict[str, Any]]] = []
+    settings = _offline_settings(telegram_founder_chat_id="555000111", telegram_enabled=True)
+    ledger = InMemoryLedgerRepository(settings=settings)
+    router = SeatModelRouter(
+        ledger=ledger,
+        settings=settings,
+        seat_overrides=_happy_graph_overrides(),
+    )
+    bridge = TelegramBridge(
+        settings=settings,
+        ledger=ledger,
+        router=router,
+        http_client=_make_mock_telegram_client(recorded_http),
+    )
+    keyboard = {"inline_keyboard": [[{"text": "Status", "callback_data": "fastlane:status"}]]}
+    bridge.send_message(long_text, reply_markup=keyboard, parse_mode="HTML")
+
+    send_calls = [body for method, body in recorded_http if method == "sendMessage"]
+    assert len(send_calls) == len(chunks)
+    assert all(len(call["text"]) <= 3900 for call in send_calls)
+    # Inline keyboard only attached to the last chunk
+    assert all("reply_markup" not in call for call in send_calls[:-1])
+    assert send_calls[-1]["reply_markup"] == keyboard

@@ -22,13 +22,60 @@ _MD_HEADING_RE = re.compile(r"^#{1,6}\s+")
 _MD_BULLET_RE = re.compile(r"^[-*]\s+")
 
 
-def sanitize_html_body(text: str, *, max_lines: int = 4) -> str:
-    """Convert raw text/Markdown into concise, Telegram-safe HTML bullets (max 4 lines)."""
+def sanitize_html_body(text: str, *, max_lines: int | None = 4) -> str:
+    """Convert raw text/Markdown into Telegram-safe HTML.
+
+    When `max_lines` is an integer, caps output to compact card bullets (default 4).
+    When `max_lines` is None, preserves full multi-paragraph conversational formatting.
+    """
+    if max_lines is None:
+        raw_lines = [line.rstrip() for line in (text or "").splitlines()]
+        # Collapse leading/trailing blank lines while preserving internal paragraph breaks.
+        while raw_lines and not raw_lines[0].strip():
+            raw_lines.pop(0)
+        while raw_lines and not raw_lines[-1].strip():
+            raw_lines.pop()
+        if not raw_lines:
+            return "Ready."
+
+        cleaned_lines: list[str] = []
+        prev_blank = False
+        for line in raw_lines:
+            stripped = line.strip()
+            if not stripped:
+                if not prev_blank:
+                    cleaned_lines.append("")
+                prev_blank = True
+                continue
+            prev_blank = False
+            is_heading = bool(_MD_HEADING_RE.match(stripped))
+            if is_heading:
+                stripped = _MD_HEADING_RE.sub("", stripped)
+            is_bullet = bool(_MD_BULLET_RE.match(stripped) or stripped.startswith("• "))
+            if _MD_BULLET_RE.match(stripped):
+                stripped = _MD_BULLET_RE.sub("", stripped, count=1)
+            elif stripped.startswith("• "):
+                stripped = stripped[2:].strip()
+
+            escaped = html.escape(stripped, quote=False)
+            escaped = _MD_BOLD_RE.sub(r"<b>\1</b>", escaped)
+            escaped = _MD_ITALIC_RE.sub(r"<i>\1</i>", escaped)
+            escaped = _MD_CODE_RE.sub(r"<code>\1</code>", escaped)
+
+            if is_heading:
+                cleaned_lines.append(f"<b>{escaped}</b>")
+            elif is_bullet:
+                cleaned_lines.append(f"• {escaped}")
+            else:
+                cleaned_lines.append(escaped)
+
+        return "\n".join(cleaned_lines)
+
     raw_lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
     if not raw_lines:
         return "• Ready."
 
-    cleaned_lines: list[str] = []
+    cleaned_lines = []
     for line in raw_lines[: max(1, max_lines)]:
         stripped = _MD_HEADING_RE.sub("", line)
         is_bullet = bool(_MD_BULLET_RE.match(stripped) or stripped.startswith("• "))
@@ -50,8 +97,14 @@ def sanitize_html_body(text: str, *, max_lines: int = 4) -> str:
     return "\n".join(cleaned_lines)
 
 
-def format_luna_card(response: SeatResponse, body: str, footer_meta: str) -> str:
-    """Format a compact mobile-first HTML card (max 4-6 scannable lines)."""
+def format_luna_card(
+    response: SeatResponse,
+    body: str,
+    footer_meta: str,
+    *,
+    max_lines: int | None = 4,
+) -> str:
+    """Format a Telegram HTML card (compact when `max_lines` is set, full when None)."""
     if response.is_standby:
         standby_label = (
             response.badge.strip()
@@ -62,7 +115,7 @@ def format_luna_card(response: SeatResponse, body: str, footer_meta: str) -> str
     else:
         persona = response.persona_name.strip() if response.persona_name else "Luna"
         header = f"<b>🌙 {html.escape(persona, quote=False)}</b>"
-    safe_body = sanitize_html_body(body, max_lines=4)
+    safe_body = sanitize_html_body(body, max_lines=max_lines)
     safe_meta = html.escape(footer_meta.strip(), quote=False)
     footer = f"<code>{int(response.latency_ms)}ms | ${response.cost_usd:.4f} | {safe_meta}</code>"
     return f"{header}\n{safe_body}\n{footer}"

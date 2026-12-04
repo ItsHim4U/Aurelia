@@ -452,6 +452,7 @@ class Settings(BaseSettings):
     telegram_enabled: bool = False
     ist_timezone: str = "Asia/Kolkata"
     luna_max_history_turns: int = Field(default=8, ge=1)
+    luna_max_tokens: int = Field(default=4096, ge=256)
     twelvedata_api_key: str = ""
 
 

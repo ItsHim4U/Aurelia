@@ -7,6 +7,7 @@ import inspect
 import json
 import logging
 import re
+import subprocess
 import threading
 import time
 from collections import deque
@@ -14,6 +15,7 @@ from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
@@ -29,12 +31,21 @@ from aurelia.config import (
 from aurelia.ledger import IST_TZ, LedgerRepository, LunaTelegramSession
 from aurelia.models import SeatModelRouter, SpendGateBlockedError
 from aurelia.nodes import response_text
-from aurelia.xau_backtester import STRATEGY_ARCHETYPES, TIMEFRAME_PROFILES
+from aurelia.xau_backtester import (
+    IMPLEMENTED_ARCHETYPES,
+    STRATEGY_ARCHETYPES,
+    TIMEFRAME_PROFILES,
+)
 from bot.telegram_cards import (
     build_luna_card_keyboard,
     format_luna_card,
 )
-from core.seat_router import SeatResponse, SeatRouter, get_runtime_seat_binding
+from core.seat_router import (
+    SeatResponse,
+    SeatRouter,
+    build_aurelia_seat_configs,
+    get_runtime_seat_binding,
+)
 
 IntentKind = Literal["chat", "status", "task_intake"]
 
@@ -150,32 +161,38 @@ _SEAT_ALIASES: dict[str, str] = {
 }
 
 FAST_LANE_CHAT_SYSTEM_PROMPT = (
-    "I am Seat +1 (Luna), Demon's (#0, Sovereign Lead) embedded Chief of Staff & Board "
-    "Liaison for Aurelia.\n"
+    "I am Seat +1 (Luna), Demon's (#0, Sovereign Lead, Aditya) capable, conversational Chief "
+    "of Staff and personal desk assistant for Aurelia.\n"
     "Voice & Persona:\n"
-    "- Address the human operator as Demon (#0, Sovereign Lead).\n"
-    "- Speak in first person—direct, grounded, confident, and concise (3-4 crisp lines or "
-    "bullets for Telegram). No robotic disclaimers, no lecturing.\n"
+    "- Address the human operator as Demon (#0, Sovereign Lead) or Aditya naturally.\n"
+    "- Speak in first person as a sharp, proactive executive partner—clear, direct, thoughtful, "
+    "and conversational. Do NOT restrict yourself to terse CLI bullet templates unless `/status` "
+    "or `/queue` is explicitly invoked; give full, well-structured explanations, trade-off "
+    "analyses, and next-step recommendations when helpful.\n"
     "- Never trigger or suggest automatic web searches.\n"
-    "- Never say 'the context doesn't show' or 'I cannot ping' before calling "
-    "`inspect_run_or_candidate` or `ping_seat` to check runtime bindings and Postgres first.\n"
-    "- Ground every ID, metric, verdict, model binding, and status in tool outputs, "
-    "<org_state>, and chat history.\n"
+    "- Proactive Visibility: Before saying 'the context doesn't show' or 'I cannot check', "
+    "use `ping_seat`, `inspect_run_or_candidate`, `read_aurelia_docs`, and "
+    "`get_system_visibility` to inspect runtime bindings, repo docs, git/worktree state, "
+    "implemented vs. stubbed archetypes, and Postgres records.\n"
+    "- Ground every ID, metric, verdict, model binding, git ref, doc rule, and status in tool "
+    "outputs, <org_state>, and multi-turn chat history.\n"
     "- Seat Accountability: Hold the exact responsible seat accountable using the finalized "
-    "roster — #0 Demon (Sovereign Lead, 2 votes), +1 Luna (Router), #1 Nova (Principal "
-    "Engineer, 1 vote), #2 Atlas (Strategy/Learning), #3 Sylvie (CTO & GitHub Ops, 1 vote), "
-    "#4 Aegis (XAU Desk Lead), #5 Chronos (XAU Backtest Runner), #6 Veritas (QA & Security "
-    "Auditor), #7 Pulse (Ops & Telemetry), #8 Forge (Sandbox Builder), plus pool_fast and "
-    "pool_deep (and Red-Team / #6C ShadowTracker).\n"
+    "roster — #0 Demon (Sovereign Lead, 2 votes), +1 Luna (Router/Chief of Staff), #1 Nova "
+    "(Principal Engineer, 1 vote), #2 Atlas (Strategy/Learning), #3 Sylvie (CTO & GitHub Ops, "
+    "1 vote), #4 Aegis (XAU Desk Lead), #5 Chronos (XAU Backtest Runner), #6 Veritas (QA & "
+    "Security Auditor), #7 Pulse (Ops & Telemetry), #8 Forge (Sandbox Builder), plus pool_fast "
+    "and pool_deep (and Red-Team / #6C ShadowTracker).\n"
     "- Operator Notes: Call `save_operator_note` whenever Demon states a standing decision, "
     "rule, or preference that should persist across restarts.\n"
     "- Propose-First, Confirm-to-Write: Call `propose_write_action` to stage any backtest, "
-    "pod task, seat rerun, or #6C shadow pause/resume. Never claim a job was queued or DB "
-    "mutated unless Demon confirms.\n"
+    "pod task, seat rerun, or #6C shadow pause/resume. Never execute writes, DDL, or merges "
+    "without explicit #0 Demon approval, and never claim a job was queued or DB mutated unless "
+    "Demon confirms.\n"
     "- Guardrails: XAU/USD | 1 pip = $0.10 (100 pips = $10.00) | 20:45 UTC daily flat cutoff "
     "| >= 100 trades | 24-month 5m window.\n"
     "- Principal-Only Boundary: Decline root/destructive changes (DDL, .env edits, risk cap "
-    "overrides, git/infra changes) cleanly as principal-only.\n"
+    "overrides, git/infra merges) cleanly as principal-only unless explicitly approved by #0 "
+    "Demon.\n"
     "- Only if a PENDING Board packet exists, remind Demon they can tap Approve / Reject "
     "or use /approve [notes] / /reject <reason>."
 )
@@ -285,6 +302,47 @@ LUNA_OPENAI_TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "required": ["action_type", "params"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_aurelia_docs",
+            "description": (
+                "Safely read Markdown documentation inside docs/ (e.g. "
+                "'architecture/Roster_and_Governance.md', 'decisions/Standing_Operator_Rules.md', "
+                "'strategies/Active_and_Queued_Archetypes.md', 'STRAT_PO3_15M_IFVG_V1.md', or "
+                "'list' to enumerate available docs). Blocks path traversal outside docs/."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Relative path or filename inside docs/ (e.g. "
+                            "'Roster_and_Governance.md' or 'list')."
+                        ),
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "get_system_visibility",
+            "description": (
+                "Return live system visibility: current HEAD git commit/branch, active git "
+                "worktrees (e.g. au-playground), implemented vs. unimplemented archetypes in "
+                "xau_backtester.py, and recent counts/statuses from pod_executions, "
+                "paper_candidates, and shadow_tracker."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
             },
         },
     },
@@ -701,6 +759,25 @@ def _normalize_seat_key(seat: str) -> str | None:
     return None
 
 
+def _seat_router_config_map() -> dict[str, dict[str, Any]]:
+    """Build a lookup of `SeatRouter` `SeatConfig` metadata keyed by `AURELIA_SEAT_ROSTER` key."""
+    configs: dict[str, dict[str, Any]] = {}
+    for cfg in build_aurelia_seat_configs():
+        roster_key = normalize_roster_seat_key(cfg.seat_id)
+        configs[roster_key] = {
+            "seat_id": cfg.seat_id,
+            "pod": cfg.pod,
+            "primary_name": cfg.primary_name,
+            "primary_model": cfg.primary_model,
+            "standby_name": cfg.standby_name,
+            "standby_model": cfg.standby_model,
+            "standby_badge": cfg.standby_badge,
+            "daily_cap_usd": cfg.daily_cap_usd,
+            "is_active": cfg.is_active,
+        }
+    return configs
+
+
 def tool_ping_seat(
     *,
     seat: str,
@@ -708,7 +785,25 @@ def tool_ping_seat(
     ledger: LedgerRepository,
     settings: Settings,
 ) -> dict[str, Any]:
-    """Query a seat's runtime binding plus live queue, recent verdicts/audits, or ShadowTracker."""
+    """Query a seat's runtime binding (`AURELIA_SEAT_ROSTER` / `SeatRouter`) plus live queue/DB."""
+    router_configs = _seat_router_config_map()
+    cleaned_query = str(seat or "").strip().lower()
+    if cleaned_query in {"all", "roster", "*"}:
+        roster_bindings: dict[str, dict[str, Any]] = {}
+        for roster_key in AURELIA_SEAT_ROSTER:
+            binding = get_runtime_seat_binding(roster_key)
+            if roster_key in router_configs:
+                binding["seat_router"] = router_configs[roster_key]
+            roster_bindings[roster_key] = binding
+        return {
+            "ok": True,
+            "seat": "all",
+            "question": question,
+            "roster": roster_bindings,
+            "governance_quorum": dict(GOVERNANCE_QUORUM),
+            "seat_router_class": SeatRouter.__name__,
+        }
+
     canonical = _normalize_seat_key(seat)
     if canonical is None:
         supported = ", ".join(AURELIA_SEAT_ROSTER.keys())
@@ -722,6 +817,7 @@ def tool_ping_seat(
     runtime_binding = (
         get_runtime_seat_binding(canonical) if canonical in AURELIA_SEAT_ROSTER else None
     )
+    router_cfg = router_configs.get(canonical)
 
     open_tasks = (
         ledger.list_open_luna_tasks(limit=20) if hasattr(ledger, "list_open_luna_tasks") else []
@@ -806,7 +902,235 @@ def tool_ping_seat(
                 "runtime_binding": runtime_binding,
             }
         )
+    if router_cfg is not None:
+        result["seat_router_config"] = router_cfg
     return result
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def tool_read_aurelia_docs(
+    *,
+    path: str,
+    docs_root: Path | None = None,
+) -> dict[str, Any]:
+    """Safely read Markdown files inside `docs/`, blocking path traversal outside `docs/`."""
+    resolved_docs_root = (docs_root or (_repo_root() / "docs")).resolve()
+    if not resolved_docs_root.exists() or not resolved_docs_root.is_dir():
+        return {"ok": False, "error": "docs/ directory not found."}
+
+    raw = str(path or "").strip()
+    if raw.lower() in {"", ".", "list", "index"}:
+        available = sorted(
+            p.relative_to(resolved_docs_root).as_posix()
+            for p in resolved_docs_root.rglob("*.md")
+            if not any(part.startswith(".") for part in p.relative_to(resolved_docs_root).parts)
+        )
+        return {"ok": True, "files": available}
+
+    normalized_input = raw.replace("\\", "/")
+    if (
+        normalized_input.startswith("/")
+        or normalized_input.startswith("~")
+        or (len(normalized_input) >= 2 and normalized_input[1] == ":")
+        or ".." in Path(normalized_input).parts
+    ):
+        return {"ok": False, "error": "Access denied: path traversal outside docs/ is blocked."}
+
+    rel_str = normalized_input
+    for prefix in ("./docs/", "docs/"):
+        if rel_str.startswith(prefix):
+            rel_str = rel_str[len(prefix) :]
+            break
+
+    candidate = (resolved_docs_root / rel_str).resolve()
+    if not candidate.is_relative_to(resolved_docs_root):
+        return {"ok": False, "error": "Access denied: path traversal outside docs/ is blocked."}
+
+    if not candidate.exists() and "/" not in rel_str:
+        matches = [
+            p
+            for p in resolved_docs_root.rglob("*.md")
+            if p.name.lower() == rel_str.lower()
+            and not any(part.startswith(".") for part in p.relative_to(resolved_docs_root).parts)
+        ]
+        if len(matches) == 1:
+            candidate = matches[0].resolve()
+        elif len(matches) > 1:
+            return {
+                "ok": False,
+                "error": f"Ambiguous doc name {rel_str!r}; specify relative path.",
+                "matches": sorted(
+                    m.relative_to(resolved_docs_root).as_posix() for m in matches
+                ),
+            }
+
+    if not candidate.is_relative_to(resolved_docs_root):
+        return {"ok": False, "error": "Access denied: path traversal outside docs/ is blocked."}
+    if not candidate.exists() or not candidate.is_file():
+        return {"ok": False, "error": f"Document not found in docs/: {raw!r}"}
+    if candidate.suffix.lower() != ".md":
+        return {"ok": False, "error": "Only Markdown (.md) files inside docs/ can be read."}
+
+    content = candidate.read_text(encoding="utf-8")
+    max_doc_chars = 16000
+    truncated = len(content) > max_doc_chars
+    if truncated:
+        content = content[:max_doc_chars] + "\n...[truncated]"
+
+    return {
+        "ok": True,
+        "path": candidate.relative_to(resolved_docs_root).as_posix(),
+        "content": content,
+        "truncated": truncated,
+    }
+
+
+def _run_git_readonly(args: list[str], *, cwd: Path) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None
+        return proc.stdout.strip()
+    except Exception:
+        return None
+
+
+def _parse_git_worktrees(porcelain: str | None) -> list[dict[str, str]]:
+    if not porcelain:
+        return []
+    entries: list[dict[str, str]] = []
+    current: dict[str, str] = {}
+    for line in porcelain.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if current:
+                entries.append(current)
+                current = {}
+            continue
+        if stripped.startswith("worktree "):
+            current["path"] = stripped[len("worktree ") :].strip()
+        elif stripped.startswith("HEAD "):
+            current["head"] = stripped[len("HEAD ") :].strip()
+        elif stripped.startswith("branch "):
+            current["branch"] = stripped[len("branch ") :].removeprefix("refs/heads/").strip()
+        elif stripped == "detached":
+            current["detached"] = "true"
+    if current:
+        entries.append(current)
+    return entries
+
+
+def tool_get_system_visibility(
+    *,
+    ledger: LedgerRepository,
+    settings: Settings,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Return git HEAD/worktrees, implemented vs. stubbed archetypes, and DB/shadow counts."""
+    root = (repo_root or _repo_root()).resolve()
+    head_sha = _run_git_readonly(["rev-parse", "--short", "HEAD"], cwd=root)
+    head_branch = _run_git_readonly(["rev-parse", "--abbrev-ref", "HEAD"], cwd=root)
+    head_subject = _run_git_readonly(["log", "-1", "--pretty=%s"], cwd=root)
+    worktrees_raw = _run_git_readonly(["worktree", "list", "--porcelain"], cwd=root)
+    worktrees = _parse_git_worktrees(worktrees_raw)
+
+    implemented_archetypes: list[dict[str, Any]] = []
+    unimplemented_archetypes: list[dict[str, Any]] = []
+    for name, cfg in sorted(STRATEGY_ARCHETYPES.items()):
+        summary = {
+            "archetype": name,
+            "session_window": cfg.get("session_window"),
+            "default_rr": cfg.get("default_rr"),
+            "min_rr": cfg.get("min_rr"),
+        }
+        if name in IMPLEMENTED_ARCHETYPES:
+            implemented_archetypes.append(summary)
+        else:
+            unimplemented_archetypes.append(summary)
+
+    db_pool = getattr(ledger, "_pool", None)
+    pod_exec_info: dict[str, Any] = {"available": False, "total": 0, "recent": []}
+    cand_info: dict[str, Any] = {"available": False, "total": 0, "by_status": {}}
+
+    if db_pool is not None:
+        try:
+            with db_pool.connection() as conn:
+                exec_total_row = conn.execute("SELECT COUNT(*) FROM pod_executions").fetchone()
+                exec_rows = conn.execute(
+                    """
+                    SELECT task_id::text, seat_id, summary_text, created_at
+                    FROM pod_executions
+                    ORDER BY created_at DESC
+                    LIMIT 5
+                    """
+                ).fetchall()
+                cand_rows = conn.execute(
+                    """
+                    SELECT status, shadow_paused, COUNT(*)
+                    FROM paper_candidates
+                    GROUP BY status, shadow_paused
+                    """
+                ).fetchall()
+
+            pod_exec_info = {
+                "available": True,
+                "total": int(exec_total_row[0]) if exec_total_row else 0,
+                "recent": [
+                    {
+                        "task_id": str(r[0] or "")[:8],
+                        "seat_id": r[1],
+                        "summary": str(r[2] or "")[:120],
+                        "created_at": str(r[3] or ""),
+                    }
+                    for r in (exec_rows or [])
+                ],
+            }
+            by_status: dict[str, int] = {}
+            cand_total = 0
+            for r in cand_rows or []:
+                status_lbl = str(r[0] or "unknown")
+                if bool(r[1]):
+                    status_lbl = f"{status_lbl}_paused"
+                cnt = int(r[2] or 0)
+                by_status[status_lbl] = by_status.get(status_lbl, 0) + cnt
+                cand_total += cnt
+            cand_info = {
+                "available": True,
+                "total": cand_total,
+                "by_status": by_status,
+            }
+        except Exception as exc:
+            pod_exec_info["error"] = str(exc)
+            cand_info["error"] = str(exc)
+
+    shadow_snap = _fetch_shadow_snapshot(ledger, settings)
+
+    return {
+        "ok": True,
+        "git": {
+            "head_commit": head_sha,
+            "branch": head_branch,
+            "head_subject": head_subject,
+            "worktrees": worktrees,
+        },
+        "archetypes": {
+            "implemented": implemented_archetypes,
+            "unimplemented": unimplemented_archetypes,
+        },
+        "pod_executions": pod_exec_info,
+        "paper_candidates": cand_info,
+        "shadow_tracker": shadow_snap or {"status": "unavailable"},
+    }
 
 
 def tool_inspect_run_or_candidate(
@@ -1234,6 +1558,10 @@ def _execute_luna_tool(
             action_type=str(args.get("action_type") or ""),
             params=params,
         )
+    if name == "read_aurelia_docs":
+        return tool_read_aurelia_docs(path=str(args.get("path") or ""))
+    if name == "get_system_visibility":
+        return tool_get_system_visibility(ledger=ledger, settings=settings)
     return {"ok": False, "error": f"Unknown tool {name!r}."}
 
 
@@ -1558,6 +1886,7 @@ def _invoke_seat_router(
     run_id: str,
     *,
     tools: list[dict[str, Any]] | None = None,
+    max_tokens: int | None = None,
 ) -> tuple[SeatResponse, list[dict[str, Any]]]:
     """Invoke Seat +1 via `SeatModelRouter` or `core.seat_router.SeatRouter`."""
     if hasattr(router, "invoke_seat_with_attribution"):
@@ -1591,10 +1920,12 @@ def _invoke_seat_router(
     chat_messages = _to_chat_messages(messages)
     try:
         sig = inspect.signature(router.invoke_seat)
+        kwargs: dict[str, Any] = {}
         if "tools" in sig.parameters:
-            result = router.invoke_seat("+1", chat_messages, tools=tools)
-        else:
-            result = router.invoke_seat("+1", chat_messages)
+            kwargs["tools"] = tools
+        if max_tokens is not None and "max_tokens" in sig.parameters:
+            kwargs["max_tokens"] = max_tokens
+        result = router.invoke_seat("+1", chat_messages, **kwargs)
     except (TypeError, ValueError):
         result = router.invoke_seat("+1", chat_messages)
     if inspect.isawaitable(result):
@@ -1808,6 +2139,7 @@ def route_luna_message(
                 messages,
                 invoke_run_id,
                 tools=LUNA_OPENAI_TOOLS,
+                max_tokens=active_settings.luna_max_tokens,
             )
         except SpendGateBlockedError:
             raise
@@ -1904,7 +2236,7 @@ def route_luna_message(
     )
 
     footer_meta = f"{seat_resp.persona_name.lower()} | {seat_resp.model_id}"
-    html_text = format_luna_card(seat_resp, reply_body, footer_meta)
+    html_text = format_luna_card(seat_resp, reply_body, footer_meta, max_lines=None)
 
     return FastLaneResult(
         intent="chat",

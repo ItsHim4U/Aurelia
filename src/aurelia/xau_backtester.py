@@ -125,6 +125,15 @@ STRATEGY_ARCHETYPES: dict[str, dict[str, Any]] = {
     },
 }
 
+IMPLEMENTED_ARCHETYPES: frozenset[str] = frozenset(
+    {
+        "ny_po3_ifvg",
+        "three_candle_breakout",
+        "volume_profile_va",
+        "sma_18_2candle_breakout",
+    }
+)
+
 TIMEFRAME_PROFILES: dict[str, dict[str, float]] = {
     "1m": {"volatility_scale": math.sqrt(1.0 / 15.0), "bar_scale": 15.0, "signal_scale": 0.25},
     "5m": {"volatility_scale": math.sqrt(5.0 / 15.0), "bar_scale": 3.0, "signal_scale": 0.5},
