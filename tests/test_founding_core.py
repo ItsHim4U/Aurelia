@@ -562,7 +562,7 @@ def test_goat_m1_dual_protocol_routing_and_zdr_header() -> None:
     for seat_key, expected_model in (
         ("+1", "gpt-6-luna"),
         ("1", "qwen4-max"),
-        ("2", "glm-5.3"),
+        ("2", "deepseek/deepseek-v4-pro"),
         ("3", "gpt-5.6-sol"),
         ("4", "deepseek-v4-pro"),
         ("5", "gemini-3.8-flash"),

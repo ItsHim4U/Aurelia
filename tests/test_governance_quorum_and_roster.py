@@ -36,7 +36,7 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
         "#0": "human",
         "+1": "gpt-6-luna",
         "#1": "qwen4-max",
-        "#2": "glm-5.3",
+        "#2": "deepseek/deepseek-v4-pro",
         "#3": "gpt-5.6-sol",
         "#4": "deepseek-v4-pro",
         "#5": "gemini-3.8-flash",
@@ -68,7 +68,8 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
     for roster in (LOCKED_ROSTER, GOAT_M1_ROSTER):
         assert roster["+1"].model_name == "gpt-6-luna"
         assert roster["1"].model_name == "qwen4-max"
-        assert roster["2"].model_name == "glm-5.3"
+        assert roster["2"].model_name == "deepseek/deepseek-v4-pro"
+        assert roster["2"].fallback_model_name == "zai-org/GLM-5.3"
         assert roster["2"].role_name == "XAU Strategy Architect"
         assert roster["3"].model_name == "gpt-5.6-sol"
         assert roster["4"].model_name == "deepseek-v4-pro"
@@ -299,8 +300,8 @@ def test_ping_seat_returns_runtime_bindings_with_empty_db_history() -> None:
     cases = [
         ("#0", "Demon", "Sovereign Lead / Final Decision Authority", "human", 2),
         ("Demon", "Demon", "Sovereign Lead / Final Decision Authority", "human", 2),
-        ("#2", "Alpha", "XAU Strategy Architect", "glm-5.3", 0),
-        ("Alpha", "Alpha", "XAU Strategy Architect", "glm-5.3", 0),
+        ("#2", "Alpha", "XAU Strategy Architect", "deepseek/deepseek-v4-pro", 0),
+        ("Alpha", "Alpha", "XAU Strategy Architect", "deepseek/deepseek-v4-pro", 0),
         ("#3", "Sylvie", "CTO & GitHub Ops", "gpt-5.6-sol", 1),
         ("Sylvie", "Sylvie", "CTO & GitHub Ops", "gpt-5.6-sol", 1),
         ("#4", "Aegis", "XAU Desk Lead", "deepseek-v4-pro", 0),

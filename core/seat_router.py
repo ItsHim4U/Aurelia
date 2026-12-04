@@ -27,7 +27,7 @@ DEFAULT_GOAT_BASE_URL = "https://api.commandcode.ai/provider/v1"
 DEFAULT_CACHE_TTL_SECONDS = 60.0
 DEFAULT_PRIMARY_TIMEOUT_SECONDS = 1.2
 DEFAULT_STANDBY_TIMEOUT_SECONDS = 1.2
-DEFAULT_MAX_TOKENS = 256
+DEFAULT_MAX_TOKENS = 4096
 DEFAULT_LUNA_MAX_TOKENS = 4096
 
 # Approximate per-1M token rates for fast-lane cost estimation when provider omits cost.
@@ -50,6 +50,8 @@ _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
     "z-ai/glm-5.3-flash": (0.15, 0.50),
     "glm-5.3-flash": (0.15, 0.50),
     "glm-5.3": (1.40, 4.40),
+    "zai-org/GLM-5.3": (1.40, 4.40),
+    "zai-org/glm-5.3": (1.40, 4.40),
 }
 
 
@@ -64,12 +66,34 @@ def estimate_prompt_tokens(messages: Sequence[Mapping[str, Any]]) -> int:
 _FAST_MODEL_TOKENS = ("flash", "mini", "lite", "luna")
 
 
+def _resolve_standby_metadata(
+    entry: Mapping[str, Any],
+    *,
+    default_escalation_name: str,
+) -> tuple[str | None, str | None, str | None]:
+    standby_model = entry.get("standby_model") or entry.get("escalation")
+    if not standby_model:
+        return None, None, None
+    has_dedicated = bool(entry.get("standby_model"))
+    fallback_name = "Standby" if has_dedicated else default_escalation_name
+    standby_name = str(entry.get("standby_name") or fallback_name)
+    standby_badge = (
+        f"[Standby: {standby_model}]"
+        if has_dedicated
+        else f"[Escalation: {standby_model}]"
+    )
+    return standby_name, str(standby_model), standby_badge
+
+
 def build_aurelia_seat_configs() -> list[SeatConfig]:
     """Build `SeatConfig` entries from the finalized `AURELIA_SEAT_ROSTER`."""
     configs: list[SeatConfig] = []
     for raw_key, entry in AURELIA_SEAT_ROSTER.items():
         seat_id = raw_key.lstrip("#") if raw_key.startswith("#") else raw_key
-        escalation = entry.get("escalation")
+        standby_name, standby_model, standby_badge = _resolve_standby_metadata(
+            entry,
+            default_escalation_name=str(entry.get("name") or raw_key),
+        )
         configs.append(
             SeatConfig(
                 seat_id=seat_id,
@@ -77,9 +101,9 @@ def build_aurelia_seat_configs() -> list[SeatConfig]:
                 pod="governance" if raw_key in {"#0", "#1", "#3"} else "operations",
                 primary_name=str(entry.get("name") or raw_key),
                 primary_model=str(entry["model"]),
-                standby_name=str(entry.get("name") or raw_key) if escalation else None,
-                standby_model=str(escalation) if escalation else None,
-                standby_badge=f"[Escalation: {escalation}]" if escalation else None,
+                standby_name=standby_name,
+                standby_model=standby_model,
+                standby_badge=standby_badge,
                 daily_cap_usd=0.50 if raw_key == "#1" else 0.25,
                 is_active=True,
             )
@@ -90,6 +114,17 @@ def build_aurelia_seat_configs() -> list[SeatConfig]:
 def _strip_python_prefix(model_id: str) -> str:
     """Strip leading `python+` prefix from hybrid seat model IDs before LLM invocation."""
     return model_id.removeprefix("python+")
+
+
+def _is_reasoning_model(model_id: str) -> bool:
+    """Return True for reasoning models that emit `reasoning_content` tokens."""
+    lowered = (model_id or "").strip().lower()
+    if not lowered or "flash" in lowered:
+        return False
+    return any(
+        token in lowered
+        for token in ("deepseek-v4-pro", "glm-5.3", "qwen3.8-max", "qwen-3.8-max")
+    )
 
 
 def _build_request_timeout(model_id: str) -> httpx.Timeout:
@@ -206,9 +241,10 @@ def sync_seats_registry(db_pool: Any) -> int:
     with db_pool.connection() as conn:
         for roster_key, entry in AURELIA_SEAT_ROSTER.items():
             db_seat_id = roster_key.lstrip("#")
-            escalation = entry.get("escalation")
-            standby_name = "Escalation" if escalation else None
-            standby_badge = f"[Escalation: {escalation}]" if escalation else None
+            standby_name, standby_model, standby_badge = _resolve_standby_metadata(
+                entry,
+                default_escalation_name="Escalation",
+            )
             conn.execute(
                 upsert_sql,
                 (
@@ -218,7 +254,7 @@ def sync_seats_registry(db_pool: Any) -> int:
                     str(entry.get("name", roster_key)),
                     str(entry["model"]),
                     standby_name,
-                    escalation,
+                    standby_model,
                     standby_badge,
                     float(_SEAT_DAILY_CAPS.get(roster_key, 0.25)),
                 ),
@@ -398,6 +434,7 @@ class SeatRouter:
         timeout_seconds: float | None = None,
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
+        reasoning_effort: str | None = None,
     ) -> tuple[str, float, list[dict[str, Any]] | None]:
         del timeout_seconds  # Per-model httpx.Timeout is used below.
         client = self._get_client()
@@ -408,20 +445,25 @@ class SeatRouter:
             headers["x-cmd-zdr"] = "1"
 
         effective_max_tokens = DEFAULT_MAX_TOKENS if max_tokens is None else int(max_tokens)
+        if "luna" in model_id.lower() and max_tokens is None:
+            effective_max_tokens = int(
+                getattr(self.settings, "luna_max_tokens", DEFAULT_LUNA_MAX_TOKENS)
+                if self.settings is not None
+                else DEFAULT_LUNA_MAX_TOKENS
+            )
+
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
             "max_tokens": effective_max_tokens,
             "temperature": 0.2,
         }
-        if "luna" in model_id.lower():
+        if reasoning_effort is not None:
+            payload["reasoning_effort"] = reasoning_effort
+        elif "luna" in model_id.lower():
             payload["reasoning_effort"] = "medium"
-            luna_default = int(
-                getattr(self.settings, "luna_max_tokens", DEFAULT_LUNA_MAX_TOKENS)
-                if self.settings is not None
-                else DEFAULT_LUNA_MAX_TOKENS
-            )
-            payload["max_tokens"] = luna_default if max_tokens is None else int(max_tokens)
+        elif _is_reasoning_model(model_id):
+            payload["reasoning_effort"] = "low"
         if tools:
             payload["tools"] = tools
             payload["tool_choice"] = "auto"
@@ -435,11 +477,16 @@ class SeatRouter:
         data = response.json()
         choices = data.get("choices") or []
         content = ""
+        reasoning_content = ""
+        finish_reason: str | None = None
         tool_calls: list[dict[str, Any]] | None = None
         if choices and isinstance(choices[0], Mapping):
+            raw_finish = choices[0].get("finish_reason")
+            finish_reason = str(raw_finish) if raw_finish is not None else None
             msg = choices[0].get("message") or {}
             if isinstance(msg, Mapping):
                 content = str(msg.get("content") or "").strip()
+                reasoning_content = str(msg.get("reasoning_content") or "").strip()
                 raw_tool_calls = msg.get("tool_calls")
                 if isinstance(raw_tool_calls, list) and raw_tool_calls:
                     tool_calls = [dict(tc) for tc in raw_tool_calls if isinstance(tc, Mapping)]
@@ -459,6 +506,17 @@ class SeatRouter:
         else:
             cost_usd = 0.0
 
+        if not content and not tool_calls and (reasoning_content or finish_reason == "length"):
+            logger.warning(
+                "Empty content returned by model %s (finish_reason=%r, max_tokens=%d, "
+                "reasoning_chars=%d, usage=%s)",
+                model_id,
+                finish_reason,
+                effective_max_tokens,
+                len(reasoning_content),
+                dict(usage) if isinstance(usage, Mapping) else {},
+            )
+
         return content, cost_usd, tool_calls
 
     async def invoke_seat(
@@ -470,6 +528,7 @@ class SeatRouter:
         max_tokens: int | None = None,
         tools: list[dict[str, Any]] | None = None,
         estimated_tokens: int | None = None,
+        reasoning_effort: str | None = None,
     ) -> SeatResponse:
         """Invoke a seat with identity enforcement, context-overflow escalation, and failover."""
         seat = await self.get_seat_config(seat_id)
@@ -516,6 +575,7 @@ class SeatRouter:
                 timeout_seconds=self._standby_timeout_seconds,
                 max_tokens=max_tokens,
                 tools=tools,
+                reasoning_effort=reasoning_effort,
             )
             latency_ms = max(1, int((time.perf_counter() - start) * 1000))
             return SeatResponse(
@@ -543,6 +603,7 @@ class SeatRouter:
                     timeout_seconds=self._primary_timeout_seconds,
                     max_tokens=max_tokens,
                     tools=tools,
+                    reasoning_effort=reasoning_effort,
                 )
                 latency_ms = max(1, int((time.perf_counter() - start) * 1000))
                 return SeatResponse(
@@ -616,6 +677,7 @@ class SeatRouter:
             timeout_seconds=self._standby_timeout_seconds,
             max_tokens=max_tokens,
             tools=tools,
+            reasoning_effort=reasoning_effort,
         )
         latency_ms = max(1, int((time.perf_counter() - standby_start) * 1000))
         return SeatResponse(

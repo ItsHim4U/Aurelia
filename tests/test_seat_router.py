@@ -331,3 +331,112 @@ def test_seat_router_uses_45s_read_timeout_for_reasoning_and_12s_for_fast(
         }
 
     _run_coro(_run())
+
+
+def test_call_chat_completions_reasoning_models_budget_effort_and_empty_diag(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    from core.seat_router import DEFAULT_MAX_TOKENS, build_aurelia_seat_configs
+
+    assert DEFAULT_MAX_TOKENS >= 4096
+
+    seat2_cfg = next(cfg for cfg in build_aurelia_seat_configs() if cfg.seat_id == "2")
+    assert seat2_cfg.primary_model == "deepseek/deepseek-v4-pro"
+    assert seat2_cfg.standby_model == "zai-org/GLM-5.3"
+
+    async def _run() -> None:
+        captured_payloads: list[dict[str, Any]] = []
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            body = json.loads(request.content.decode("utf-8"))
+            captured_payloads.append(body)
+            if body["model"] == "zai-org/GLM-5.3" and body.get("max_tokens") == 128:
+                return httpx.Response(
+                    200,
+                    json={
+                        "choices": [
+                            {
+                                "finish_reason": "length",
+                                "message": {
+                                    "content": "",
+                                    "reasoning_content": "Internal chain-of-thought...",
+                                },
+                            }
+                        ],
+                        "usage": {
+                            "prompt_tokens": 220,
+                            "completion_tokens": 128,
+                            "total_tokens": 348,
+                        },
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": '{"archetype": "vwap_reclaim"}'},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 120, "completion_tokens": 45},
+                },
+            )
+
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            router = SeatRouter(
+                http_client=client,
+                seat_loader=build_aurelia_seat_configs,
+                spend_loader=lambda _sid: 0.0,
+                api_base_url="https://mock.goat.local/v1",
+                api_key="test-key",
+            )
+
+            # 1. Default reasoning models get max_tokens >= 4096 and reasoning_effort="low"
+            for model_id in (
+                "deepseek/deepseek-v4-pro",
+                "zai-org/GLM-5.3",
+                "Qwen/Qwen3.8-Max-Prime",
+            ):
+                await router._call_chat_completions(
+                    model_id=model_id,
+                    messages=[{"role": "user", "content": "Propose XAU strategy JSON."}],
+                )
+
+            # 2. Explicit per-call overrides for max_tokens and reasoning_effort are honored
+            await router._call_chat_completions(
+                model_id="deepseek/deepseek-v4-pro",
+                messages=[{"role": "user", "content": "Override check"}],
+                max_tokens=2048,
+                reasoning_effort="medium",
+            )
+
+            # 3. Non-reasoning / flash models omit reasoning_effort while still defaulting >= 4096
+            await router._call_chat_completions(
+                model_id="z-ai/glm-5.3-flash",
+                messages=[{"role": "user", "content": "Flash check"}],
+            )
+
+            # 4. Empty content with reasoning_content / finish_reason="length" logs diagnostics
+            with caplog.at_level("WARNING"):
+                text, _, _ = await router._call_chat_completions(
+                    model_id="zai-org/GLM-5.3",
+                    messages=[{"role": "user", "content": "Starved call"}],
+                    max_tokens=128,
+                )
+            assert text == ""
+
+        for idx in range(3):
+            assert captured_payloads[idx]["max_tokens"] >= 4096
+            assert captured_payloads[idx]["reasoning_effort"] == "low"
+
+        assert captured_payloads[3]["max_tokens"] == 2048
+        assert captured_payloads[3]["reasoning_effort"] == "medium"
+
+        assert captured_payloads[4]["max_tokens"] >= 4096
+        assert "reasoning_effort" not in captured_payloads[4]
+
+        assert "finish_reason='length'" in caplog.text
+        assert "completion_tokens" in caplog.text
+
+    _run_coro(_run())

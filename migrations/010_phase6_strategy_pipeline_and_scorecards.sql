@@ -58,7 +58,7 @@ VALUES
     ('#8', 'Forge', 0, 0, 0, 0, 0, FALSE)
 ON CONFLICT (seat_id) DO NOTHING;
 
--- 3. Repurpose Seat #2 -> #2 Alpha (XAU Strategy Architect, glm-5.3) in seats_registry
+-- 3. Repurpose Seat #2 -> #2 Alpha (XAU Strategy Architect, deepseek/deepseek-v4-pro) in seats_registry
 INSERT INTO seats_registry (
     seat_id,
     role,
@@ -77,10 +77,10 @@ VALUES (
     'XAU Strategy Architect',
     'quant',
     'Alpha',
-    'glm-5.3',
-    'Escalation',
-    'claude-sonnet-5.5',
-    '[Escalation: claude-sonnet-5.5]',
+    'deepseek/deepseek-v4-pro',
+    'Standby',
+    'zai-org/GLM-5.3',
+    '[Standby: zai-org/GLM-5.3]',
     0.4000,
     TRUE,
     NOW()

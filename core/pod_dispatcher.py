@@ -704,7 +704,7 @@ async def trigger_alpha_ideation_if_slot_open(
             {"role": "system", "content": ALPHA_SYSTEM_PROMPT},
             {"role": "user", "content": user_prompt},
         ],
-        max_tokens=900,
+        max_tokens=4096,
     )
 
     try:
