@@ -23,3 +23,9 @@ build/
 output.txt
 .DS_Store
 Thumbs.db
+
+# Obsidian vault local state (keep .obsidian/app.json and docs/**/*.md tracked)
+.obsidian/workspace.json
+.obsidian/workspace-mobile.json
+!.obsidian/app.json
+!docs/**/*.md
