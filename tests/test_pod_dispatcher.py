@@ -231,6 +231,13 @@ class _FakeConn:
                 self.db.luna_tasks[task_id]["result_summary"] = summary_text
             return _FakeResult()
 
+        if "SELECT task_id::text FROM luna_tasks WHERE metadata->>'proposal_id'" in normalized:
+            pid = str(params[0])
+            for t in self.db.luna_tasks.values():
+                if (t.get("metadata") or {}).get("proposal_id") == pid:
+                    return _FakeResult(one=(t["task_id"],))
+            return _FakeResult(one=None)
+
         if "INSERT INTO luna_tasks" in normalized:
             tid = str(params[0])
             raw_meta = params[2].obj if hasattr(params[2], "obj") else params[2]
@@ -302,6 +309,62 @@ class _FakeConn:
                 if p.get("spec_hash") == sh:
                     return _FakeResult(one=(p["proposal_id"], p["status"]))
             return _FakeResult(one=None)
+
+        if "FROM strategy_proposals WHERE proposal_id::text = %s" in normalized:
+            pid = str(params[0])
+            for p in self.db.strategy_proposals:
+                if p.get("proposal_id") == pid:
+                    return _FakeResult(
+                        one=(
+                            p["proposal_id"],
+                            p["spec_hash"],
+                            p["archetype"],
+                            p["timeframe"],
+                            p["session_start_utc"],
+                            p["session_end_utc"],
+                            p.get("spec_json", {}),
+                            p["status"],
+                            p.get("proposed_by", "#2"),
+                        )
+                    )
+            return _FakeResult(one=None)
+
+        if "FROM strategy_proposals WHERE status = 'PROPOSED'" in normalized:
+            rows = [
+                (
+                    p["proposal_id"],
+                    p["spec_hash"],
+                    p["archetype"],
+                    p["timeframe"],
+                    p["session_start_utc"],
+                    p["session_end_utc"],
+                    p.get("spec_json", {}),
+                    p["status"],
+                    p.get("proposed_by", "#2"),
+                )
+                for p in self.db.strategy_proposals
+                if p.get("status") == "PROPOSED"
+            ]
+            return _FakeResult(all_rows=rows)
+
+        if "UPDATE strategy_proposals SET status = 'DROPPED'" in normalized:
+            reason, updated_at, pid = params[0], params[1], str(params[2])
+            for p in self.db.strategy_proposals:
+                if p.get("proposal_id") == pid:
+                    p["status"] = "DROPPED"
+                    p["failure_reason"] = reason
+                    p["approved_by"] = "#4"
+                    p["updated_at"] = updated_at
+            return _FakeResult()
+
+        if "UPDATE strategy_proposals SET status = 'ROUTED'" in normalized:
+            updated_at, pid = params[0], str(params[1])
+            for p in self.db.strategy_proposals:
+                if p.get("proposal_id") == pid:
+                    p["status"] = "ROUTED"
+                    p["approved_by"] = "#4"
+                    p["updated_at"] = updated_at
+            return _FakeResult()
 
         if "INSERT INTO strategy_proposals" in normalized:
             raw_spec = params[6].obj if hasattr(params[6], "obj") else params[6]
@@ -1541,7 +1604,14 @@ async def test_alpha_ideation_cooldown_cap_dedup_and_ny_po3_ban() -> None:
         )
         res1 = await trigger_alpha_ideation_if_slot_open(db, router, now_utc=now)
         assert res1["triggered"] is True
-        assert res1["status"] == "PROPOSED"
+        assert res1["status"] == "ROUTED"
+        assert res1["routed"] is True
+        assert res1["routing_status"] == "ROUTED_TRACK_B"
+        assert res1["track"] == "B"
+        assert res1["target_executor"] == "#8 Forge (au-playground)"
+        assert res1["task_id"] in db.luna_tasks
+        assert db.luna_tasks[res1["task_id"]]["target_seat"] == "#4"
+        assert db.luna_tasks[res1["task_id"]]["status"] == "approved"
         assert res1["archetype"] == "vwap_reclaim_breakout"
         assert len(llm_calls) == 1
         user_msg = llm_calls[0]["messages"][1]["content"]
@@ -1860,3 +1930,121 @@ def test_daemon_tick_wires_shadow_health_and_alpha_ideation() -> None:
     assert len(alpha_calls) == 1
     assert tick_out["shadow_health"] == [{"action": "HOLD"}]
     assert tick_out["alpha_ideation"] == {"triggered": False}
+
+
+def test_sweep_proposed_strategy_proposals_and_daemon_hook() -> None:
+    from aurelia.ledger import InMemoryLedgerRepository
+    from aurelia.models import SeatModelRouter
+    from aurelia.scheduler import ISTGovernanceScheduler
+    from aurelia.telegram_bridge import TelegramBridge
+    from core.pod_dispatcher import sweep_proposed_strategy_proposals
+    from scripts.run_ist_daemon import run_daemon_tick
+
+    db = _FakeDbPool()
+    now = datetime.now(UTC)
+    db.strategy_proposals.extend(
+        [
+            {
+                "proposal_id": "prop-track-a",
+                "spec_hash": "hash-track-a",
+                "archetype": "volume_profile_va",
+                "timeframe": "15m",
+                "session_start_utc": "07:00",
+                "session_end_utc": "18:00",
+                "spec_json": {
+                    "archetype": "volume_profile_va",
+                    "timeframe": "15m",
+                    "rr_ratio": 2.0,
+                    "min_trades": 120,
+                    "entry_rule": "Close above VAH with 20d ATR pct >= 0.20",
+                    "exit_rule": "2.0R TP, 20:45 UTC flat",
+                },
+                "status": "PROPOSED",
+                "created_at": now,
+                "updated_at": now,
+            },
+            {
+                "proposal_id": "prop-track-b",
+                "spec_hash": "hash-track-b",
+                "archetype": "vwap_mean_reversion",
+                "timeframe": "5m",
+                "session_start_utc": "08:00",
+                "session_end_utc": "16:30",
+                "spec_json": {
+                    "archetype": "vwap_mean_reversion",
+                    "timeframe": "5m",
+                    "rr_ratio": 2.2,
+                    "min_trades": 150,
+                    "entry_rule": "2-sigma VWAP band reclaim",
+                    "exit_rule": "2.2R TP, 20:45 UTC flat",
+                },
+                "status": "PROPOSED",
+                "created_at": now + timedelta(seconds=1),
+                "updated_at": now + timedelta(seconds=1),
+            },
+            {
+                "proposal_id": "prop-bad-cutoff",
+                "spec_hash": "hash-bad-cutoff",
+                "archetype": "london_breakout",
+                "timeframe": "15m",
+                "session_start_utc": "07:00",
+                "session_end_utc": "21:30",
+                "spec_json": {"min_trades": 120},
+                "status": "PROPOSED",
+                "created_at": now + timedelta(seconds=2),
+                "updated_at": now + timedelta(seconds=2),
+            },
+        ]
+    )
+
+    settings = _offline_settings()
+    ledger = InMemoryLedgerRepository(settings=settings)
+    bridge = TelegramBridge(
+        settings=settings,
+        ledger=ledger,
+        router=SeatModelRouter(ledger=ledger, settings=settings),
+        http_client=httpx.Client(
+            transport=httpx.MockTransport(
+                lambda _req: httpx.Response(200, json={"ok": True, "result": []})
+            )
+        ),
+    )
+    scheduler = ISTGovernanceScheduler(
+        ledger=ledger,
+        router=SeatModelRouter(ledger=ledger, settings=settings),
+        telegram_bridge=bridge,
+        settings=settings,
+    )
+
+    tick_out = run_daemon_tick(
+        scheduler=scheduler,
+        ledger=ledger,
+        bridge=bridge,
+        now_ist=datetime(2026, 6, 15, 12, 0),
+        completed_slots=set(),
+        poll_timeout=1,
+        proposal_sweep_hook=lambda ts: sweep_proposed_strategy_proposals(
+            db, now_utc=ts.astimezone(UTC)
+        ),
+    )
+
+    sweep_res = tick_out["proposal_sweep"]
+    assert len(sweep_res) == 3
+
+    by_pid = {r["proposal_id"]: r for r in sweep_res}
+    assert by_pid["prop-track-a"]["routed"] is True
+    assert by_pid["prop-track-a"]["track"] == "A"
+    assert by_pid["prop-track-a"]["routing_status"] == "ROUTED_TRACK_A"
+    assert by_pid["prop-track-a"]["target_executor"] == "#5 Chronos"
+
+    assert by_pid["prop-track-b"]["routed"] is True
+    assert by_pid["prop-track-b"]["track"] == "B"
+    assert by_pid["prop-track-b"]["routing_status"] == "ROUTED_TRACK_B"
+    assert by_pid["prop-track-b"]["target_executor"] == "#8 Forge (au-playground)"
+
+    assert by_pid["prop-bad-cutoff"]["routed"] is False
+    assert by_pid["prop-bad-cutoff"]["status"] == "DROPPED"
+    assert "invalid_session_cutoff" in by_pid["prop-bad-cutoff"]["failure_reason"]
+
+    # Idempotent: second sweep sees 0 remaining PROPOSED rows
+    assert sweep_proposed_strategy_proposals(db) == []

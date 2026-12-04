@@ -647,6 +647,19 @@ def _fetch_shadow_snapshot(
     return status or None
 
 
+def _decode_proposal_spec(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
 def _fetch_strategy_proposals(ledger: LedgerRepository, limit: int = 10) -> dict[str, Any]:
     """Read recent `strategy_proposals` rows and status counts separately from `pod_executions`."""
     db_pool = getattr(ledger, "_pool", None)
@@ -658,17 +671,30 @@ def _fetch_strategy_proposals(ledger: LedgerRepository, limit: int = 10) -> dict
             count_rows = conn.execute(
                 "SELECT status, COUNT(*) FROM strategy_proposals GROUP BY status"
             ).fetchall()
-            rows = conn.execute(
-                """
-                SELECT proposal_id::text, spec_hash, archetype, timeframe,
-                       session_start_utc, session_end_utc, status, failure_reason,
-                       proposed_by, approved_by, created_at, updated_at
-                FROM strategy_proposals
-                ORDER BY created_at DESC
-                LIMIT %s
-                """,
-                (limit,),
-            ).fetchall()
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT proposal_id::text, spec_hash, archetype, timeframe,
+                           session_start_utc, session_end_utc, status, failure_reason,
+                           proposed_by, approved_by, created_at, updated_at, spec_json
+                    FROM strategy_proposals
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
+            except Exception:
+                rows = conn.execute(
+                    """
+                    SELECT proposal_id::text, spec_hash, archetype, timeframe,
+                           session_start_utc, session_end_utc, status, failure_reason,
+                           proposed_by, approved_by, created_at, updated_at
+                    FROM strategy_proposals
+                    ORDER BY created_at DESC
+                    LIMIT %s
+                    """,
+                    (limit,),
+                ).fetchall()
     except Exception as exc:
         return {
             "available": False,
@@ -696,6 +722,7 @@ def _fetch_strategy_proposals(ledger: LedgerRepository, limit: int = 10) -> dict
     recent: list[dict[str, Any]] = []
     for r in rows or []:
         if isinstance(r, Mapping):
+            spec_dict = _decode_proposal_spec(r.get("spec_json") or r.get("parameters_json"))
             recent.append(
                 {
                     "proposal_id": str(r.get("proposal_id") or "")[:12],
@@ -709,11 +736,14 @@ def _fetch_strategy_proposals(ledger: LedgerRepository, limit: int = 10) -> dict
                     "failure_reason": r.get("failure_reason"),
                     "proposed_by": str(r.get("proposed_by") or "#2"),
                     "approved_by": r.get("approved_by"),
+                    "spec_json": spec_dict,
+                    "parameters_json": spec_dict,
                     "created_at": str(r.get("created_at") or ""),
                     "updated_at": str(r.get("updated_at") or ""),
                 }
             )
         else:
+            spec_dict = _decode_proposal_spec(r[12] if len(r) > 12 else {})
             recent.append(
                 {
                     "proposal_id": str(r[0] or "")[:12],
@@ -725,6 +755,8 @@ def _fetch_strategy_proposals(ledger: LedgerRepository, limit: int = 10) -> dict
                     "failure_reason": r[7],
                     "proposed_by": str(r[8] or "#2"),
                     "approved_by": r[9],
+                    "spec_json": spec_dict,
+                    "parameters_json": spec_dict,
                     "created_at": str(r[10] or ""),
                     "updated_at": str(r[11] or ""),
                 }
@@ -972,11 +1004,18 @@ def build_luna_org_context(
 
         proposals_info = _fetch_strategy_proposals(ledger, limit=5)
         if proposals_info.get("available") and proposals_info.get("recent"):
-            prop_parts = [
-                f"{p.get('proposal_id', '')[:8]}:{p.get('archetype')}({p.get('timeframe')},"
-                f"status={p.get('status')})"
-                for p in proposals_info["recent"]
-            ]
+            prop_parts = []
+            for p in proposals_info["recent"]:
+                spec_data = p.get("spec_json") or {}
+                spec_suffix = (
+                    f", spec={json.dumps(spec_data, sort_keys=True, default=str)}"
+                    if spec_data
+                    else ""
+                )
+                prop_parts.append(
+                    f"{p.get('proposal_id', '')[:8]}:{p.get('archetype')}({p.get('timeframe')},"
+                    f"status={p.get('status')}{spec_suffix})"
+                )
             lines.append("Strategy Proposals (#2 Alpha): " + "; ".join(prop_parts))
 
     # Last 5 pod_runs (Postgres) or open tasks (InMemory fallback)
@@ -1488,6 +1527,7 @@ def tool_inspect_run_or_candidate(
     qa_rows: list[dict[str, Any]] = []
     cand_row: dict[str, Any] | None = None
     trade_rows: list[dict[str, Any]] = []
+    proposal_row: dict[str, Any] | None = None
 
     with db_pool.connection() as conn:
         t_res = conn.execute(
@@ -1655,7 +1695,43 @@ def tool_inspect_run_or_candidate(
                     }
                 )
 
-    found = bool(task_row or cand_row or nova_rows or exec_rows or qa_rows or trade_rows)
+        try:
+            p_res = conn.execute(
+                """
+                SELECT proposal_id::text, spec_hash, archetype, timeframe,
+                       session_start_utc, session_end_utc, status, failure_reason,
+                       proposed_by, approved_by, spec_json, created_at, updated_at
+                FROM strategy_proposals
+                WHERE proposal_id::text ILIKE %s OR spec_hash ILIKE %s
+                ORDER BY created_at DESC
+                LIMIT 1
+                """,
+                (like_pat, like_pat),
+            ).fetchall()
+            if p_res:
+                pr = p_res[0]
+                spec_dict = _decode_proposal_spec(pr[10] if len(pr) > 10 else {})
+                proposal_row = {
+                    "proposal_id": pr[0],
+                    "spec_hash": pr[1],
+                    "archetype": pr[2],
+                    "timeframe": pr[3],
+                    "session_window": f"{pr[4] or ''}-{pr[5] or ''} UTC",
+                    "status": pr[6],
+                    "failure_reason": pr[7],
+                    "proposed_by": pr[8],
+                    "approved_by": pr[9],
+                    "spec_json": spec_dict,
+                    "parameters_json": spec_dict,
+                    "created_at": pr[11],
+                    "updated_at": pr[12],
+                }
+        except Exception:
+            proposal_row = None
+
+    found = bool(
+        task_row or cand_row or nova_rows or exec_rows or qa_rows or trade_rows or proposal_row
+    )
     return {
         "found": found,
         "identifier": prefix,
@@ -1665,6 +1741,7 @@ def tool_inspect_run_or_candidate(
         "qa_verdicts": qa_rows,
         "paper_candidate": cand_row,
         "paper_trades": trade_rows,
+        "strategy_proposal": proposal_row,
     }
 
 

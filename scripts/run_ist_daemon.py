@@ -181,6 +181,7 @@ def run_daemon_tick(
     shadow_tracker_hook: Callable[[datetime], Any] | None = None,
     shadow_health_hook: Callable[[datetime], Any] | None = None,
     alpha_ideation_hook: Callable[[datetime], Any] | None = None,
+    proposal_sweep_hook: Callable[[datetime], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one IST schedule evaluation + Telegram poll tick."""
     ist_date_str = now_ist.date().isoformat()
@@ -215,6 +216,12 @@ def run_daemon_tick(
             nova_worker_hook()
         except Exception as exc:  # pragma: no cover - defensive background sweep
             logger.warning("Nova background worker hook failed: %s", exc)
+    proposal_sweep_result: Any = None
+    if proposal_sweep_hook is not None:
+        try:
+            proposal_sweep_result = proposal_sweep_hook(now_ist)
+        except Exception as exc:  # pragma: no cover - defensive background sweep
+            logger.warning("Proposal sweep hook failed: %s", exc)
     pod_cycle_result: Any = None
     if pod_worker_hook is not None:
         try:
@@ -254,6 +261,7 @@ def run_daemon_tick(
         "shadow_tick": shadow_tick_result,
         "shadow_health": shadow_health_result,
         "alpha_ideation": alpha_ideation_result,
+        "proposal_sweep": proposal_sweep_result,
     }
 
 
@@ -296,6 +304,7 @@ def run_daemon(
         shadow_tracker_hook: Callable[[datetime], Any] | None = None
         shadow_health_hook: Callable[[datetime], Any] | None = None
         alpha_ideation_hook: Callable[[datetime], Any] | None = None
+        proposal_sweep_hook: Callable[[datetime], Any] | None = None
         if db_pool is not None:
             from aurelia.shadow_tracker import (
                 ShadowTracker,
@@ -306,6 +315,7 @@ def run_daemon(
             from core.nova_gate import process_queued_luna_tasks
             from core.pod_dispatcher import (
                 run_pod_cycle,
+                sweep_proposed_strategy_proposals,
                 trigger_alpha_ideation_if_slot_open,
             )
             from core.seat_router import SeatRouter
@@ -427,12 +437,19 @@ def run_daemon(
                     )
                 )
 
+            def _run_proposal_sweep(current_ist: datetime) -> Any:
+                return sweep_proposed_strategy_proposals(
+                    db_pool,
+                    now_utc=current_ist.astimezone(UTC),
+                )
+
             nova_worker_hook = _run_nova_sweep
             pod_worker_hook = _run_pod_sweep
             daily_report_hook = _run_daily_report
             shadow_tracker_hook = _run_shadow_tick
             shadow_health_hook = _run_shadow_health
             alpha_ideation_hook = _run_alpha_ideation
+            proposal_sweep_hook = _run_proposal_sweep
 
         try:
             while max_iterations is None or iteration < max_iterations:
@@ -456,6 +473,7 @@ def run_daemon(
                     shadow_tracker_hook=shadow_tracker_hook,
                     shadow_health_hook=shadow_health_hook,
                     alpha_ideation_hook=alpha_ideation_hook,
+                    proposal_sweep_hook=proposal_sweep_hook,
                 )
                 tick_summaries.append(tick_result)
 

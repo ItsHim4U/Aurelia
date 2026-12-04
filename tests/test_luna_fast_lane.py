@@ -1211,6 +1211,7 @@ def test_luna_visibility_proposals_scorecards_slots_and_trigger_alpha_cycle(
     import bot.luna_fast_lane as fast_lane_mod
     from bot.luna_fast_lane import (
         LUNA_OPENAI_TOOLS,
+        build_luna_org_context,
         tool_get_system_visibility,
         tool_ping_seat,
         tool_trigger_alpha_cycle,
@@ -1263,6 +1264,15 @@ def test_luna_visibility_proposals_scorecards_slots_and_trigger_alpha_cycle(
                     "failure_reason": None,
                     "proposed_by": "#2",
                     "approved_by": None,
+                    "spec_json": {
+                        "archetype": "three_candle_breakout",
+                        "timeframe": "5m",
+                        "rr_ratio": 2.3,
+                        "min_trades": 120,
+                        "atr_threshold_pips": 18.5,
+                        "entry_rule": "Break of 3-candle pause cluster with HTF confluence",
+                        "exit_rule": "1.5x ATR SL, 2.3R TP, 20:45 UTC flat cutoff",
+                    },
                     "created_at": datetime.now(UTC),
                     "updated_at": datetime.now(UTC),
                 }
@@ -1334,6 +1344,7 @@ def test_luna_visibility_proposals_scorecards_slots_and_trigger_alpha_cycle(
                                 p["approved_by"],
                                 p["created_at"],
                                 p["updated_at"],
+                                p.get("spec_json", {}),
                             )
                             for p in db.proposals
                         ]
@@ -1396,6 +1407,10 @@ def test_luna_visibility_proposals_scorecards_slots_and_trigger_alpha_cycle(
     vis = tool_get_system_visibility(ledger=ledger, settings=settings)
     assert vis["strategy_proposals"]["total"] == 1
     assert vis["strategy_proposals"]["recent"][0]["spec_hash"] == "abc123def456"
+    recent_spec = vis["strategy_proposals"]["recent"][0]["spec_json"]
+    assert recent_spec["atr_threshold_pips"] == 18.5
+    assert "Break of 3-candle pause cluster" in recent_spec["entry_rule"]
+    assert vis["strategy_proposals"]["recent"][0]["parameters_json"] == recent_spec
     assert len(vis["seat_scorecards"]) == 2
     assert {s["seat_id"] for s in vis["seat_scorecards"]} == {"#4", "#6"}
     assert vis["shadow_tracker"]["max_slots"] == 3
@@ -1414,6 +1429,10 @@ def test_luna_visibility_proposals_scorecards_slots_and_trigger_alpha_cycle(
         settings=settings,
     )
     assert alpha_ping["strategy_proposals"]["total"] == 1
+    assert alpha_ping["strategy_proposals"]["recent"][0]["parameters_json"]["rr_ratio"] == 2.3
+    org_ctx = build_luna_org_context(ledger, settings)
+    assert '"atr_threshold_pips": 18.5' in org_ctx
+    assert "1.5x ATR SL, 2.3R TP, 20:45 UTC flat cutoff" in org_ctx
     assert alpha_ping["shadow_slots"] == {"max_slots": 3, "occupied_slots": 1, "open_slots": 2}
 
     aegis_ping = tool_ping_seat(

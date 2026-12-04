@@ -594,6 +594,304 @@ def _parse_hhmm(raw: str) -> int | None:
     return hour * 60 + minute
 
 
+def _decode_proposal_spec_json(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, Mapping):
+        return dict(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, Mapping):
+                return dict(parsed)
+        except json.JSONDecodeError:
+            return {}
+    return {}
+
+
+def _parse_proposal_row(row: Any) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    if isinstance(row, Mapping):
+        return {
+            "proposal_id": str(row.get("proposal_id") or ""),
+            "spec_hash": str(row.get("spec_hash") or ""),
+            "archetype": str(row.get("archetype") or ""),
+            "timeframe": str(row.get("timeframe") or "15m"),
+            "session_start_utc": str(row.get("session_start_utc") or ""),
+            "session_end_utc": str(row.get("session_end_utc") or ""),
+            "spec_json": _decode_proposal_spec_json(row.get("spec_json")),
+            "status": str(row.get("status") or ""),
+            "proposed_by": str(row.get("proposed_by") or "#2"),
+        }
+    return {
+        "proposal_id": str(row[0] or ""),
+        "spec_hash": str(row[1] or ""),
+        "archetype": str(row[2] or ""),
+        "timeframe": str(row[3] or "15m"),
+        "session_start_utc": str(row[4] or ""),
+        "session_end_utc": str(row[5] or ""),
+        "spec_json": _decode_proposal_spec_json(row[6] if len(row) > 6 else {}),
+        "status": str(row[7] or "") if len(row) > 7 else "PROPOSED",
+        "proposed_by": str(row[8] or "#2") if len(row) > 8 else "#2",
+    }
+
+
+def route_strategy_proposal(
+    proposal_or_id: Mapping[str, Any] | str,
+    db_pool: Any,
+    *,
+    now_utc: datetime | None = None,
+    docs_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Validate PROPOSED `strategy_proposals` row as #4 Aegis and route to #5 or #8."""
+    if db_pool is None:
+        return {"routed": False, "reason": "no_db_pool"}
+
+    utc_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    proposal: dict[str, Any] | None
+    if isinstance(proposal_or_id, Mapping):
+        proposal = dict(proposal_or_id)
+        proposal["spec_json"] = _decode_proposal_spec_json(proposal.get("spec_json"))
+    else:
+        pid_str = str(proposal_or_id or "").strip()
+        with db_pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT proposal_id::text, spec_hash, archetype, timeframe,
+                       session_start_utc, session_end_utc, spec_json, status, proposed_by
+                FROM strategy_proposals
+                WHERE proposal_id::text = %s
+                LIMIT 1
+                """,
+                (pid_str,),
+            ).fetchone()
+        proposal = _parse_proposal_row(row)
+
+    if proposal is None:
+        return {"routed": False, "reason": "proposal_not_found"}
+
+    proposal_id = str(proposal.get("proposal_id") or "")
+    current_status = str(proposal.get("status") or "").strip().upper()
+    if current_status != "PROPOSED":
+        return {
+            "routed": False,
+            "proposal_id": proposal_id,
+            "status": current_status,
+            "reason": "already_processed",
+        }
+
+    spec_json = _decode_proposal_spec_json(proposal.get("spec_json"))
+    archetype = str(proposal.get("archetype") or spec_json.get("archetype") or "").strip().lower()
+    raw_tf = proposal.get("timeframe") or spec_json.get("timeframe") or "15m"
+    timeframe = str(raw_tf).strip().lower()
+    session_start_utc = str(
+        proposal.get("session_start_utc") or spec_json.get("session_start_utc") or ""
+    ).strip()
+    session_end_utc = str(
+        proposal.get("session_end_utc") or spec_json.get("session_end_utc") or ""
+    ).strip()
+    if not session_start_utc or not session_end_utc:
+        session_start_utc, session_end_utc = parse_session_window_bounds(
+            str(spec_json.get("session_window") or spec_json.get("session_utc") or "")
+        )
+    spec_hash = str(proposal.get("spec_hash") or spec_json.get("spec_hash") or "").strip()
+    if not spec_hash:
+        spec_hash = compute_canonical_spec_hash(
+            {
+                **spec_json,
+                "archetype": archetype,
+                "timeframe": timeframe,
+                "session_start_utc": session_start_utc,
+                "session_end_utc": session_end_utc,
+            }
+        )
+
+    _, dropped_archetypes = _load_strategy_docs_context(docs_dir)
+    failure_reason: str | None = None
+    if not archetype or archetype in dropped_archetypes or archetype == "ny_po3_ifvg":
+        failure_reason = f"dropped_archetype_rejected: {archetype or 'missing'}"
+    elif timeframe not in _ALLOWED_TIMEFRAMES:
+        failure_reason = f"invalid_timeframe: {timeframe}"
+    else:
+        start_m = _parse_hhmm(session_start_utc)
+        end_m = _parse_hhmm(session_end_utc)
+        cutoff_m = 20 * 60 + 45
+        if start_m is None or end_m is None or end_m > cutoff_m or start_m == end_m:
+            failure_reason = f"invalid_session_cutoff: {session_start_utc}-{session_end_utc}"
+        else:
+            try:
+                min_trades = int(spec_json.get("min_trades") or 100)
+            except (TypeError, ValueError):
+                min_trades = 0
+            if min_trades < 100:
+                failure_reason = f"min_trades_below_100: {min_trades}"
+
+    if failure_reason is not None:
+        with db_pool.connection() as conn:
+            conn.execute(
+                """
+                UPDATE strategy_proposals
+                SET status = 'DROPPED',
+                    failure_reason = %s,
+                    approved_by = '#4',
+                    updated_at = %s
+                WHERE proposal_id = %s
+                """,
+                (failure_reason, utc_now, proposal_id),
+            )
+        return {
+            "routed": False,
+            "proposal_id": proposal_id,
+            "spec_hash": spec_hash,
+            "archetype": archetype,
+            "timeframe": timeframe,
+            "status": "DROPPED",
+            "routing_status": "DROPPED",
+            "failure_reason": failure_reason,
+        }
+
+    implemented = is_archetype_implemented(archetype)
+    track = "A" if implemented else "B"
+    target_executor = "#5 Chronos" if implemented else "#8 Forge (au-playground)"
+    routing_status = "ROUTED_TRACK_A" if implemented else "ROUTED_TRACK_B"
+    try:
+        rr_ratio = round(float(spec_json.get("rr_ratio") or spec_json.get("rr_target") or 2.0), 2)
+    except (TypeError, ValueError):
+        rr_ratio = 2.0
+    try:
+        min_trades = max(100, int(spec_json.get("min_trades") or 100))
+    except (TypeError, ValueError):
+        min_trades = 100
+
+    session_window = f"{session_start_utc}-{session_end_utc} UTC"
+    entry_rule = str(spec_json.get("entry_rule") or "").strip()
+    exit_rule = str(spec_json.get("exit_rule") or "").strip()
+    spec_payload = json.dumps(spec_json, sort_keys=True, default=str)
+    user_prompt = "\n".join(
+        [
+            (
+                f"Run {archetype} {timeframe} 1:{rr_ratio:g} ({session_window}) "
+                f"min_trades={min_trades}"
+            ),
+            (
+                f"Proposal ID: {proposal_id} | spec_hash={spec_hash} | "
+                f"Track {track} -> {target_executor}"
+            ),
+            *([f"Entry: {entry_rule}"] if entry_rule else []),
+            *([f"Exit: {exit_rule}"] if exit_rule else []),
+            f"Spec JSON: {spec_payload}",
+        ]
+    )
+    task_metadata: dict[str, Any] = {
+        "source": "alpha_proposal_handoff",
+        "proposal_id": proposal_id,
+        "spec_hash": spec_hash,
+        "archetype": archetype,
+        "timeframe": timeframe,
+        "session_window": session_window,
+        "rr_ratio": rr_ratio,
+        "min_trades": min_trades,
+        "spec_json": spec_json,
+        "track": track,
+        "routed_by": "#4",
+        "target_executor": target_executor,
+    }
+
+    enqueued_task_id: str | None = None
+    with db_pool.connection() as conn:
+        existing_row = None
+        try:
+            existing_row = conn.execute(
+                """
+                SELECT task_id::text
+                FROM luna_tasks
+                WHERE metadata->>'proposal_id' = %s
+                LIMIT 1
+                """,
+                (proposal_id,),
+            ).fetchone()
+        except Exception:
+            existing_row = None
+
+        if existing_row is not None and _first_col(existing_row):
+            enqueued_task_id = str(_first_col(existing_row))
+        else:
+            enqueued_task_id = str(uuid4())
+            conn.execute(
+                """
+                INSERT INTO luna_tasks (
+                    task_id, user_prompt, intent_lane, target_seat, status, metadata
+                )
+                VALUES (%s, %s, 'task_intake', '#4', 'approved', %s)
+                """,
+                (enqueued_task_id, user_prompt, Jsonb(task_metadata)),
+            )
+
+        conn.execute(
+            """
+            UPDATE strategy_proposals
+            SET status = 'ROUTED',
+                approved_by = '#4',
+                updated_at = %s
+            WHERE proposal_id = %s
+            """,
+            (utc_now, proposal_id),
+        )
+
+    return {
+        "routed": True,
+        "proposal_id": proposal_id,
+        "spec_hash": spec_hash,
+        "archetype": archetype,
+        "timeframe": timeframe,
+        "status": "ROUTED",
+        "routing_status": routing_status,
+        "track": track,
+        "routed_by": "#4",
+        "target_seat": "#4",
+        "target_executor": target_executor,
+        "task_id": enqueued_task_id,
+    }
+
+
+def sweep_proposed_strategy_proposals(
+    db_pool: Any,
+    *,
+    limit: int = 10,
+    now_utc: datetime | None = None,
+    docs_dir: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Pick up any `status = 'PROPOSED'` strategy_proposals and route them via #4 Aegis."""
+    if db_pool is None:
+        return []
+    with db_pool.connection() as conn:
+        rows = conn.execute(
+            """
+            SELECT proposal_id::text, spec_hash, archetype, timeframe,
+                   session_start_utc, session_end_utc, spec_json, status, proposed_by
+            FROM strategy_proposals
+            WHERE status = 'PROPOSED'
+            ORDER BY created_at ASC
+            LIMIT %s
+            """,
+            (max(1, int(limit)),),
+        ).fetchall()
+
+    results: list[dict[str, Any]] = []
+    for raw in rows or []:
+        parsed = _parse_proposal_row(raw)
+        if parsed is None:
+            continue
+        results.append(
+            route_strategy_proposal(
+                parsed,
+                db_pool,
+                now_utc=now_utc,
+                docs_dir=docs_dir,
+            )
+        )
+    return results
+
+
 async def trigger_alpha_ideation_if_slot_open(
     db_pool: Any,
     router: SeatRouter | None = None,
@@ -796,6 +1094,24 @@ async def trigger_alpha_ideation_if_slot_open(
             ),
         )
 
+    inserted_proposal = {
+        "proposal_id": proposal_id,
+        "spec_hash": spec_hash,
+        "archetype": archetype,
+        "timeframe": timeframe,
+        "session_start_utc": session_start_utc,
+        "session_end_utc": session_end_utc,
+        "spec_json": normalized_spec,
+        "status": "PROPOSED",
+        "proposed_by": "#2",
+    }
+    routing = route_strategy_proposal(
+        inserted_proposal,
+        db_pool,
+        now_utc=utc_now,
+        docs_dir=docs_dir,
+    )
+
     return {
         "triggered": True,
         "proposal_id": proposal_id,
@@ -804,8 +1120,12 @@ async def trigger_alpha_ideation_if_slot_open(
         "timeframe": timeframe,
         "session_start_utc": session_start_utc,
         "session_end_utc": session_end_utc,
-        "status": "PROPOSED",
-        "routing_status": "PROPOSED",
+        "status": str(routing.get("status") or "ROUTED"),
+        "routing_status": str(routing.get("routing_status") or "ROUTED"),
+        "routed": bool(routing.get("routed")),
+        "track": routing.get("track"),
+        "target_executor": routing.get("target_executor"),
+        "task_id": routing.get("task_id"),
         "cost_usd": float(resp.cost_usd),
     }
 
