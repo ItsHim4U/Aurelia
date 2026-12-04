@@ -16,6 +16,7 @@ from aurelia.shadow_tracker import (
     OhlcBar,
     ShadowTracker,
     compute_shadow_pnl_usd,
+    evaluate_shadow_candidate_health,
     fetch_twelvedata_bars,
     is_market_closed_utc,
 )
@@ -125,11 +126,58 @@ class _FakeConn:
             rows = [_trade_tuple(t) for t in self.db.paper_trades if t["status"] == "OPEN"]
             return _FakeResult(all_rows=rows)
 
+        if "FROM paper_trades WHERE candidate_id = %s AND status = 'CLOSED'" in norm:
+            cid = str(params[0])
+            closed = [
+                t
+                for t in self.db.paper_trades
+                if str(t["candidate_id"]) == cid and t["status"] == "CLOSED"
+            ]
+            closed.sort(key=lambda t: (t["exit_time_utc"], t["entry_time_utc"]))
+            return _FakeResult(all_rows=[_trade_tuple(t) for t in closed])
+
         if "FROM paper_trades WHERE status = 'CLOSED'" in norm:
             limit = int(params[0]) if params else 200
             closed = [t for t in self.db.paper_trades if t["status"] == "CLOSED"]
             closed.sort(key=lambda t: t["exit_time_utc"], reverse=True)
             return _FakeResult(all_rows=[_trade_tuple(t) for t in closed[:limit]])
+
+        if "FROM paper_trades WHERE entry_time_utc = %s" in norm:
+            entry_ts, direction, entry_p, sl, tp = params[:5]
+            for t in self.db.paper_trades:
+                if (
+                    t["entry_time_utc"] == entry_ts
+                    and str(t["direction"]).upper() == str(direction).upper()
+                    and float(t["entry_price"]) == float(entry_p)
+                    and float(t["stop_loss"]) == float(sl)
+                    and float(t["take_profit"]) == float(tp)
+                ):
+                    return _FakeResult(one=(t["trade_id"],))
+            return _FakeResult(one=None)
+
+        if "UPDATE paper_candidates SET status = 'RETIRED'" in norm:
+            reason = params[0] if len(params) == 2 else None
+            cid = str(params[-1])
+            if cid in self.db.paper_candidates:
+                self.db.paper_candidates[cid]["status"] = "RETIRED"
+                self.db.paper_candidates[cid]["shadow_paused"] = True
+                if reason is not None:
+                    self.db.paper_candidates[cid]["failure_reason"] = reason
+            return _FakeResult()
+
+        if "UPDATE paper_candidates SET status = 'WINNER_CANDIDATE'" in norm:
+            cid = str(params[0])
+            if cid in self.db.paper_candidates:
+                self.db.paper_candidates[cid]["status"] = "WINNER_CANDIDATE"
+            return _FakeResult()
+
+        if "UPDATE strategy_proposals SET status = 'RETIRED'" in norm:
+            post_mortem, spec_hash = params[0], str(params[1])
+            for prop in self.db.strategy_proposals:
+                if prop.get("spec_hash") == spec_hash:
+                    prop["status"] = "RETIRED"
+                    prop["failure_reason"] = post_mortem
+            return _FakeResult()
 
         if "INSERT INTO paper_trades" in norm:
             cid = str(params[1])
@@ -179,6 +227,7 @@ class _FakeShadowDbPool:
     def __init__(self) -> None:
         self.paper_candidates: dict[str, dict[str, Any]] = {}
         self.paper_trades: list[dict[str, Any]] = []
+        self.strategy_proposals: list[dict[str, Any]] = []
         self.queries: list[tuple[str, tuple[Any, ...]]] = []
 
     @contextmanager
@@ -344,7 +393,8 @@ def test_asian_breakout_cost_deduction_and_sl_before_tp() -> None:
     expected_pnl_pips = round(trade["stop_pips"] * 2.0 - SHADOW_TOTAL_COST_PIPS, 2)
     assert closed["pnl_pips"] == expected_pnl_pips
     assert closed["pnl_usd"] == compute_shadow_pnl_usd(expected_pnl_pips, trade["stop_pips"])
-    assert len(alerts) == 2
+    # Per-trade Telegram alerts are disabled; trades log silently to Postgres only
+    assert len(alerts) == 0
 
     # Verify SL is checked before TP on ambiguous bar
     db2 = _FakeShadowDbPool()
@@ -543,3 +593,159 @@ def test_telegram_shadow_commands_status_pause_and_resume() -> None:
     assert res_resume["action"] == "command:/shadow_resume"
     assert res_resume["updated"] is True
     assert res_resume["shadow_paused"] is False
+
+
+def test_shadow_session_boundary_and_signal_deduplication() -> None:
+    db = _FakeShadowDbPool()
+    c1 = db.add_candidate(
+        strategy_name="Asian Breakout 15m A",
+        archetype="asian_breakout",
+        timeframe="15m",
+        rr_target=2.0,
+    )
+    c1["metrics_json"]["session_start_utc"] = "08:00"
+    c1["metrics_json"]["session_end_utc"] = "12:00"
+
+    c2 = db.add_candidate(
+        strategy_name="Asian Breakout 15m B",
+        archetype="asian_breakout",
+        timeframe="15m",
+        rr_target=2.0,
+    )
+    c2["metrics_json"]["session_start_utc"] = "08:00"
+    c2["metrics_json"]["session_end_utc"] = "12:00"
+
+    day = datetime(2026, 11, 25, 0, 0, tzinfo=UTC)
+    asian_bars = _make_15m_range_bars(day, 24, high_p=3502.0, low_p=3498.0, close_p=3500.0)
+    # 06:15 UTC breakout is outside [08:00, 12:00) -> MUST be rejected
+    outside_bar = OhlcBar(
+        ts=datetime(2026, 11, 25, 6, 15, tzinfo=UTC),
+        open=3500.5,
+        high=3504.0,
+        low=3500.0,
+        close=3503.0,
+        timeframe="15m",
+    )
+    tracker = ShadowTracker(
+        db_pool=db,
+        bar_fetcher=lambda tf, _now: [*asian_bars, outside_bar] if tf == "15m" else [],
+    )
+    res_outside = tracker.tick(now_utc=datetime(2026, 11, 25, 6, 31, tzinfo=UTC))
+    assert len(res_outside["opened"]) == 0
+    assert len(db.paper_trades) == 0
+
+    # 08:15 UTC breakout is inside [08:00, 12:00), but two identical candidates must dedup to 1
+    inside_bar = OhlcBar(
+        ts=datetime(2026, 11, 25, 8, 15, tzinfo=UTC),
+        open=3500.5,
+        high=3504.0,
+        low=3500.0,
+        close=3503.0,
+        timeframe="15m",
+    )
+    tracker2 = ShadowTracker(
+        db_pool=db,
+        bar_fetcher=lambda tf, _now: [*asian_bars, inside_bar] if tf == "15m" else [],
+    )
+    res_inside = tracker2.tick(now_utc=datetime(2026, 11, 25, 8, 31, tzinfo=UTC))
+    assert len(res_inside["opened"]) == 1
+    assert len(db.paper_trades) == 1
+
+
+def test_shadow_candidate_health_auto_retire_and_winner_dossier() -> None:
+    db = _FakeShadowDbPool()
+    cand_loss = db.add_candidate(
+        strategy_name="Bad Strat",
+        archetype="three_candle_breakout",
+        timeframe="5m",
+        rr_target=2.0,
+    )
+    cand_loss["metrics_json"]["spec_hash"] = "hash-bad-1"
+    db.strategy_proposals.append({"spec_hash": "hash-bad-1", "status": "APPROVED"})
+
+    base_ts = datetime(2026, 11, 25, 8, 0, tzinfo=UTC)
+    for idx in range(5):
+        db.paper_trades.append(
+            {
+                "trade_id": str(uuid4()),
+                "candidate_id": cand_loss["candidate_id"],
+                "archetype": "three_candle_breakout",
+                "direction": "LONG",
+                "status": "CLOSED",
+                "entry_time_utc": base_ts + timedelta(minutes=15 * idx),
+                "entry_price": 3500.0,
+                "stop_loss": 3495.0,
+                "take_profit": 3510.0,
+                "stop_pips": 50.0,
+                "rr_target": 2.0,
+                "exit_time_utc": base_ts + timedelta(minutes=15 * idx + 5),
+                "exit_price": 3496.5,
+                "exit_reason": "SL",
+                "pnl_pips": -35.0,
+                "pnl_usd": -70.0,
+                "bar_timestamp_utc": base_ts + timedelta(minutes=15 * idx),
+            }
+        )
+
+    woke: list[dict[str, Any]] = []
+    retire_res = evaluate_shadow_candidate_health(
+        db,
+        cand_loss,
+        wake_alpha_fn=lambda **kw: woke.append(kw),
+    )
+    assert retire_res["action"] == "RETIRED"
+    assert cand_loss["status"] == "RETIRED"
+    assert cand_loss["shadow_paused"] is True
+    assert db.strategy_proposals[0]["status"] == "RETIRED"
+    assert len(woke) == 1
+
+    # Winner candidate (>= 30 trades, PF >= 1.25, max_dd_pips < 100) -> single +1 Luna dossier
+    cand_win = db.add_candidate(
+        strategy_name="Good Strat",
+        archetype="volume_profile_va",
+        timeframe="15m",
+        rr_target=2.0,
+    )
+    for idx in range(30):
+        is_win = idx % 2 == 0
+        db.paper_trades.append(
+            {
+                "trade_id": str(uuid4()),
+                "candidate_id": cand_win["candidate_id"],
+                "archetype": "volume_profile_va",
+                "direction": "LONG",
+                "status": "CLOSED",
+                "entry_time_utc": base_ts + timedelta(hours=idx + 1),
+                "entry_price": 3500.0,
+                "stop_loss": 3496.0,
+                "take_profit": 3508.0,
+                "stop_pips": 40.0,
+                "rr_target": 2.0,
+                "exit_time_utc": base_ts + timedelta(hours=idx + 1, minutes=10),
+                "exit_price": 3508.0 if is_win else 3496.0,
+                "exit_reason": "TP" if is_win else "SL",
+                "pnl_pips": 60.0 if is_win else -40.0,
+                "pnl_usd": 150.0 if is_win else -100.0,
+                "bar_timestamp_utc": base_ts + timedelta(hours=idx + 1),
+            }
+        )
+
+    dossiers: list[str] = []
+    win_res = evaluate_shadow_candidate_health(
+        db,
+        cand_win,
+        send_telegram_fn=lambda html_txt, **_kw: dossiers.append(html_txt),
+    )
+    assert win_res["action"] == "WINNER_CANDIDATE"
+    assert cand_win["status"] == "WINNER_CANDIDATE"
+    assert len(dossiers) == 1
+    assert "WINNER_CANDIDATE" in dossiers[0]
+
+    # Re-evaluating does NOT send a duplicate dossier
+    win_res2 = evaluate_shadow_candidate_health(
+        db,
+        cand_win,
+        send_telegram_fn=lambda html_txt, **_kw: dossiers.append(html_txt),
+    )
+    assert win_res2["dossier_sent"] is False
+    assert len(dossiers) == 1

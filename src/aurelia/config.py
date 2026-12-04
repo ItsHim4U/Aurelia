@@ -13,7 +13,7 @@ RosterProfile = Literal["canonical", "goat_m1"]
 
 ESCALATION_MODEL = "claude-sonnet-5.5"
 CONTEXT_OVERFLOW_THRESHOLD_TOKENS = 250_000
-ESCALATION_ELIGIBLE_SEATS: frozenset[str] = frozenset({"#1", "#3", "#8", "pool_deep"})
+ESCALATION_ELIGIBLE_SEATS: frozenset[str] = frozenset({"#1", "#2", "#3", "#8", "pool_deep"})
 
 AURELIA_SEAT_ROSTER: dict[str, dict[str, Any]] = {
     "#0": {
@@ -36,9 +36,10 @@ AURELIA_SEAT_ROSTER: dict[str, dict[str, Any]] = {
         "vote_weight": 1,
     },
     "#2": {
-        "name": "Atlas",
-        "role": "Strategy, Learning & Career",
-        "model": "glm-5.3-flash",
+        "name": "Alpha",
+        "role": "XAU Strategy Architect",
+        "model": "glm-5.3",
+        "escalation": ESCALATION_MODEL,
         "vote_weight": 0,
     },
     "#3": {
@@ -174,11 +175,15 @@ LOCKED_ROSTER: dict[str, SeatSpec] = {
     ),
     "2": SeatSpec(
         seat_id="2",
-        role_name="Strategy, Learning & Career",
+        role_name="XAU Strategy Architect",
         provider="openai",
-        model_name="glm-5.3-flash",
-        input_cost_per_1m=0.15,
-        output_cost_per_1m=0.50,
+        model_name="glm-5.3",
+        input_cost_per_1m=1.40,
+        output_cost_per_1m=4.40,
+        fallback_model_name=ESCALATION_MODEL,
+        fallback_protocol="anthropic",
+        fallback_input_per_1m=2.00,
+        fallback_output_per_1m=10.00,
         batch_only=False,
         essential=True,
     ),
@@ -310,12 +315,16 @@ GOAT_M1_ROSTER: dict[str, SeatSpec] = {
     ),
     "2": SeatSpec(
         seat_id="2",
-        role_name="Strategy, Learning & Career",
+        role_name="XAU Strategy Architect",
         provider="goat",
         protocol="openai",
-        model_name="glm-5.3-flash",
-        input_cost_per_1m=0.15,
-        output_cost_per_1m=0.50,
+        model_name="glm-5.3",
+        input_cost_per_1m=1.40,
+        output_cost_per_1m=4.40,
+        fallback_model_name=ESCALATION_MODEL,
+        fallback_protocol="anthropic",
+        fallback_input_per_1m=2.00,
+        fallback_output_per_1m=10.00,
         batch_only=False,
         essential=True,
     ),

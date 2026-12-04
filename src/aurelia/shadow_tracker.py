@@ -43,6 +43,13 @@ DAILY_SUMMARY_MINUTE_UTC: int = 50
 MIN_STOP_PIPS: float = 25.0
 MAX_STOP_PIPS: float = 150.0
 DEFAULT_STOP_PIPS: float = 80.0
+RETIRE_CUM_LOSS_PIPS: float = -150.0
+RETIRE_CONSECUTIVE_LOSSES: int = 5
+RETIRE_MIN_TRADES_PF: int = 20
+RETIRE_MIN_PF: float = 1.05
+WINNER_MIN_TRADES: int = 30
+WINNER_MIN_PF: float = 1.25
+WINNER_MAX_DD_PIPS: float = 100.0
 
 _PAPER_TRADE_COLUMNS: tuple[str, ...] = (
     "trade_id",
@@ -102,6 +109,83 @@ def is_flat_cutoff_utc(ts_utc: datetime) -> bool:
     utc_dt = _ensure_utc(ts_utc)
     minute_of_day = utc_dt.hour * 60 + utc_dt.minute
     return minute_of_day >= (FLAT_CUTOFF_HOUR_UTC * 60 + FLAT_CUTOFF_MINUTE_UTC)
+
+
+def _parse_hhmm_minutes(raw_hhmm: str) -> int | None:
+    parts = str(raw_hhmm or "").strip().split(":")
+    if len(parts) != 2:
+        return None
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+    except ValueError:
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+def resolve_candidate_session_bounds(candidate: Mapping[str, Any]) -> tuple[str, str]:
+    """Resolve [session_start_utc, session_end_utc) HH:MM bounds for a paper candidate."""
+    metrics = candidate.get("metrics_json")
+    metrics_map = metrics if isinstance(metrics, Mapping) else {}
+
+    explicit_start = str(
+        candidate.get("session_start_utc") or metrics_map.get("session_start_utc") or ""
+    ).strip()
+    explicit_end = str(
+        candidate.get("session_end_utc") or metrics_map.get("session_end_utc") or ""
+    ).strip()
+    if (
+        _parse_hhmm_minutes(explicit_start) is not None
+        and _parse_hhmm_minutes(explicit_end) is not None
+    ):
+        return explicit_start, explicit_end
+
+    raw_window = str(metrics_map.get("session_window") or "").strip()
+    if raw_window:
+        cleaned = raw_window.upper().replace("UTC", "").strip()
+        if "-" in cleaned:
+            start_part, end_part = [p.strip() for p in cleaned.split("-", 1)]
+            if (
+                _parse_hhmm_minutes(start_part) is not None
+                and _parse_hhmm_minutes(end_part) is not None
+            ):
+                return start_part, end_part
+
+    archetype, _, _ = resolve_candidate_config(candidate)
+    if archetype == "asian_breakout":
+        # Asian range builds 00:00-06:00 UTC; breakout entries occur 06:00-20:45 UTC.
+        return "06:00", "20:45"
+    if archetype == "london_breakout":
+        # London range builds 07:00-10:00 UTC; breakout entries occur 10:00-20:45 UTC.
+        return "10:00", "20:45"
+
+    arch_window = str(STRATEGY_ARCHETYPES[archetype].get("session_window") or "00:00-20:45 UTC")
+    cleaned_arch = arch_window.upper().replace("UTC", "").strip()
+    if "-" in cleaned_arch:
+        start_part, end_part = [p.strip() for p in cleaned_arch.split("-", 1)]
+        if (
+            _parse_hhmm_minutes(start_part) is not None
+            and _parse_hhmm_minutes(end_part) is not None
+        ):
+            return start_part, end_part
+    return "00:00", "20:45"
+
+
+def is_within_session_utc(ts_utc: datetime, session_start_utc: str, session_end_utc: str) -> bool:
+    """Return True iff `ts_utc` lies in [session_start_utc, session_end_utc) before 20:45 UTC."""
+    utc_dt = _ensure_utc(ts_utc)
+    if is_flat_cutoff_utc(utc_dt):
+        return False
+    start_m = _parse_hhmm_minutes(session_start_utc)
+    end_m = _parse_hhmm_minutes(session_end_utc)
+    if start_m is None or end_m is None:
+        return True
+    cur_m = utc_dt.hour * 60 + utc_dt.minute
+    if start_m <= end_m:
+        return start_m <= cur_m < end_m
+    return cur_m >= start_m or cur_m < end_m
 
 
 def compute_risk_normalized_lot_size(
@@ -393,6 +477,9 @@ def evaluate_candidate_signal(
     bar_ts = _ensure_utc(current_bar.ts)
     if is_flat_cutoff_utc(bar_ts):
         return None
+    session_start_utc, session_end_utc = resolve_candidate_session_bounds(candidate)
+    if not is_within_session_utc(bar_ts, session_start_utc, session_end_utc):
+        return None
 
     archetype, timeframe, rr_target = resolve_candidate_config(candidate)
     tf_bars = bars_5m if timeframe == "5m" else bars_15m
@@ -501,6 +588,347 @@ def evaluate_candidate_signal(
     return None
 
 
+def _compute_trade_levels(
+    *,
+    direction: str,
+    raw_price: float,
+    stop_pips: float,
+    rr_target: float,
+) -> tuple[float, float, float]:
+    cost_delta = pips_to_price(SHADOW_TOTAL_COST_PIPS)
+    stop_delta = pips_to_price(stop_pips)
+    tp_delta = pips_to_price(stop_pips * rr_target)
+    if direction == "LONG":
+        return (
+            round(raw_price + cost_delta, 2),
+            round(raw_price - stop_delta, 2),
+            round(raw_price + tp_delta, 2),
+        )
+    return (
+        round(raw_price - cost_delta, 2),
+        round(raw_price + stop_delta, 2),
+        round(raw_price - tp_delta, 2),
+    )
+
+
+def _compute_candidate_trade_stats(closed_trades: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Compute cumulative pips, consecutive losses, PF, win rate, and max DD pips."""
+    ordered = sorted(
+        closed_trades,
+        key=lambda t: (
+            (
+                _ensure_utc(t["exit_time_utc"])
+                if t.get("exit_time_utc")
+                else datetime.min.replace(tzinfo=UTC)
+            ),
+            (
+                _ensure_utc(t["entry_time_utc"])
+                if t.get("entry_time_utc")
+                else datetime.min.replace(tzinfo=UTC)
+            ),
+        ),
+    )
+    closed_count = len(ordered)
+    if closed_count == 0:
+        return {
+            "closed_trades": 0,
+            "cumulative_pnl_pips": 0.0,
+            "consecutive_losses": 0,
+            "profit_factor": 0.0,
+            "win_rate_pct": 0.0,
+            "max_dd_pips": 0.0,
+        }
+
+    cum_pips = 0.0
+    peak_pips = 0.0
+    max_dd_pips = 0.0
+    wins = 0
+    gross_profit_usd = 0.0
+    gross_loss_usd = 0.0
+    gross_profit_pips = 0.0
+    gross_loss_pips = 0.0
+
+    for trade in ordered:
+        pips = float(trade.get("pnl_pips") or 0.0)
+        usd = float(trade.get("pnl_usd") or 0.0)
+        cum_pips += pips
+        if cum_pips > peak_pips:
+            peak_pips = cum_pips
+        dd = peak_pips - cum_pips
+        if dd > max_dd_pips:
+            max_dd_pips = dd
+
+        if pips > 0 or (pips == 0 and usd > 0):
+            wins += 1
+        if usd > 0:
+            gross_profit_usd += usd
+        elif usd < 0:
+            gross_loss_usd += abs(usd)
+        if pips > 0:
+            gross_profit_pips += pips
+        elif pips < 0:
+            gross_loss_pips += abs(pips)
+
+    consecutive_losses = 0
+    for trade in reversed(ordered):
+        pips = float(trade.get("pnl_pips") or 0.0)
+        usd = float(trade.get("pnl_usd") or 0.0)
+        if pips < 0 or (pips == 0 and usd < 0):
+            consecutive_losses += 1
+        else:
+            break
+
+    if gross_loss_usd > 0:
+        profit_factor = round(gross_profit_usd / gross_loss_usd, 4)
+    elif gross_profit_usd > 0:
+        profit_factor = 99.99
+    elif gross_loss_pips > 0:
+        profit_factor = round(gross_profit_pips / gross_loss_pips, 4)
+    elif gross_profit_pips > 0:
+        profit_factor = 99.99
+    else:
+        profit_factor = 0.0
+
+    return {
+        "closed_trades": closed_count,
+        "cumulative_pnl_pips": round(cum_pips, 2),
+        "consecutive_losses": consecutive_losses,
+        "profit_factor": profit_factor,
+        "win_rate_pct": round((wins / closed_count) * 100.0, 1),
+        "max_dd_pips": round(max_dd_pips, 2),
+    }
+
+
+def _load_candidate_and_closed_trades(
+    db_pool: Any,
+    candidate_or_id: Mapping[str, Any] | str,
+) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    if isinstance(candidate_or_id, Mapping):
+        cand = dict(candidate_or_id)
+        cid = str(cand.get("candidate_id") or "")
+    else:
+        cid = str(candidate_or_id or "").strip()
+        cand = None
+        if db_pool is not None and cid:
+            with db_pool.connection() as conn:
+                row = conn.execute(
+                    """
+                    SELECT candidate_id, task_id, execution_id, qa_id, strategy_name,
+                           timeframe, metrics_json, red_team_notes, status, promoted_at,
+                           created_at, COALESCE(shadow_paused, FALSE) AS shadow_paused
+                    FROM paper_candidates
+                    WHERE candidate_id::text = %s
+                    LIMIT 1
+                    """,
+                    (cid,),
+                ).fetchone()
+            if row is not None:
+                if isinstance(row, Mapping):
+                    cand = dict(row)
+                else:
+                    cand = {
+                        "candidate_id": str(row[0]),
+                        "task_id": str(row[1]),
+                        "execution_id": str(row[2]) if row[2] else None,
+                        "qa_id": str(row[3]) if row[3] else None,
+                        "strategy_name": str(row[4] or ""),
+                        "timeframe": str(row[5] or "15m"),
+                        "metrics_json": row[6] if isinstance(row[6], Mapping) else {},
+                        "red_team_notes": row[7],
+                        "status": str(row[8] or ""),
+                        "promoted_at": row[9],
+                        "created_at": row[10],
+                        "shadow_paused": bool(row[11]) if len(row) > 11 else False,
+                    }
+
+    if not cid or db_pool is None:
+        return cand, []
+
+    sql = f"""
+        SELECT {", ".join(_PAPER_TRADE_COLUMNS)}
+        FROM paper_trades
+        WHERE candidate_id = %s
+          AND status = 'CLOSED'
+        ORDER BY exit_time_utc ASC, entry_time_utc ASC
+    """
+    with db_pool.connection() as conn:
+        rows = conn.execute(sql, (cid,)).fetchall()
+    closed: list[dict[str, Any]] = []
+    for row in rows or []:
+        t = _row_to_trade(row)
+        if t is not None:
+            closed.append(t)
+    return cand, closed
+
+
+def evaluate_shadow_candidate_health(
+    db_pool: Any,
+    candidate_or_id: Mapping[str, Any] | str,
+    *,
+    now_utc: datetime | None = None,
+    send_telegram_fn: Callable[..., Any] | None = None,
+    wake_alpha_fn: Callable[..., Any] | None = None,
+) -> dict[str, Any]:
+    """Run #4 Aegis health check on a #6C candidate (on trade close or 20:45 UTC cutoff).
+
+    Auto-retires (`status='RETIRED'`) when:
+      - cumulative loss <= -150 pips
+      - >= 5 consecutive losses
+      - closed_trades >= 20 and profit_factor < 1.05
+    Marks `WINNER_CANDIDATE` and sends a single +1 Luna Telegram dossier when:
+      - closed_trades >= 30, profit_factor >= 1.25, and max_dd_pips < 100
+    """
+    cand, closed_trades = _load_candidate_and_closed_trades(db_pool, candidate_or_id)
+    if cand is None:
+        return {"evaluated": False, "reason": "candidate_not_found", "status": None}
+
+    cid = str(cand.get("candidate_id") or "")
+    prev_status = str(cand.get("status") or "promoted").strip()
+    stats = _compute_candidate_trade_stats(closed_trades)
+    closed_count = int(stats["closed_trades"])
+    cum_pips = float(stats["cumulative_pnl_pips"])
+    consec_losses = int(stats["consecutive_losses"])
+    pf = float(stats["profit_factor"])
+    max_dd_pips = float(stats["max_dd_pips"])
+
+    retire_reasons: list[str] = []
+    if closed_count > 0 and cum_pips <= RETIRE_CUM_LOSS_PIPS:
+        retire_reasons.append(f"cumulative_loss={cum_pips:.1f}p <= {RETIRE_CUM_LOSS_PIPS:.1f}p")
+    if consec_losses >= RETIRE_CONSECUTIVE_LOSSES:
+        retire_reasons.append(f"consecutive_losses={consec_losses} >= {RETIRE_CONSECUTIVE_LOSSES}")
+    if closed_count >= RETIRE_MIN_TRADES_PF and pf < RETIRE_MIN_PF:
+        retire_reasons.append(
+            f"closed_trades={closed_count} >= {RETIRE_MIN_TRADES_PF} "
+            f"with PF={pf:.2f} < {RETIRE_MIN_PF:.2f}"
+        )
+
+    if retire_reasons:
+        post_mortem = "; ".join(retire_reasons)
+        if db_pool is not None and cid:
+            with db_pool.connection() as conn:
+                try:
+                    conn.execute(
+                        """
+                        UPDATE paper_candidates
+                        SET status = 'RETIRED',
+                            shadow_paused = TRUE,
+                            failure_reason = %s
+                        WHERE candidate_id = %s
+                        """,
+                        (post_mortem, cid),
+                    )
+                except Exception:
+                    conn.execute(
+                        """
+                        UPDATE paper_candidates
+                        SET status = 'RETIRED',
+                            shadow_paused = TRUE
+                        WHERE candidate_id = %s
+                        """,
+                        (cid,),
+                    )
+
+                metrics = cand.get("metrics_json")
+                spec_hash = metrics.get("spec_hash") if isinstance(metrics, Mapping) else None
+                if spec_hash:
+                    try:
+                        conn.execute(
+                            """
+                            UPDATE strategy_proposals
+                            SET status = 'RETIRED',
+                                failure_reason = %s,
+                                updated_at = NOW()
+                            WHERE spec_hash = %s
+                            """,
+                            (post_mortem, str(spec_hash)),
+                        )
+                    except Exception:
+                        logger.debug(
+                            "Skipping strategy_proposals post-mortem update",
+                            exc_info=True,
+                        )
+
+        try:
+            from core.pod_dispatcher import update_seat_scorecard
+
+            update_seat_scorecard(db_pool, "#4", "shadow_retirement")
+        except Exception:
+            logger.debug("Skipping #4 scorecard update on shadow retirement", exc_info=True)
+
+        woke_alpha = False
+        if wake_alpha_fn is not None:
+            try:
+                wake_alpha_fn(candidate=cand, reason=post_mortem, now_utc=now_utc)
+                woke_alpha = True
+            except Exception:
+                logger.warning("Failed to wake #2 Alpha on candidate retirement", exc_info=True)
+
+        return {
+            "evaluated": True,
+            "candidate_id": cid,
+            "action": "RETIRED",
+            "status": "RETIRED",
+            "post_mortem": post_mortem,
+            "woke_alpha": woke_alpha,
+            "dossier_sent": False,
+            **stats,
+        }
+
+    if (
+        closed_count >= WINNER_MIN_TRADES
+        and pf >= WINNER_MIN_PF
+        and max_dd_pips < WINNER_MAX_DD_PIPS
+    ):
+        already_winner = prev_status.upper() == "WINNER_CANDIDATE"
+        if not already_winner and db_pool is not None and cid:
+            with db_pool.connection() as conn:
+                conn.execute(
+                    """
+                    UPDATE paper_candidates
+                    SET status = 'WINNER_CANDIDATE'
+                    WHERE candidate_id = %s
+                    """,
+                    (cid,),
+                )
+            try:
+                from core.pod_dispatcher import update_seat_scorecard
+
+                update_seat_scorecard(db_pool, "#4", "shadow_win")
+            except Exception:
+                logger.debug("Skipping #4 scorecard update on shadow win", exc_info=True)
+
+        dossier_sent = False
+        if not already_winner and send_telegram_fn is not None:
+            from bot.telegram_cards import format_shadow_winner_dossier_card
+
+            dossier_html = format_shadow_winner_dossier_card(cand, stats)
+            try:
+                send_telegram_fn(dossier_html, parse_mode="HTML")
+            except TypeError:
+                send_telegram_fn(dossier_html)
+            dossier_sent = True
+
+        return {
+            "evaluated": True,
+            "candidate_id": cid,
+            "action": "WINNER_CANDIDATE",
+            "status": "WINNER_CANDIDATE",
+            "dossier_sent": dossier_sent,
+            "woke_alpha": False,
+            **stats,
+        }
+
+    return {
+        "evaluated": True,
+        "candidate_id": cid,
+        "action": "HOLD",
+        "status": prev_status,
+        "dossier_sent": False,
+        "woke_alpha": False,
+        **stats,
+    }
+
+
 def _row_to_trade(row: Any) -> dict[str, Any] | None:
     if row is None:
         return None
@@ -593,6 +1021,7 @@ class ShadowTracker:
         bar_fetcher: Callable[[str, datetime], Sequence[OhlcBar]] | None = None,
         now_fn: Callable[[], datetime] | None = None,
         http_client: httpx.Client | None = None,
+        wake_alpha_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.db_pool = db_pool
         self.settings = settings or get_settings()
@@ -600,11 +1029,13 @@ class ShadowTracker:
         self.bar_fetcher = bar_fetcher
         self.now_fn = now_fn or (lambda: datetime.now(UTC))
         self.http_client = http_client
+        self.wake_alpha_fn = wake_alpha_fn
 
         self._bars_5m: deque[OhlcBar] = deque(maxlen=MAX_BUFFER_BARS)
         self._bars_15m: deque[OhlcBar] = deque(maxlen=MAX_BUFFER_BARS)
         self._last_processed_ts: dict[str, datetime | None] = {"5m": None, "15m": None}
         self._last_daily_summary_date: date | None = None
+        self._last_cutoff_eval_date: date | None = None
 
     def _emit_telegram(self, html_text: str) -> None:
         if self.send_telegram_fn is None:
@@ -773,6 +1204,41 @@ class ShadowTracker:
             ).fetchone()
         return _row_to_trade(row)
 
+    def _has_duplicate_trade_signal(
+        self,
+        *,
+        entry_time_utc: datetime,
+        direction: str,
+        entry_price: float,
+        stop_loss: float,
+        take_profit: float,
+    ) -> bool:
+        """Block two candidates from opening identical timestamp+side+entry+sl+tp trades."""
+        if self.db_pool is None:
+            return False
+        sql = """
+            SELECT trade_id
+            FROM paper_trades
+            WHERE entry_time_utc = %s
+              AND direction = %s
+              AND entry_price = %s
+              AND stop_loss = %s
+              AND take_profit = %s
+            LIMIT 1
+        """
+        with self.db_pool.connection() as conn:
+            row = conn.execute(
+                sql,
+                (
+                    _ensure_utc(entry_time_utc),
+                    direction.upper(),
+                    round(entry_price, 2),
+                    round(stop_loss, 2),
+                    round(take_profit, 2),
+                ),
+            ).fetchone()
+        return row is not None
+
     def _open_trade(
         self,
         *,
@@ -782,22 +1248,36 @@ class ShadowTracker:
         bar: OhlcBar,
         stop_pips: float,
         rr_target: float,
+        candidate: Mapping[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        raw_price = float(bar.close)
-        cost_delta = pips_to_price(SHADOW_TOTAL_COST_PIPS)
-        stop_delta = pips_to_price(stop_pips)
-        tp_delta = pips_to_price(stop_pips * rr_target)
-
-        if direction == "LONG":
-            entry_price = round(raw_price + cost_delta, 2)
-            stop_loss = round(raw_price - stop_delta, 2)
-            take_profit = round(raw_price + tp_delta, 2)
-        else:
-            entry_price = round(raw_price - cost_delta, 2)
-            stop_loss = round(raw_price + stop_delta, 2)
-            take_profit = round(raw_price - tp_delta, 2)
-
         bar_ts = _ensure_utc(bar.ts)
+        if candidate is not None:
+            session_start_utc, session_end_utc = resolve_candidate_session_bounds(candidate)
+            if not is_within_session_utc(bar_ts, session_start_utc, session_end_utc):
+                return None
+
+        entry_price, stop_loss, take_profit = _compute_trade_levels(
+            direction=direction,
+            raw_price=float(bar.close),
+            stop_pips=stop_pips,
+            rr_target=rr_target,
+        )
+        if self._has_duplicate_trade_signal(
+            entry_time_utc=bar_ts,
+            direction=direction,
+            entry_price=entry_price,
+            stop_loss=stop_loss,
+            take_profit=take_profit,
+        ):
+            logger.info(
+                "Blocked duplicate #6C signal for candidate %s (%s %s @ %.2f)",
+                candidate_id[:8],
+                direction,
+                bar_ts.isoformat(),
+                entry_price,
+            )
+            return None
+
         trade_id = str(uuid4())
         sql = f"""
             INSERT INTO paper_trades (
@@ -876,17 +1356,18 @@ class ShadowTracker:
         bar: OhlcBar,
         candidates: Sequence[Mapping[str, Any]],
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        from bot.telegram_cards import format_shadow_trade_alert
-
         opened: list[dict[str, Any]] = []
         closed: list[dict[str, Any]] = []
 
+        cand_map: dict[str, Mapping[str, Any]] = {
+            str(cand["candidate_id"]): cand for cand in candidates
+        }
         cand_tf_map: dict[str, str] = {}
         for cand in candidates:
             _, tf, _ = resolve_candidate_config(cand)
             cand_tf_map[str(cand["candidate_id"])] = tf
 
-        # 1. Update OPEN trades first
+        # 1. Update OPEN trades first (silent to Postgres; no per-trade Telegram alerts)
         open_trades = self._list_open_trades()
         open_candidate_ids: set[str] = set()
         for trade in open_trades:
@@ -896,13 +1377,21 @@ class ShadowTracker:
                 closed_trade = self._evaluate_open_trade_against_bar(trade, bar)
                 if closed_trade is not None:
                     closed.append(closed_trade)
-                    self._emit_telegram(format_shadow_trade_alert(closed_trade, event="CLOSED"))
+                    if cid in cand_map:
+                        evaluate_shadow_candidate_health(
+                            self.db_pool,
+                            cand_map[cid],
+                            now_utc=_ensure_utc(bar.ts),
+                            send_telegram_fn=self.send_telegram_fn,
+                            wake_alpha_fn=self.wake_alpha_fn,
+                        )
                     continue
             open_candidate_ids.add(cid)
 
         # 2. Evaluate ACTIVE candidates for new entries on this bar's timeframe
         bars_5m_list = list(self._bars_5m)
         bars_15m_list = list(self._bars_15m)
+        seen_signals: set[tuple[str, str, float, float, float]] = set()
         for cand in candidates:
             cid = str(cand["candidate_id"])
             if cid in open_candidate_ids:
@@ -913,18 +1402,37 @@ class ShadowTracker:
             signal = evaluate_candidate_signal(cand, bars_5m_list, bars_15m_list, bar)
             if signal is None:
                 continue
+            direction = str(signal["direction"])
+            stop_pips = float(signal["stop_pips"])
+            rr_target = float(signal["rr_target"])
+            entry_price, stop_loss, take_profit = _compute_trade_levels(
+                direction=direction,
+                raw_price=float(bar.close),
+                stop_pips=stop_pips,
+                rr_target=rr_target,
+            )
+            sig_key = (
+                _ensure_utc(bar.ts).isoformat(),
+                direction.upper(),
+                entry_price,
+                stop_loss,
+                take_profit,
+            )
+            if sig_key in seen_signals:
+                continue
             new_trade = self._open_trade(
                 candidate_id=cid,
                 archetype=str(signal["archetype"]),
-                direction=str(signal["direction"]),
+                direction=direction,
                 bar=bar,
-                stop_pips=float(signal["stop_pips"]),
-                rr_target=float(signal["rr_target"]),
+                stop_pips=stop_pips,
+                rr_target=rr_target,
+                candidate=cand,
             )
             if new_trade is not None:
+                seen_signals.add(sig_key)
                 opened.append(new_trade)
                 open_candidate_ids.add(cid)
-                self._emit_telegram(format_shadow_trade_alert(new_trade, event="OPENED"))
 
         return opened, closed
 
@@ -985,6 +1493,22 @@ class ShadowTracker:
             opened_all.extend(opened)
             closed_all.extend(closed)
 
+        health_reports: list[dict[str, Any]] = []
+        if is_flat_cutoff_utc(utc_now) and self._last_cutoff_eval_date != utc_now.date():
+            self._last_cutoff_eval_date = utc_now.date()
+            closed_cids = {str(t.get("candidate_id") or "") for t in closed_all}
+            for cand in candidates:
+                if str(cand.get("candidate_id") or "") not in closed_cids:
+                    health_reports.append(
+                        evaluate_shadow_candidate_health(
+                            self.db_pool,
+                            cand,
+                            now_utc=utc_now,
+                            send_telegram_fn=self.send_telegram_fn,
+                            wake_alpha_fn=self.wake_alpha_fn,
+                        )
+                    )
+
         summary_sent = self.maybe_send_daily_summary(utc_now, force=False)
         return {
             "skipped": False,
@@ -993,6 +1517,7 @@ class ShadowTracker:
             "new_bars_15m": len(new_15m),
             "opened": opened_all,
             "closed": closed_all,
+            "health_reports": health_reports,
             "daily_summary_sent": summary_sent,
         }
 

@@ -230,3 +230,117 @@ def handle_promote_callback(
         "reply": confirmation_html,
         "llm_invoked": False,
     }
+
+
+def handle_merge_callback(
+    data: str,
+    *,
+    db_pool: Any | None = None,
+    ledger: LedgerRepository | None = None,
+    chat_id: str | int,
+    message_id: int | None = None,
+    original_text: str | None = None,
+    telegram_bridge: Any | None = None,
+    callback_query_id: str = "",
+    merge_runner: Any | None = None,
+    cleanup_runner: Any | None = None,
+) -> dict[str, Any]:
+    """Process `merge:{approve|reject}:{merge_id}` Track B 3/4 quorum callbacks."""
+    from core.pod_dispatcher import approve_and_merge_forge_packet, reject_forge_merge_packet
+
+    parts = (data or "").split(":", 2)
+    if (
+        len(parts) != 3
+        or parts[0] != "merge"
+        or parts[1] not in {"approve", "reject"}
+        or not parts[2]
+    ):
+        if telegram_bridge is not None and callback_query_id:
+            telegram_bridge.answer_callback_query(
+                callback_query_id,
+                text="Unsupported merge action.",
+            )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": "merge:unknown",
+            "llm_invoked": False,
+        }
+
+    action = parts[1]
+    merge_id = parts[2].strip()
+    if action == "approve":
+        outcome = approve_and_merge_forge_packet(
+            merge_id,
+            db_pool=db_pool,
+            ledger=ledger,
+            merge_runner=merge_runner,
+        )
+        task_short = str(outcome.get("enqueued_task_id") or "")[:8]
+        err_msg = outcome.get("error") or outcome.get("reason") or "unknown"
+        footer_text = (
+            f"✅ Merged 3/4 & Enqueued #5 Chronos ({task_short})"
+            if outcome.get("ok")
+            else f"⚠️ Merge failed: {err_msg}"
+        )
+    else:
+        outcome = reject_forge_merge_packet(
+            merge_id,
+            db_pool=db_pool,
+            cleanup_runner=cleanup_runner,
+        )
+        footer_text = (
+            "❌ Merge Rejected by #0 Demon (worktree cleaned)"
+            if outcome.get("ok")
+            else f"⚠️ Reject failed: {outcome.get('error') or 'unknown'}"
+        )
+
+    if not outcome.get("found", True):
+        if telegram_bridge is not None and callback_query_id:
+            telegram_bridge.answer_callback_query(
+                callback_query_id,
+                text=f"Merge packet {merge_id[:8]} not found.",
+            )
+        return {
+            "ok": True,
+            "authorized": True,
+            "update_type": "callback_query",
+            "action": f"merge:{action}",
+            "merge_id": merge_id,
+            "found": False,
+            "llm_invoked": False,
+        }
+
+    updated_text = update_card_footer(original_text, footer_text)
+    if telegram_bridge is not None:
+        if callback_query_id:
+            telegram_bridge.answer_callback_query(callback_query_id, text=footer_text[:200])
+        if message_id is not None and hasattr(telegram_bridge, "edit_message_text"):
+            telegram_bridge.edit_message_text(
+                updated_text,
+                chat_id=chat_id,
+                message_id=int(message_id),
+                parse_mode="HTML",
+                reply_markup={"inline_keyboard": []},
+            )
+        else:
+            telegram_bridge.send_message(
+                updated_text,
+                chat_id=chat_id,
+                parse_mode="HTML",
+            )
+
+    return {
+        "ok": True,
+        "authorized": True,
+        "update_type": "callback_query",
+        "action": f"merge:{action}",
+        "merge_id": merge_id,
+        "found": True,
+        "merged": bool(outcome.get("merged")),
+        "enqueued_task_id": outcome.get("enqueued_task_id"),
+        "footer": footer_text,
+        "reply": updated_text,
+        "llm_invoked": False,
+    }

@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from core.pod_dispatcher import PodExecutionResult
+from core.pod_dispatcher import PodExecutionResult, validate_lineage_equality
 from core.seat_router import SeatResponse, SeatRouter
 
 VERITAS_SEAT_ID = "6"
@@ -124,6 +124,7 @@ class QaVerdict:
     cost_usd: float
     task_status: str
     override_outcome_status: str | None = None
+    lineage: dict[str, Any] | None = None
 
 
 def _first_col(row: Any) -> Any:
@@ -368,6 +369,26 @@ async def run_blind_qa(
                 }
             )
 
+    if seat_id == QUANT_SEAT_ID:
+        lineage_ok, lineage_err = validate_lineage_equality(execution.artifact_json)
+        if not lineage_ok:
+            passed = False
+            if not any(d.get("code") == "lineage_mismatch" for d in defects):
+                defects.append(
+                    {
+                        "severity": "critical",
+                        "code": "lineage_mismatch",
+                        "detail": str(lineage_err or "Lineage equality check failed.")[:120],
+                    }
+                )
+
+    raw_lineage = (
+        execution.artifact_json.get("lineage")
+        if isinstance(execution.artifact_json, Mapping)
+        else None
+    )
+    lineage_copy = dict(raw_lineage) if isinstance(raw_lineage, Mapping) else None
+
     total_latency_ms = int(veritas_resp.latency_ms)
     total_cost_usd = float(veritas_resp.cost_usd)
     red_team_notes: str | None = None
@@ -405,6 +426,7 @@ async def run_blind_qa(
         latency_ms=total_latency_ms,
         cost_usd=round(total_cost_usd, 6),
         task_status=task_status,
+        lineage=lineage_copy,
     )
 
     qa_id, override_outcome_status = _persist_qa_verdict(db_pool=db_pool, verdict=draft)
@@ -422,4 +444,5 @@ async def run_blind_qa(
         cost_usd=draft.cost_usd,
         task_status=draft.task_status,
         override_outcome_status=override_outcome_status,
+        lineage=draft.lineage,
     )

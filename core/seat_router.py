@@ -135,7 +135,7 @@ _SEAT_POD_MAP: dict[str, str] = {
     "#0": "sovereign",
     "+1": "front_office",
     "#1": "architecture",
-    "#2": "career",
+    "#2": "quant",
     "#3": "engineering",
     "#4": "quant",
     "#5": "quant",

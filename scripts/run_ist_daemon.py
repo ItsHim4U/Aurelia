@@ -173,6 +173,7 @@ def run_daemon_tick(
     pod_worker_hook: Callable[[], Any] | None = None,
     daily_report_hook: Callable[[datetime], Any] | None = None,
     shadow_tracker_hook: Callable[[datetime], Any] | None = None,
+    alpha_ideation_hook: Callable[[datetime], Any] | None = None,
 ) -> dict[str, Any]:
     """Execute one IST schedule evaluation + Telegram poll tick."""
     ist_date_str = now_ist.date().isoformat()
@@ -225,6 +226,12 @@ def run_daemon_tick(
             shadow_tick_result = shadow_tracker_hook(now_ist)
         except Exception as exc:  # pragma: no cover - defensive background sweep
             logger.warning("ShadowTracker tick hook failed: %s", exc)
+    alpha_ideation_result: Any = None
+    if alpha_ideation_hook is not None:
+        try:
+            alpha_ideation_result = alpha_ideation_hook(now_ist)
+        except Exception as exc:  # pragma: no cover - defensive background sweep
+            logger.warning("Alpha ideation hook failed: %s", exc)
     return {
         "ist_date": ist_date_str,
         "executed_jobs": executed_jobs,
@@ -232,6 +239,7 @@ def run_daemon_tick(
         "pod_cycle": pod_cycle_result,
         "daily_report": daily_report_result,
         "shadow_tick": shadow_tick_result,
+        "alpha_ideation": alpha_ideation_result,
     }
 
 
@@ -272,19 +280,48 @@ def run_daemon(
         pod_worker_hook: Callable[[], Any] | None = None
         daily_report_hook: Callable[[datetime], Any] | None = None
         shadow_tracker_hook: Callable[[datetime], Any] | None = None
+        alpha_ideation_hook: Callable[[datetime], Any] | None = None
         if db_pool is not None:
             from aurelia.shadow_tracker import ShadowTracker
             from bot.luna_fast_lane import _run_awaitable_sync
             from core.daily_ledger_report import run_scheduled_daily_report
             from core.nova_gate import process_queued_luna_tasks
-            from core.pod_dispatcher import run_pod_cycle
+            from core.pod_dispatcher import (
+                run_pod_cycle,
+                trigger_alpha_ideation_if_slot_open,
+            )
             from core.seat_router import SeatRouter
 
             pod_seat_router = SeatRouter(db_pool=db_pool, settings=active_settings)
+
+            async def _alpha_wake_async(
+                *,
+                wake_reason: str | None = None,
+                now_utc: datetime | None = None,
+            ) -> Any:
+                try:
+                    return await trigger_alpha_ideation_if_slot_open(
+                        db_pool,
+                        pod_seat_router,
+                        now_utc=now_utc,
+                        wake_reason=wake_reason,
+                    )
+                finally:
+                    await pod_seat_router.aclose()
+
+            def _wake_alpha(**kwargs: Any) -> Any:
+                return _run_awaitable_sync(
+                    _alpha_wake_async(
+                        wake_reason=kwargs.get("reason"),
+                        now_utc=kwargs.get("now_utc"),
+                    )
+                )
+
             shadow_tracker = ShadowTracker(
                 db_pool=db_pool,
                 settings=active_settings,
                 send_telegram_fn=active_bridge.send_message,
+                wake_alpha_fn=_wake_alpha,
             )
             last_shadow_tick_utc: datetime | None = None
 
@@ -330,10 +367,19 @@ def run_daemon(
                 last_shadow_tick_utc = current_utc
                 return shadow_tracker.tick(now_utc=current_utc)
 
+            def _run_alpha_ideation(current_ist: datetime) -> Any:
+                return _run_awaitable_sync(
+                    _alpha_wake_async(
+                        wake_reason="daemon_slot_check",
+                        now_utc=current_ist.astimezone(UTC),
+                    )
+                )
+
             nova_worker_hook = _run_nova_sweep
             pod_worker_hook = _run_pod_sweep
             daily_report_hook = _run_daily_report
             shadow_tracker_hook = _run_shadow_tick
+            alpha_ideation_hook = _run_alpha_ideation
 
         try:
             while max_iterations is None or iteration < max_iterations:
@@ -355,6 +401,7 @@ def run_daemon(
                     pod_worker_hook=pod_worker_hook,
                     daily_report_hook=daily_report_hook,
                     shadow_tracker_hook=shadow_tracker_hook,
+                    alpha_ideation_hook=alpha_ideation_hook,
                 )
                 tick_summaries.append(tick_result)
 

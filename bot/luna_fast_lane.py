@@ -114,6 +114,8 @@ _SEAT_ALIASES: dict[str, str] = {
     "#1 nova": "#1",
     "#2": "#2",
     "2": "#2",
+    "alpha": "#2",
+    "#2 alpha": "#2",
     "atlas": "#2",
     "#2 atlas": "#2",
     "#3": "#3",
@@ -178,7 +180,7 @@ FAST_LANE_CHAT_SYSTEM_PROMPT = (
     "outputs, <org_state>, and multi-turn chat history.\n"
     "- Seat Accountability: Hold the exact responsible seat accountable using the finalized "
     "roster — #0 Demon (Sovereign Lead, 2 votes), +1 Luna (Router/Chief of Staff), #1 Nova "
-    "(Principal Engineer, 1 vote), #2 Atlas (Strategy/Learning), #3 Sylvie (CTO & GitHub Ops, "
+    "(Principal Engineer, 1 vote), #2 Alpha (XAU Strategy Architect), #3 Sylvie (CTO & GitHub Ops, "
     "1 vote), #4 Aegis (XAU Desk Lead), #5 Chronos (XAU Backtest Runner), #6 Veritas (QA & "
     "Security Auditor), #7 Pulse (Ops & Telemetry), #8 Forge (Sandbox Builder), plus pool_fast "
     "and pool_deep (and Red-Team / #6C ShadowTracker).\n"
@@ -213,7 +215,7 @@ LUNA_OPENAI_TOOLS: list[dict[str, Any]] = [
                     "seat": {
                         "type": "string",
                         "description": (
-                            "Target seat or pool: '#0 Demon', '+1 Luna', '#1 Nova', '#2 Atlas', "
+                            "Target seat or pool: '#0 Demon', '+1 Luna', '#1 Nova', '#2 Alpha', "
                             "'#3 Sylvie', '#4 Aegis', '#5 Chronos', '#6 Veritas', '#7 Pulse', "
                             "'#8 Forge', 'pool_fast', 'pool_deep', 'Red-Team', or "
                             "'#6C ShadowTracker'."
@@ -702,6 +704,30 @@ def build_luna_org_context(
         )
     else:
         lines.append("Shadow #6C: unavailable (no DB pool or tracker offline)")
+
+    # Live seat_scorecards summary
+    db_pool = getattr(ledger, "_pool", None)
+    if db_pool is not None:
+        try:
+            from core.pod_dispatcher import get_seat_scorecards
+
+            scorecards = get_seat_scorecards(db_pool)
+        except Exception:
+            scorecards = []
+        if scorecards:
+            sc_parts: list[str] = []
+            for sc in scorecards:
+                strict_tag = ", STRICT_MODE=ON" if sc.get("strict_mode") else ""
+                sc_parts.append(
+                    f"{sc.get('seat_id')} {sc.get('seat_name')}("
+                    f"app={sc.get('approvals', 0)}, "
+                    f"caught={sc.get('rejections_caught', 0)}, "
+                    f"wins={sc.get('shadow_wins', 0)}, "
+                    f"ret={sc.get('shadow_retirements', 0)}, "
+                    f"fail_streak={sc.get('consecutive_failures', 0)}"
+                    f"{strict_tag})"
+                )
+            lines.append("Lead Scorecards: " + "; ".join(sc_parts))
 
     # Last 5 pod_runs (Postgres) or open tasks (InMemory fallback)
     pod_runs = _fetch_recent_pod_runs(ledger, limit=5)

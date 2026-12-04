@@ -188,6 +188,7 @@ def build_nova_brief(task_row: dict[str, Any], db_pool: Any | None) -> dict[str,
     active_running_tasks = 0
     daily_cap_usd = NOVA_DEFAULT_DAILY_CAP_USD
     today_spend_usd = 0.0
+    aegis_strict_mode = False
 
     if db_pool is not None:
         with db_pool.connection() as conn:
@@ -215,6 +216,15 @@ def build_nova_brief(task_row: dict[str, Any], db_pool: Any | None) -> dict[str,
             if spend_row is not None:
                 today_spend_usd = float(_first_col(spend_row) or 0.0)
 
+            try:
+                strict_row = conn.execute(
+                    "SELECT strict_mode FROM seat_scorecards WHERE seat_id = '#4' LIMIT 1"
+                ).fetchone()
+                if strict_row is not None:
+                    aegis_strict_mode = bool(_first_col(strict_row))
+            except Exception:
+                aegis_strict_mode = False
+
     remaining_pod_budget_usd = round(max(0.0, daily_cap_usd - today_spend_usd), 6)
 
     return {
@@ -227,6 +237,7 @@ def build_nova_brief(task_row: dict[str, Any], db_pool: Any | None) -> dict[str,
         "daily_cap_usd": daily_cap_usd,
         "today_spend_usd": today_spend_usd,
         "remaining_pod_budget_usd": remaining_pod_budget_usd,
+        "aegis_strict_mode": aegis_strict_mode,
     }
 
 

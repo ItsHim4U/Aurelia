@@ -19,7 +19,7 @@ Authoritative definitions live in `src/aurelia/config.py` (`AURELIA_SEAT_ROSTER`
 | `#0` | **Demon** | Sovereign Lead / Final Decision Authority | `human` | — | `2` | Retains explicit veto & override |
 | `+1` | **Luna** | Front-Desk Router / Intake | `gpt-6-luna` | — | `0` | Telegram intake & routing |
 | `#1` | **Nova** | Principal Engineer | `qwen4-max` | `claude-sonnet-5.5` | `1` | Excluded from Daily Scrum; reviews EOD & pre-Board |
-| `#2` | **Atlas** | Strategy, Learning & Career | `glm-5.3-flash` | — | `0` | Reports to `#7` in Daily Scrum |
+| `#2` | **Alpha** | XAU Strategy Architect | `glm-5.3` | `claude-sonnet-5.5` | `0` | Ideates XAU strategy proposals into `strategy_proposals` |
 | `#3` | **Sylvie** | CTO & GitHub Ops | `gpt-5.6-sol` | `claude-sonnet-5.5` | `1` | >250K token overflow triggers escalation |
 | `#4` | **Aegis** | XAU Desk Lead | `deepseek-v4-pro` | — | `0` | Context-isolated from `/dev` logs & PR diffs |
 | `#5` | **Chronos** | XAU Backtest Runner | `gemini-3.8-flash` | — | `0` | Strictly `batch_only=True` |

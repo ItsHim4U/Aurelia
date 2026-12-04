@@ -134,6 +134,11 @@ IMPLEMENTED_ARCHETYPES: frozenset[str] = frozenset(
     }
 )
 
+
+def is_archetype_implemented(archetype: str) -> bool:
+    """Return True if `archetype` has a real OHLC simulator in `IMPLEMENTED_ARCHETYPES`."""
+    return (archetype or "").strip().lower() in IMPLEMENTED_ARCHETYPES
+
 TIMEFRAME_PROFILES: dict[str, dict[str, float]] = {
     "1m": {"volatility_scale": math.sqrt(1.0 / 15.0), "bar_scale": 15.0, "signal_scale": 0.25},
     "5m": {"volatility_scale": math.sqrt(5.0 / 15.0), "bar_scale": 3.0, "signal_scale": 0.5},

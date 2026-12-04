@@ -452,7 +452,10 @@ def test_build_pod_delivery_keyboard_and_pod_cycle_delivery() -> None:
     task_id = "ba2ea87c-0000-4000-8000-000000000001"
     pool.luna_tasks[task_id] = {
         "task_id": task_id,
-        "user_prompt": "Run XAU 15m 1:2 R:R 120 trades",
+        "user_prompt": (
+            "STRAT_DAT_VA_15M_V1 volume_profile_va 15m "
+            "07:00-18:00 UTC 1:2 R:R 120 trades"
+        ),
         "intent_lane": "task_intake",
         "target_seat": "#4",
         "status": "approved",
@@ -465,13 +468,14 @@ def test_build_pod_delivery_keyboard_and_pod_cycle_delivery() -> None:
         payload = json.loads(request.content.decode("utf-8"))
         sys_prompt = str((payload.get("messages") or [{}])[0].get("content") or "")
         model = str(payload.get("model") or "")
-        if "Seat #4 (Quant" in sys_prompt:
+        if "Seat #4" in sys_prompt:
             content = json.dumps(
                 {
                     "symbol": "XAU/USD",
+                    "archetype": "volume_profile_va",
                     "timeframe": "15m",
-                    "session_utc": "00:00-06:00",
-                    "entry_rule": "Asian range breakout",
+                    "session_utc": "07:00-18:00 UTC",
+                    "entry_rule": "Volume Profile VA breakout",
                     "exit_rule": "1:2 R:R",
                     "min_trades": 120,
                     "rr_target": 2.0,
@@ -479,7 +483,7 @@ def test_build_pod_delivery_keyboard_and_pod_cycle_delivery() -> None:
                     "slippage_points": 3.0,
                 }
             )
-        elif "Seat #5 (Engine-5" in sys_prompt:
+        elif "Seat #5" in sys_prompt:
             content = "XAU/USD 15m: 120 trades, PF 1.26, DD 26.47%"
         elif "Seat #6 (Veritas" in sys_prompt:
             content = json.dumps({"passed": True, "defects": []})
@@ -609,3 +613,107 @@ def test_promote_callback_and_commands() -> None:
     assert len(items) == 1
     assert items[0]["status"] == "promoted"
     assert promote_paper_candidate("nonexistent", pool) is None
+
+
+def test_paper_promotion_blocks_lineage_mismatch() -> None:
+    pool = _FakePaperDbPool()
+    task_id = "deadbeef-0000-4000-8000-000000000002"
+    execution = PodExecutionResult(
+        execution_id="exec-lineage",
+        task_id=task_id,
+        seat_id="4",
+        persona_used="Aegis -> Chronos",
+        model_used="deepseek-v4-pro -> gemini-3.8-flash",
+        is_standby=False,
+        effective_spec="volume_profile_va 15m",
+        artifact_json={
+            "archetype": "volume_profile_va",
+            "timeframe": "15m",
+            "spec_hash": "hash-abc",
+            "git_head": "deadbeef1234",
+            "lineage": {
+                "spec_hash": "hash-abc",
+                "archetype": "volume_profile_va",
+                "timeframe": "15m",
+                "git_head": "deadbeef1234",
+            },
+            "strategy_spec": {
+                "archetype": "volume_profile_va",
+                "timeframe": "15m",
+                "spec_hash": "hash-abc",
+                "git_head": "deadbeef1234",
+            },
+            "backtest_metrics": {
+                "archetype": "volume_profile_va",
+                "timeframe": "15m",
+                "spec_hash": "hash-abc",
+                "git_head": "deadbeef1234",
+                "trade_count": 130,
+                "profit_factor": 1.35,
+                "max_drawdown_pct": 12.0,
+            },
+        },
+        summary_text="130 trades",
+        latency_ms=100,
+        cost_usd=0.001,
+    )
+
+    # Matching lineage passes
+    qa_match = QaVerdict(
+        qa_id="qa-1",
+        task_id=task_id,
+        execution_id="exec-lineage",
+        qa_persona="Veritas",
+        qa_model="glm-5.3",
+        is_standby=False,
+        passed=True,
+        defects=[],
+        red_team_notes="Watch rollover spread.",
+        latency_ms=50,
+        cost_usd=0.0002,
+        task_status="done",
+        lineage={
+            "spec_hash": "hash-abc",
+            "archetype": "volume_profile_va",
+            "timeframe": "15m",
+            "git_head": "deadbeef1234",
+        },
+    )
+    ok_cand = evaluate_and_register_paper_candidate(
+        {"task_id": task_id, "user_prompt": "volume_profile_va"},
+        execution,
+        qa_match,
+        pool,
+    )
+    assert ok_cand is not None
+
+    # Tampered QA spec_hash is rejected
+    qa_mismatch = QaVerdict(
+        qa_id="qa-2",
+        task_id=task_id,
+        execution_id="exec-lineage",
+        qa_persona="Veritas",
+        qa_model="glm-5.3",
+        is_standby=False,
+        passed=True,
+        defects=[],
+        red_team_notes="Watch rollover spread.",
+        latency_ms=50,
+        cost_usd=0.0002,
+        task_status="done",
+        lineage={
+            "spec_hash": "hash-DIFFERENT",
+            "archetype": "volume_profile_va",
+            "timeframe": "15m",
+            "git_head": "deadbeef1234",
+        },
+    )
+    assert (
+        evaluate_and_register_paper_candidate(
+            {"task_id": task_id, "user_prompt": "volume_profile_va"},
+            execution,
+            qa_mismatch,
+            pool,
+        )
+        is None
+    )

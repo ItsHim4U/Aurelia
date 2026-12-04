@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import html
 import re
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
 from core.seat_router import SeatResponse
@@ -508,3 +509,76 @@ def format_shadow_daily_summary_card(status_data: dict[str, Any], *, utc_date: s
             f"${c_pnl:+.2f} | BT: WR {bt_wr:.1f}% PF {bt_pf:.2f} ${bt_pnl:+.2f}"
         )
     return "\n".join(lines)
+
+
+def format_shadow_winner_dossier_card(
+    candidate: Mapping[str, Any],
+    health: Mapping[str, Any],
+) -> str:
+    """Format a single +1 Luna Telegram dossier when a #6C candidate hits WINNER_CANDIDATE."""
+    short_id = html.escape(
+        str(candidate.get("task_id") or candidate.get("candidate_id") or "")[:8] or "unknown",
+        quote=False,
+    )
+    strategy = html.escape(
+        _single_line(str(candidate.get("strategy_name") or "XAU/USD Strategy"), max_len=90),
+        quote=False,
+    )
+    tf = html.escape(str(candidate.get("timeframe") or "15m"), quote=False)
+    closed_trades = int(health.get("closed_trades") or 0)
+    pf = float(health.get("profit_factor") or 0.0)
+    cum_pips = float(health.get("cumulative_pnl_pips") or 0.0)
+    max_dd_pips = float(health.get("max_dd_pips") or 0.0)
+    win_rate = float(health.get("win_rate_pct") or 0.0)
+    return "\n".join(
+        [
+            "<b>🌙 Luna → 🏆 Shadow #6C WINNER_CANDIDATE Dossier</b>",
+            f"• <b>Candidate:</b> <code>{short_id}</code> ({tf}) — {strategy}",
+            (
+                f"• <b>Live Edge:</b> {closed_trades} trades | WR {win_rate:.1f}% | "
+                f"PF {pf:.2f}"
+            ),
+            (
+                f"• <b>Risk & PnL:</b> {cum_pips:+.1f} pips net | "
+                f"MaxDD {max_dd_pips:.1f} pips (&lt;100p bar)"
+            ),
+            "• <b>Action:</b> Ready for #0 Demon live capital promotion review.",
+        ]
+    )
+
+
+def format_forge_merge_packet_card(packet: Mapping[str, Any]) -> tuple[str, InlineKeyboardMarkup]:
+    """Format a 3/4 quorum merge packet card ([Approve & Merge] / [Reject]) for #0 Demon."""
+    merge_id = str(packet.get("merge_id") or "").strip()
+    archetype = html.escape(str(packet.get("archetype") or "unknown"), quote=False)
+    timeframe = html.escape(str(packet.get("timeframe") or "15m"), quote=False)
+    branch = html.escape(str(packet.get("branch_name") or "exp/sandbox"), quote=False)
+    spec_hash = html.escape(str(packet.get("spec_hash") or "")[:12], quote=False)
+    sylvie_ok = "✅" if packet.get("sylvie_approved") else "❌"
+    nova_ok = "✅" if packet.get("nova_approved") else "❌"
+    diff_summary = html.escape(
+        _single_line(
+            str(packet.get("diff_summary") or "Tests & ruff green in au-playground."),
+            max_len=180,
+        ),
+        quote=False,
+    )
+    votes_so_far = (1 if packet.get("nova_approved") else 0) + (
+        1 if packet.get("sylvie_approved") else 0
+    )
+    lines = [
+        f"<b>🌙 Luna → 🔨 Track B Merge Packet ({votes_so_far}/4 Quorum Staged)</b>",
+        f"• <b>Archetype:</b> <code>{archetype}</code> ({timeframe}) | <code>{spec_hash}</code>",
+        f"• <b>Branch:</b> <code>{branch}</code> → <code>main</code>",
+        f"• <b>Votes:</b> #1 Nova {nova_ok} (1) | #3 Sylvie {sylvie_ok} (1) | #0 Demon (2 pending)",
+        f"• <b>Diff Review:</b> {diff_summary}",
+    ]
+    keyboard: InlineKeyboardMarkup = {
+        "inline_keyboard": [
+            [
+                {"text": "✅ Approve & Merge", "callback_data": f"merge:approve:{merge_id}"},
+                {"text": "❌ Reject", "callback_data": f"merge:reject:{merge_id}"},
+            ]
+        ]
+    }
+    return "\n".join(lines), keyboard

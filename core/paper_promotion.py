@@ -126,9 +126,26 @@ def _extract_paper_metrics(artifact_json: Mapping[str, Any] | None) -> dict[str,
         "max_dd_pct": round(max_dd_pct, 2),
         "timeframe": timeframe,
     }
-    for opt_key in ("win_rate", "expectancy_usd", "net_pnl_usd", "max_drawdown_usd"):
-        if opt_key in metrics_block and metrics_block[opt_key] is not None:
-            extracted[opt_key] = metrics_block[opt_key]
+    for opt_key in (
+        "win_rate",
+        "expectancy_usd",
+        "net_pnl_usd",
+        "max_drawdown_usd",
+        "archetype",
+        "session_window",
+        "rr_ratio",
+        "spec_hash",
+        "git_head",
+    ):
+        val = metrics_block.get(opt_key)
+        if val is None:
+            val = artifact_json.get(opt_key, spec_map.get(opt_key))
+        if val is not None:
+            extracted[opt_key] = val
+
+    for bound_key in ("session_start_utc", "session_end_utc"):
+        if spec_map.get(bound_key) is not None:
+            extracted[bound_key] = spec_map[bound_key]
 
     return extracted
 
@@ -169,6 +186,21 @@ def evaluate_and_register_paper_candidate(
         return None
 
     artifact_json = getattr(execution, "artifact_json", None)
+    from core.pod_dispatcher import validate_lineage_equality
+
+    lineage_ok, lineage_err = validate_lineage_equality(
+        artifact_json,
+        task_row=task_row,
+        qa_verdict=qa_verdict,
+    )
+    if not lineage_ok:
+        logger.warning(
+            "Paper promotion blocked for task %s due to lineage mismatch: %s",
+            getattr(execution, "task_id", "?"),
+            lineage_err,
+        )
+        return None
+
     metrics = _extract_paper_metrics(artifact_json)
     if metrics is None:
         return None

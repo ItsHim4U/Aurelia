@@ -2,20 +2,31 @@
 
 from __future__ import annotations
 
+import hashlib
 import inspect
 import json
 import logging
 import os
 import re
+import subprocess
+import sys
+import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from aurelia.config import ESCALATION_MODEL, GOVERNANCE_QUORUM
+from aurelia.config import (
+    AURELIA_SEAT_ROSTER,
+    ESCALATION_MODEL,
+    GOVERNANCE_QUORUM,
+    normalize_roster_seat_key,
+)
 from aurelia.xau_backtester import (
     ALLOWED_RR_TARGETS,
     DEFAULT_SLIPPAGE_POINTS,
@@ -25,6 +36,7 @@ from aurelia.xau_backtester import (
     STRATEGY_ARCHETYPES,
     XAU_PIP_SIZE,
     XAU_POINT_SIZE,
+    is_archetype_implemented,
     pips_to_price,
     price_to_pips,
     simulate_xau_rr_strategy,
@@ -106,11 +118,36 @@ _TP_PIPS_RE = re.compile(
 
 QUANT_SEAT_ID = "4"
 ENGINE5_SEAT_ID = "5"
+ALPHA_SEAT_ID = "2"
 FORGE_SEAT_ID = "8"
 FORGE_MAX_RETRIES = 2
 FORGE_TARGET_REPO = "au-playground"
 FORGE_BRANCH_PREFIX = "exp/"
+ALPHA_MAX_ACTIVE_CANDIDATES = 3
+ALPHA_COOLDOWN_MINUTES = 30
+ALPHA_DAILY_CAP = 6
 SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"2", "3", "3B"})
+
+ALPHA_SYSTEM_PROMPT = """You are Seat #2 (Alpha, XAU Strategy Architect) for Aurelia.
+Propose ONE novel, testable XAU/USD trading strategy specification as strict JSON.
+Mandatory Guardrails:
+- Symbol: XAU/USD | 1 pip = $0.10 (100 pips = $10.00)
+- Hard daily flat cutoff: 20:45 UTC (session_end_utc MUST be <= 20:45)
+- Minimum sample size: >= 100 trades over 24-month Dukascopy 5m/15m data
+- NEVER propose `ny_po3_ifvg` (permanently DROPPED) or repeat any DROPPED/RETIRED spec.
+
+Respond ONLY with a single valid JSON object (no markdown, no prose):
+{
+  "archetype": "snake_case_archetype_name",
+  "timeframe": "1m | 5m | 15m | 30m | 1h",
+  "session_start_utc": "HH:MM",
+  "session_end_utc": "HH:MM",
+  "rr_ratio": 2.0,
+  "min_trades": 100,
+  "entry_rule": "Deterministic entry trigger",
+  "exit_rule": "Deterministic SL/TP and 20:45 UTC flat cutoff",
+  "rationale": "Concise structural edge hypothesis"
+}"""
 
 QUANT_SYSTEM_PROMPT = """You are Seat #4 (Aegis, XAU Desk Lead) for Aurelia.
 XAU/USD pip convention: 1 pip = $0.10 (100 pips = $10.00 move; $0.01 = 0.1 pip / 1 point).
@@ -180,6 +217,582 @@ def assert_dev_context_isolated(target_seat: str, payload_kind: str = "dev_log")
         raise ValueError(
             f"Developer pod isolation violation: cannot route {payload_kind!r} to Seat #4 (Aegis)."
         )
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def get_git_head_sha(repo_root: Path | None = None) -> str:
+    """Return current git HEAD SHA (or 'unknown' if unavailable)."""
+    cwd = (repo_root or _repo_root()).resolve()
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+        sha = (proc.stdout or "").strip()
+        if proc.returncode == 0 and sha:
+            return sha
+    except Exception:
+        logger.debug("git rev-parse HEAD failed", exc_info=True)
+    return "unknown"
+
+
+def parse_session_window_bounds(session_window: str) -> tuple[str, str]:
+    """Parse 'HH:MM-HH:MM UTC' into ('HH:MM', 'HH:MM')."""
+    cleaned = str(session_window or "").upper().replace("UTC", "").strip()
+    if "-" in cleaned:
+        left, right = [part.strip() for part in cleaned.split("-", 1)]
+        if re.fullmatch(r"\d{2}:\d{2}", left) and re.fullmatch(r"\d{2}:\d{2}", right):
+            return left, right
+    return "00:00", "20:45"
+
+
+def compute_canonical_spec_hash(spec: Mapping[str, Any]) -> str:
+    """Compute a deterministic canonical SHA-256 hash of a strategy specification."""
+    start_utc = str(spec.get("session_start_utc") or "").strip()
+    end_utc = str(spec.get("session_end_utc") or "").strip()
+    if not start_utc or not end_utc:
+        start_utc, end_utc = parse_session_window_bounds(
+            str(spec.get("session_window") or spec.get("session_utc") or "")
+        )
+    try:
+        rr_val = round(float(spec.get("rr_ratio") or spec.get("rr_target") or 2.0), 4)
+    except (TypeError, ValueError):
+        rr_val = 2.0
+    try:
+        min_trades = max(1, int(spec.get("min_trades") or 100))
+    except (TypeError, ValueError):
+        min_trades = 100
+
+    canonical = {
+        "archetype": str(spec.get("archetype") or "").strip().lower(),
+        "timeframe": str(spec.get("timeframe") or "").strip().lower(),
+        "session_start_utc": start_utc,
+        "session_end_utc": end_utc,
+        "rr_ratio": rr_val,
+        "min_trades": min_trades,
+        "entry_rule": " ".join(str(spec.get("entry_rule") or "").split()).lower(),
+        "exit_rule": " ".join(str(spec.get("exit_rule") or "").split()).lower(),
+    }
+    encoded = json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _timeframes_compatible(tf_a: str, tf_b: str, archetype: str | None) -> bool:
+    a = tf_a.strip().lower()
+    b = tf_b.strip().lower()
+    if a == b:
+        return True
+    if (archetype or "").strip().lower() == "ny_po3_ifvg" and "5m+15m" in {a, b}:
+        return a in {"5m", "15m", "5m+15m"} and b in {"5m", "15m", "5m+15m"}
+    return False
+
+
+def validate_lineage_equality(
+    artifact_json: Mapping[str, Any] | None,
+    *,
+    task_row: Mapping[str, Any] | None = None,
+    qa_verdict: Any | None = None,
+    expected_git_head: str | None = None,
+) -> tuple[bool, str | None]:
+    """Enforce spec_hash, archetype, timeframe, and git_head equality across pipeline stages."""
+    if not isinstance(artifact_json, Mapping):
+        return False, "Missing artifact_json for lineage check."
+
+    lineage = artifact_json.get("lineage")
+    lineage_map = lineage if isinstance(lineage, Mapping) else {}
+    spec = artifact_json.get("strategy_spec")
+    spec_map = spec if isinstance(spec, Mapping) else {}
+    metrics = artifact_json.get("backtest_metrics")
+    metrics_map = metrics if isinstance(metrics, Mapping) else {}
+
+    task_meta_raw = task_row.get("metadata") if isinstance(task_row, Mapping) else None
+    task_meta = task_meta_raw if isinstance(task_meta_raw, Mapping) else {}
+
+    qa_lineage_raw = getattr(qa_verdict, "lineage", None) if qa_verdict is not None else None
+    qa_lineage = qa_lineage_raw if isinstance(qa_lineage_raw, Mapping) else {}
+
+    has_lineage = bool(
+        lineage_map
+        or artifact_json.get("spec_hash")
+        or spec_map.get("spec_hash")
+        or metrics_map.get("spec_hash")
+        or qa_lineage
+    )
+
+    # Check archetype equality
+    arch_vals = [
+        str(v).strip().lower()
+        for v in (
+            lineage_map.get("archetype"),
+            artifact_json.get("archetype"),
+            spec_map.get("archetype"),
+            metrics_map.get("archetype"),
+            qa_lineage.get("archetype"),
+            task_meta.get("archetype"),
+        )
+        if v is not None and str(v).strip()
+    ]
+    if len(set(arch_vals)) > 1:
+        return False, f"Lineage archetype mismatch: {sorted(set(arch_vals))}"
+    resolved_arch = arch_vals[0] if arch_vals else None
+
+    # Check timeframe equality
+    tf_vals = [
+        str(v).strip().lower()
+        for v in (
+            lineage_map.get("timeframe"),
+            artifact_json.get("timeframe"),
+            spec_map.get("timeframe"),
+            metrics_map.get("timeframe"),
+            qa_lineage.get("timeframe"),
+            task_meta.get("timeframe"),
+        )
+        if v is not None and str(v).strip()
+    ]
+    if len(tf_vals) > 1:
+        anchor_tf = tf_vals[0]
+        for other_tf in tf_vals[1:]:
+            if not _timeframes_compatible(anchor_tf, other_tf, resolved_arch):
+                return False, f"Lineage timeframe mismatch: {tf_vals}"
+
+    if not has_lineage:
+        return True, None
+
+    # Check spec_hash equality
+    hash_vals = [
+        str(v).strip()
+        for v in (
+            lineage_map.get("spec_hash"),
+            artifact_json.get("spec_hash"),
+            spec_map.get("spec_hash"),
+            metrics_map.get("spec_hash"),
+            qa_lineage.get("spec_hash"),
+            task_meta.get("spec_hash"),
+        )
+        if v is not None and str(v).strip()
+    ]
+    if not hash_vals:
+        return False, "Missing spec_hash in lineage payload."
+    if len(set(hash_vals)) > 1:
+        return False, f"Lineage spec_hash mismatch: {sorted(set(hash_vals))}"
+
+    # Check git_head equality
+    head_vals = [
+        str(v).strip()
+        for v in (
+            lineage_map.get("git_head"),
+            artifact_json.get("git_head"),
+            spec_map.get("git_head"),
+            metrics_map.get("git_head"),
+            qa_lineage.get("git_head"),
+            task_meta.get("git_head"),
+            expected_git_head,
+        )
+        if v is not None and str(v).strip()
+    ]
+    if len(set(head_vals)) > 1:
+        return False, f"Lineage git_head mismatch: {sorted(set(head_vals))}"
+
+    return True, None
+
+
+def _row_to_scorecard(row: Any) -> dict[str, Any] | None:
+    if row is None:
+        return None
+    if isinstance(row, Mapping):
+        return {
+            "seat_id": str(row.get("seat_id") or ""),
+            "seat_name": str(row.get("seat_name") or ""),
+            "approvals": int(row.get("approvals") or 0),
+            "rejections_caught": int(row.get("rejections_caught") or 0),
+            "shadow_wins": int(row.get("shadow_wins") or 0),
+            "shadow_retirements": int(row.get("shadow_retirements") or 0),
+            "consecutive_failures": int(row.get("consecutive_failures") or 0),
+            "strict_mode": bool(row.get("strict_mode")),
+            "updated_at": row.get("updated_at"),
+        }
+    return {
+        "seat_id": str(row[0]),
+        "seat_name": str(row[1]),
+        "approvals": int(row[2] or 0),
+        "rejections_caught": int(row[3] or 0),
+        "shadow_wins": int(row[4] or 0),
+        "shadow_retirements": int(row[5] or 0),
+        "consecutive_failures": int(row[6] or 0),
+        "strict_mode": bool(row[7]),
+        "updated_at": row[8] if len(row) > 8 else None,
+    }
+
+
+def update_seat_scorecard(
+    db_pool: Any,
+    seat_id: str,
+    event: str,
+    *,
+    seat_name: str | None = None,
+) -> dict[str, Any] | None:
+    """Update `seat_scorecards` and toggle `strict_mode` on >= 3 consecutive failures."""
+    if db_pool is None:
+        return None
+    normalized_id = normalize_roster_seat_key(seat_id)
+    resolved_name = seat_name or str(
+        AURELIA_SEAT_ROSTER.get(normalized_id, {}).get("name") or normalized_id
+    )
+    ev = (event or "").strip().lower()
+
+    app_inc = 1 if ev in {"approval", "forge_pass"} else 0
+    rej_inc = 1 if ev == "rejection_caught" else 0
+    win_inc = 1 if ev == "shadow_win" else 0
+    ret_inc = 1 if ev == "shadow_retirement" else 0
+    is_failure = ev in {"qa_rejection", "shadow_retirement", "forge_fail"}
+    is_success = ev in {"approval", "shadow_win", "forge_pass"}
+
+    if is_failure:
+        consec_expr = "seat_scorecards.consecutive_failures + 1"
+        strict_expr = "(seat_scorecards.consecutive_failures + 1) >= 3"
+        init_consec = 1
+    elif is_success:
+        consec_expr = "0"
+        strict_expr = "FALSE"
+        init_consec = 0
+    else:
+        consec_expr = "seat_scorecards.consecutive_failures"
+        strict_expr = "seat_scorecards.strict_mode"
+        init_consec = 0
+
+    sql = f"""
+        INSERT INTO seat_scorecards (
+            seat_id, seat_name, approvals, rejections_caught,
+            shadow_wins, shadow_retirements, consecutive_failures, strict_mode, updated_at
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, FALSE, NOW())
+        ON CONFLICT (seat_id) DO UPDATE SET
+            seat_name = EXCLUDED.seat_name,
+            approvals = seat_scorecards.approvals + EXCLUDED.approvals,
+            rejections_caught = seat_scorecards.rejections_caught + EXCLUDED.rejections_caught,
+            shadow_wins = seat_scorecards.shadow_wins + EXCLUDED.shadow_wins,
+            shadow_retirements = seat_scorecards.shadow_retirements + EXCLUDED.shadow_retirements,
+            consecutive_failures = {consec_expr},
+            strict_mode = {strict_expr},
+            updated_at = NOW()
+        RETURNING seat_id, seat_name, approvals, rejections_caught,
+                  shadow_wins, shadow_retirements, consecutive_failures, strict_mode, updated_at
+    """
+    try:
+        with db_pool.connection() as conn:
+            row = conn.execute(
+                sql,
+                (
+                    normalized_id,
+                    resolved_name,
+                    app_inc,
+                    rej_inc,
+                    win_inc,
+                    ret_inc,
+                    init_consec,
+                ),
+            ).fetchone()
+        return _row_to_scorecard(row)
+    except Exception:
+        logger.debug(
+            "Skipping seat_scorecards update for %s (%s)", normalized_id, ev, exc_info=True
+        )
+        return None
+
+
+def get_seat_scorecards(db_pool: Any) -> list[dict[str, Any]]:
+    """Return all rows from `seat_scorecards` ordered by `seat_id`."""
+    if db_pool is None:
+        return []
+    sql = """
+        SELECT seat_id, seat_name, approvals, rejections_caught,
+               shadow_wins, shadow_retirements, consecutive_failures, strict_mode, updated_at
+        FROM seat_scorecards
+        ORDER BY seat_id ASC
+    """
+    try:
+        with db_pool.connection() as conn:
+            rows = conn.execute(sql).fetchall()
+    except Exception:
+        return []
+    cards: list[dict[str, Any]] = []
+    for row in rows or []:
+        parsed = _row_to_scorecard(row)
+        if parsed is not None:
+            cards.append(parsed)
+    return cards
+
+
+def is_seat_in_strict_mode(db_pool: Any, seat_id: str) -> bool:
+    """Return True if `seat_id` currently has `strict_mode = TRUE` in `seat_scorecards`."""
+    if db_pool is None:
+        return False
+    normalized_id = normalize_roster_seat_key(seat_id)
+    try:
+        with db_pool.connection() as conn:
+            row = conn.execute(
+                "SELECT strict_mode FROM seat_scorecards WHERE seat_id = %s LIMIT 1",
+                (normalized_id,),
+            ).fetchone()
+        if row is None:
+            return False
+        return bool(_first_col(row))
+    except Exception:
+        return False
+
+
+def _load_strategy_docs_context(docs_dir: Path | None = None) -> tuple[str, set[str]]:
+    """Load rules and DROPPED archetypes from `docs/strategies/`."""
+    resolved_dir = (docs_dir or (_repo_root() / "docs" / "strategies")).resolve()
+    dropped_archetypes: set[str] = {"ny_po3_ifvg"}
+    snippets: list[str] = [
+        "Guardrails: XAU/USD | 1 pip = $0.10 | 20:45 UTC daily flat cutoff | >= 100 trades.",
+        "Banned/DROPPED archetype: ny_po3_ifvg (permanently retired — never re-propose).",
+    ]
+    if resolved_dir.exists() and resolved_dir.is_dir():
+        for md_path in sorted(resolved_dir.glob("*.md")):
+            try:
+                content = md_path.read_text(encoding="utf-8")
+            except Exception:
+                continue
+            if "DROPPED" in content.upper():
+                for match in re.finditer(r"`([a-z0-9_]+)`", content):
+                    token = match.group(1).strip().lower()
+                    if token == "ny_po3_ifvg" or "po3" in token:
+                        dropped_archetypes.add(token)
+            snippets.append(f"[{md_path.name}]\n{content[:1200]}")
+    return "\n\n".join(snippets), dropped_archetypes
+
+
+def _parse_hhmm(raw: str) -> int | None:
+    m = re.fullmatch(r"(\d{2}):(\d{2})", (raw or "").strip())
+    if not m:
+        return None
+    hour, minute = int(m.group(1)), int(m.group(2))
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour * 60 + minute
+
+
+async def trigger_alpha_ideation_if_slot_open(
+    db_pool: Any,
+    router: SeatRouter | None = None,
+    *,
+    now_utc: datetime | None = None,
+    docs_dir: Path | None = None,
+    max_active_candidates: int = ALPHA_MAX_ACTIVE_CANDIDATES,
+    cooldown_minutes: int = ALPHA_COOLDOWN_MINUTES,
+    daily_cap: int = ALPHA_DAILY_CAP,
+    wake_reason: str | None = None,
+) -> dict[str, Any]:
+    """Wake #2 Alpha to propose a new XAU strategy iff active #6C < 3, cooldown/cap allow."""
+    if db_pool is None:
+        return {"triggered": False, "reason": "no_db_pool"}
+
+    utc_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    utc_day_start = utc_now.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    with db_pool.connection() as conn:
+        active_row = conn.execute(
+            """
+            SELECT COUNT(*)
+            FROM paper_candidates
+            WHERE LOWER(status) IN ('promoted', 'active')
+              AND NOT COALESCE(shadow_paused, FALSE)
+            """
+        ).fetchone()
+        active_count = int(_first_col(active_row) or 0) if active_row is not None else 0
+        if active_count >= max_active_candidates:
+            return {
+                "triggered": False,
+                "reason": "slots_full",
+                "active_count": active_count,
+            }
+
+        latest_row = conn.execute(
+            "SELECT created_at FROM strategy_proposals ORDER BY created_at DESC LIMIT 1"
+        ).fetchone()
+        if latest_row is not None and _first_col(latest_row) is not None:
+            latest_ts = _first_col(latest_row)
+            if isinstance(latest_ts, str):
+                latest_ts = datetime.fromisoformat(latest_ts)
+            if latest_ts.tzinfo is None:
+                latest_ts = latest_ts.replace(tzinfo=UTC)
+            else:
+                latest_ts = latest_ts.astimezone(UTC)
+            elapsed_sec = (utc_now - latest_ts).total_seconds()
+            if elapsed_sec < cooldown_minutes * 60:
+                return {
+                    "triggered": False,
+                    "reason": "cooldown_active",
+                    "seconds_remaining": int(cooldown_minutes * 60 - elapsed_sec),
+                }
+
+        daily_row = conn.execute(
+            "SELECT COUNT(*) FROM strategy_proposals WHERE created_at >= %s",
+            (utc_day_start,),
+        ).fetchone()
+        daily_count = int(_first_col(daily_row) or 0) if daily_row is not None else 0
+        if daily_count >= daily_cap:
+            return {
+                "triggered": False,
+                "reason": "daily_cap_reached",
+                "daily_count": daily_count,
+            }
+
+        failure_rows = conn.execute(
+            """
+            SELECT archetype, status, failure_reason
+            FROM strategy_proposals
+            WHERE status IN ('DROPPED', 'RETIRED')
+              AND failure_reason IS NOT NULL
+            ORDER BY updated_at DESC
+            LIMIT 8
+            """
+        ).fetchall()
+
+    docs_context, dropped_archetypes = _load_strategy_docs_context(docs_dir)
+    failure_lines: list[str] = []
+    for f_row in failure_rows or []:
+        if isinstance(f_row, Mapping):
+            f_arch = f_row.get("archetype")
+            f_status = f_row.get("status")
+            f_reason = f_row.get("failure_reason")
+        else:
+            f_arch, f_status, f_reason = f_row[0], f_row[1], f_row[2]
+        if f_reason:
+            failure_lines.append(f"- {f_arch} [{f_status}]: {f_reason}")
+
+    if router is None:
+        return {"triggered": False, "reason": "no_router"}
+
+    user_prompt = "\n".join(
+        [
+            f"Active #6C candidates: {active_count}/{max_active_candidates} (slot open).",
+            f"Wake reason: {wake_reason or 'scheduled_slot_check'}",
+            "Recent DROPPED/RETIRED failure reasons (DO NOT repeat):",
+            *(failure_lines or ["- None logged yet beyond STRAT_PO3_15M_IFVG_V1 (ny_po3_ifvg)."]),
+            "",
+            "docs/strategies/ rules:",
+            docs_context,
+        ]
+    )
+    resp: SeatResponse = await router.invoke_seat(
+        ALPHA_SEAT_ID,
+        [
+            {"role": "system", "content": ALPHA_SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        max_tokens=900,
+    )
+
+    try:
+        spec = _parse_json_object(resp.text)
+    except ValueError as exc:
+        return {"triggered": False, "reason": f"invalid_alpha_json: {exc}"}
+
+    archetype = str(spec.get("archetype") or "").strip().lower()
+    if not archetype or archetype in dropped_archetypes or archetype == "ny_po3_ifvg":
+        return {
+            "triggered": False,
+            "reason": "dropped_archetype_rejected",
+            "archetype": archetype,
+        }
+
+    timeframe = str(spec.get("timeframe") or "15m").strip().lower()
+    if timeframe not in _ALLOWED_TIMEFRAMES:
+        return {"triggered": False, "reason": f"invalid_timeframe: {timeframe}"}
+
+    session_start_utc = str(spec.get("session_start_utc") or "").strip()
+    session_end_utc = str(spec.get("session_end_utc") or "").strip()
+    if not session_start_utc or not session_end_utc:
+        session_start_utc, session_end_utc = parse_session_window_bounds(
+            str(spec.get("session_window") or spec.get("session_utc") or "")
+        )
+    start_m = _parse_hhmm(session_start_utc)
+    end_m = _parse_hhmm(session_end_utc)
+    cutoff_m = 20 * 60 + 45
+    if start_m is None or end_m is None or end_m > cutoff_m or start_m == end_m:
+        return {
+            "triggered": False,
+            "reason": f"invalid_session_cutoff: {session_start_utc}-{session_end_utc}",
+        }
+
+    try:
+        min_trades = int(spec.get("min_trades") or 100)
+    except (TypeError, ValueError):
+        min_trades = 0
+    if min_trades < 100:
+        return {"triggered": False, "reason": f"min_trades_below_100: {min_trades}"}
+
+    normalized_spec = {
+        **spec,
+        "archetype": archetype,
+        "timeframe": timeframe,
+        "session_start_utc": session_start_utc,
+        "session_end_utc": session_end_utc,
+        "session_window": f"{session_start_utc}-{session_end_utc} UTC",
+        "flat_cutoff_utc": "20:45",
+        "pip_size": XAU_PIP_SIZE,
+        "min_trades": min_trades,
+        "rr_ratio": round(float(spec.get("rr_ratio") or spec.get("rr_target") or 2.0), 2),
+    }
+    spec_hash = compute_canonical_spec_hash(normalized_spec)
+    normalized_spec["spec_hash"] = spec_hash
+
+    with db_pool.connection() as conn:
+        dup = conn.execute(
+            "SELECT proposal_id, status FROM strategy_proposals WHERE spec_hash = %s LIMIT 1",
+            (spec_hash,),
+        ).fetchone()
+        if dup is not None:
+            return {
+                "triggered": False,
+                "reason": "duplicate_spec_hash",
+                "spec_hash": spec_hash,
+            }
+
+        proposal_id = str(uuid4())
+        conn.execute(
+            """
+            INSERT INTO strategy_proposals (
+                proposal_id, spec_hash, archetype, timeframe,
+                session_start_utc, session_end_utc, spec_json,
+                status, proposed_by, created_at, updated_at
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, 'PROPOSED', '#2', %s, %s)
+            """,
+            (
+                proposal_id,
+                spec_hash,
+                archetype,
+                timeframe,
+                session_start_utc,
+                session_end_utc,
+                Jsonb(normalized_spec),
+                utc_now,
+                utc_now,
+            ),
+        )
+
+    return {
+        "triggered": True,
+        "proposal_id": proposal_id,
+        "spec_hash": spec_hash,
+        "archetype": archetype,
+        "timeframe": timeframe,
+        "session_start_utc": session_start_utc,
+        "session_end_utc": session_end_utc,
+        "status": "PROPOSED",
+        "cost_usd": float(resp.cost_usd),
+    }
 
 
 @dataclass(frozen=True, slots=True)
@@ -264,6 +877,12 @@ def _extract_timeframe(
     return raw_tf
 
 
+_SMA18_ARCHETYPE_RE = re.compile(
+    r"(?:sma_18_2candle_breakout|\bsma[\s_-]*18\b|\b18[\s_-]*sma\b)",
+    re.IGNORECASE,
+)
+
+
 def _extract_archetype(effective_spec: str, raw_archetype: Any) -> str:
     """Resolve strategy archetype from Quant output or deterministic effective_spec regex."""
     spec_text = effective_spec or ""
@@ -272,6 +891,8 @@ def _extract_archetype(effective_spec: str, raw_archetype: Any) -> str:
         spec_arch = "three_candle_breakout"
     elif _VOLUME_PROFILE_ARCHETYPE_RE.search(spec_text):
         spec_arch = "volume_profile_va"
+    elif _SMA18_ARCHETYPE_RE.search(spec_text):
+        spec_arch = "sma_18_2candle_breakout"
     elif _PO3_ARCHETYPE_RE.search(spec_text):
         spec_arch = "ny_po3_ifvg"
     elif _LONDON_ARCHETYPE_RE.search(spec_text):
@@ -283,6 +904,8 @@ def _extract_archetype(effective_spec: str, raw_archetype: Any) -> str:
     if spec_arch is not None:
         return spec_arch
     if raw_arch in STRATEGY_ARCHETYPES:
+        return raw_arch
+    if raw_arch and re.fullmatch(r"[a-z][a-z0-9_]{2,64}", raw_arch):
         return raw_arch
     return "asian_breakout"
 
@@ -332,12 +955,14 @@ def _extract_session_window(effective_spec: str, raw_session: Any, archetype: st
     is_asian_default = raw_str.upper().startswith(("00:00-06:00", "00:00-07:00"))
     if raw_str and not (archetype != "asian_breakout" and is_asian_default):
         return raw_str
-    return str(STRATEGY_ARCHETYPES[archetype]["session_window"])
+    return str(
+        STRATEGY_ARCHETYPES.get(archetype, {}).get("session_window") or "07:00-17:00 UTC"
+    )
 
 
 def _extract_rr_ratio(effective_spec: str, raw_rr: Any, archetype: str) -> float:
     """Resolve R:R ratio from effective_spec regex or Quant output, respecting archetype min_rr."""
-    arch_cfg = STRATEGY_ARCHETYPES[archetype]
+    arch_cfg = STRATEGY_ARCHETYPES.get(archetype, {"min_rr": 1.1, "default_rr": 2.0})
     min_rr = float(arch_cfg["min_rr"])
     default_rr = float(arch_cfg["default_rr"])
 
@@ -587,14 +1212,15 @@ def resolve_effective_spec(task_row: Mapping[str, Any], db_pool: Any | None) -> 
     return user_prompt
 
 
-async def _execute_quant_pipeline(
+async def _compile_aegis_strategy_spec(
     *,
     effective_spec: str,
     raw_prompt: str = "",
     fallback_prompt: str = "",
     router: SeatRouter,
-) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
-    # Step 1: Seat #4 (Quant) compiles approved spec into deterministic strategy params
+    task_metadata: Mapping[str, Any] | None = None,
+) -> tuple[SeatResponse, dict[str, Any], dict[str, float]]:
+    """Step 1: Seat #4 (Aegis) compiles approved spec into deterministic strategy params."""
     cleaned_raw = (raw_prompt or "").strip()
     cleaned_fallback = (fallback_prompt or cleaned_raw).strip()
     combined_spec = (
@@ -622,11 +1248,20 @@ async def _execute_quant_pipeline(
     except ValueError:
         raw_spec = {}
 
-    archetype = _extract_archetype(combined_spec, raw_spec.get("archetype"))
-    timeframe = _extract_timeframe(combined_spec, raw_spec.get("timeframe"), archetype=archetype)
+    meta = task_metadata if isinstance(task_metadata, Mapping) else {}
+    raw_arch_hint = raw_spec.get("archetype") or meta.get("archetype")
+    archetype = _extract_archetype(combined_spec, raw_arch_hint)
+    meta_arch = str(meta.get("archetype") or "").strip().lower()
+    if meta_arch and meta_arch not in STRATEGY_ARCHETYPES:
+        archetype = meta_arch
+    timeframe = _extract_timeframe(
+        combined_spec,
+        raw_spec.get("timeframe") or meta.get("timeframe"),
+        archetype=archetype,
+    )
     session_window = _extract_session_window(
         combined_spec,
-        raw_spec.get("session_window") or raw_spec.get("session_utc"),
+        raw_spec.get("session_window") or raw_spec.get("session_utc") or meta.get("session_window"),
         archetype,
     )
     raw_rr = (
@@ -653,13 +1288,16 @@ async def _execute_quant_pipeline(
 
     spread_pips = round(price_to_pips(spread_points * XAU_POINT_SIZE), 4)
     slippage_pips = round(price_to_pips(slippage_points * XAU_POINT_SIZE), 4)
+    session_start_utc, session_end_utc = parse_session_window_bounds(session_window)
 
-    strategy_spec = {
+    strategy_spec: dict[str, Any] = {
         "symbol": str(raw_spec.get("symbol") or "XAU/USD"),
         "timeframe": timeframe,
         "archetype": archetype,
         "session_window": session_window,
         "session_utc": session_window,
+        "session_start_utc": session_start_utc,
+        "session_end_utc": session_end_utc,
         "entry_rule": str(raw_spec.get("entry_rule") or f"{archetype} deterministic entry"),
         "exit_rule": str(raw_spec.get("exit_rule") or f"Fixed SL/TP at 1:{rr_ratio:g} R:R"),
         "min_trades": min_trades,
@@ -675,6 +1313,47 @@ async def _execute_quant_pipeline(
     if "sl_distance_points" in pip_bounds:
         strategy_spec["sl_distance_points"] = pip_bounds["sl_distance_points"]
         strategy_spec["sl_pips"] = pip_bounds["sl_pips"]
+
+    spec_hash = (
+        str(meta.get("spec_hash") or "").strip() or compute_canonical_spec_hash(strategy_spec)
+    )
+    git_head = str(meta.get("git_head") or "").strip() or get_git_head_sha()
+    strategy_spec["spec_hash"] = spec_hash
+    strategy_spec["git_head"] = git_head
+    return seat4_resp, strategy_spec, pip_bounds
+
+
+async def _execute_quant_pipeline(
+    *,
+    effective_spec: str,
+    raw_prompt: str = "",
+    fallback_prompt: str = "",
+    router: SeatRouter,
+    seat4_resp: SeatResponse | None = None,
+    strategy_spec: dict[str, Any] | None = None,
+    pip_bounds: dict[str, float] | None = None,
+    task_row: Mapping[str, Any] | None = None,
+) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
+    if seat4_resp is None or strategy_spec is None or pip_bounds is None:
+        meta = task_row.get("metadata") if isinstance(task_row, Mapping) else None
+        seat4_resp, strategy_spec, pip_bounds = await _compile_aegis_strategy_spec(
+            effective_spec=effective_spec,
+            raw_prompt=raw_prompt,
+            fallback_prompt=fallback_prompt,
+            router=router,
+            task_metadata=meta if isinstance(meta, Mapping) else None,
+        )
+
+    archetype = str(strategy_spec["archetype"])
+    timeframe = str(strategy_spec["timeframe"])
+    session_window = str(strategy_spec["session_window"])
+    rr_ratio = float(strategy_spec["rr_ratio"])
+    min_trades = int(strategy_spec["min_trades"])
+    max_trades = strategy_spec.get("max_trades")
+    spread_points = float(strategy_spec["spread_points"])
+    slippage_points = float(strategy_spec["slippage_points"])
+    spec_hash = str(strategy_spec["spec_hash"])
+    git_head = str(strategy_spec["git_head"])
 
     # Step 2: Seat #5 Engine-5 deterministic Python backtest runner
     bt_start = time.perf_counter()
@@ -703,17 +1382,28 @@ async def _execute_quant_pipeline(
         "out_of_sample": _compute_split_metrics(executed_trades[split_idx:]),
     }
 
+    lineage = {
+        "spec_hash": spec_hash,
+        "archetype": archetype,
+        "timeframe": timeframe,
+        "git_head": git_head,
+    }
     backtest_summary_payload = {
         "timeframe": metrics.timeframe,
         "archetype": metrics.archetype,
         "session_window": metrics.session_window,
         "rr_ratio": rr_ratio,
+        "spec_hash": spec_hash,
+        "git_head": git_head,
+        "lineage": lineage,
         "strategy_spec": strategy_spec,
         "backtest_metrics": {
             "timeframe": metrics.timeframe,
             "archetype": metrics.archetype,
             "session_window": metrics.session_window,
             "rr_ratio": rr_ratio,
+            "spec_hash": spec_hash,
+            "git_head": git_head,
             "trade_count": metrics.executed_trades,
             "wins": metrics.wins,
             "losses": metrics.losses,
@@ -741,6 +1431,13 @@ async def _execute_quant_pipeline(
             else {}
         ),
     }
+
+    lineage_ok, lineage_err = validate_lineage_equality(
+        backtest_summary_payload,
+        task_row=task_row,
+    )
+    if not lineage_ok:
+        raise ValueError(f"Track A lineage violation (#4 -> #5): {lineage_err}")
 
     # Step 3: Seat #5 Engine-5 LLM formatter (deepseek/deepseek-v4-flash)
     engine5_messages = [
@@ -880,6 +1577,457 @@ def validate_production_merge_quorum(
     )
 
 
+_MERGE_PACKETS_LOCK = threading.Lock()
+_STAGED_MERGE_PACKETS: dict[str, dict[str, Any]] = {}
+
+
+def _resolve_venv_tool(worktree_path: Path, repo_root: Path, tool_name: str) -> list[str]:
+    """Prefer .venv/bin/<tool> (Linux EC2), then .venv/Scripts/<tool>.exe, else python -m."""
+    for base in (worktree_path, repo_root):
+        linux_bin = base / ".venv" / "bin" / tool_name
+        if linux_bin.exists():
+            return [str(linux_bin)]
+        win_bin = base / ".venv" / "Scripts" / f"{tool_name}.exe"
+        if win_bin.exists():
+            return [str(win_bin)]
+    return [sys.executable, "-m", tool_name]
+
+
+def run_forge_worktree_checks(
+    *,
+    target_repo: str,
+    branch: str,
+    artifact: Mapping[str, Any],
+    attempt: int,
+    repo_root: Path | None = None,
+) -> dict[str, Any]:
+    """Execute #8 Forge ruff + pytest checks inside isolated ../au-playground worktree."""
+    del attempt
+    root = (repo_root or _repo_root()).resolve()
+    worktree_path = (root.parent / target_repo).resolve()
+
+    base_ref = "main"
+    chk = subprocess.run(
+        ["git", "rev-parse", "--verify", "main"],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    if chk.returncode != 0:
+        base_ref = "HEAD"
+
+    if not worktree_path.exists():
+        wt_add = subprocess.run(
+            ["git", "worktree", "add", "-B", branch, str(worktree_path), base_ref],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+        if wt_add.returncode != 0:
+            return {
+                "passed": False,
+                "output": f"git worktree add failed: {wt_add.stderr or wt_add.stdout}",
+                "worktree_path": str(worktree_path),
+                "branch": branch,
+                "diff": "",
+            }
+    else:
+        subprocess.run(
+            ["git", "checkout", "-B", branch, base_ref],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+
+    files_map = artifact.get("files") if isinstance(artifact, Mapping) else None
+    if isinstance(files_map, Mapping):
+        for rel_path, content in files_map.items():
+            rel_str = str(rel_path or "").strip().lstrip("/")
+            if not rel_str:
+                continue
+            dest = (worktree_path / rel_str).resolve()
+            if not dest.is_relative_to(worktree_path):
+                return {
+                    "passed": False,
+                    "output": f"Blocked unsafe path outside worktree: {rel_path}",
+                    "worktree_path": str(worktree_path),
+                    "branch": branch,
+                    "diff": "",
+                }
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(str(content), encoding="utf-8")
+
+    ruff_cmd = [*_resolve_venv_tool(worktree_path, root, "ruff"), "check", "."]
+    ruff_proc = subprocess.run(
+        ruff_cmd,
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        timeout=60.0,
+        check=False,
+    )
+    if ruff_proc.returncode != 0:
+        return {
+            "passed": False,
+            "output": f"ruff failed:\n{ruff_proc.stdout}\n{ruff_proc.stderr}".strip(),
+            "worktree_path": str(worktree_path),
+            "branch": branch,
+            "diff": "",
+        }
+
+    pytest_cmd = [*_resolve_venv_tool(worktree_path, root, "pytest"), "-q"]
+    pytest_proc = subprocess.run(
+        pytest_cmd,
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        timeout=180.0,
+        check=False,
+    )
+    diff_proc = subprocess.run(
+        ["git", "diff", "HEAD"],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    passed = pytest_proc.returncode == 0
+    return {
+        "passed": passed,
+        "output": (
+            f"pytest rc={pytest_proc.returncode}\n{pytest_proc.stdout}\n{pytest_proc.stderr}"
+        ).strip(),
+        "worktree_path": str(worktree_path),
+        "branch": branch,
+        "diff": (diff_proc.stdout or "")[:8000],
+    }
+
+
+def stage_forge_merge_packet(packet: Mapping[str, Any]) -> dict[str, Any]:
+    """Store a staged Track B 3/4 merge packet for #0 Demon approval."""
+    merge_id = str(packet.get("merge_id") or uuid4().hex[:12])
+    stored = {**dict(packet), "merge_id": merge_id, "status": "PENDING_DEMON"}
+    with _MERGE_PACKETS_LOCK:
+        _STAGED_MERGE_PACKETS[merge_id] = stored
+    return dict(stored)
+
+
+def get_staged_forge_merge_packet(merge_id: str) -> dict[str, Any] | None:
+    """Retrieve a staged Track B merge packet by merge_id."""
+    key = (merge_id or "").strip()
+    if not key:
+        return None
+    with _MERGE_PACKETS_LOCK:
+        pkt = _STAGED_MERGE_PACKETS.get(key)
+        return dict(pkt) if pkt is not None else None
+
+
+def _default_merge_and_cleanup(
+    *,
+    branch_name: str,
+    worktree_path: str | None,
+    repo_root: Path | None = None,
+) -> tuple[bool, str, str]:
+    root = (repo_root or _repo_root()).resolve()
+    wt = (
+        Path(worktree_path).resolve()
+        if worktree_path
+        else (root.parent / FORGE_TARGET_REPO).resolve()
+    )
+
+    if wt.exists():
+        subprocess.run(
+            ["git", "add", "-A"],
+            cwd=str(wt),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(wt),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if (status_proc.stdout or "").strip():
+            subprocess.run(
+                ["git", "commit", "-m", f"feat(forge): implement {branch_name}"],
+                cwd=str(wt),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+
+    merge_proc = subprocess.run(
+        ["git", "merge", "--no-ff", branch_name],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=20.0,
+        check=False,
+    )
+    if merge_proc.returncode != 0:
+        err_msg = f"git merge failed: {merge_proc.stderr or merge_proc.stdout}"
+        return False, err_msg, get_git_head_sha(root)
+
+    if wt.exists():
+        subprocess.run(
+            ["git", "worktree", "remove", "--force", str(wt)],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=15.0,
+            check=False,
+        )
+    subprocess.run(
+        ["git", "branch", "-D", branch_name],
+        cwd=str(root),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
+    return True, "Merged and cleaned up worktree.", get_git_head_sha(root)
+
+
+def approve_and_merge_forge_packet(
+    merge_id: str,
+    *,
+    db_pool: Any | None = None,
+    ledger: Any | None = None,
+    repo_root: Path | None = None,
+    merge_runner: Any | None = None,
+) -> dict[str, Any]:
+    """Apply #0 Demon approval (3/4 quorum), merge exp/strat-* -> main, cleanup, enqueue #5."""
+    pkt = get_staged_forge_merge_packet(merge_id)
+    if pkt is None:
+        return {"ok": False, "found": False, "error": f"Merge packet {merge_id!r} not found."}
+
+    branch_name = str(pkt.get("branch_name") or "exp/sandbox")
+    quorum = evaluate_merge_quorum(
+        demon_approved=True,
+        nova_approved=bool(pkt.get("nova_approved")),
+        sylvie_approved=bool(pkt.get("sylvie_approved")),
+        source_branch=branch_name,
+        target_branch="main",
+    )
+    if not quorum.approved:
+        return {
+            "ok": False,
+            "found": True,
+            "approved": False,
+            "reason": quorum.reason,
+        }
+
+    worktree_path = pkt.get("worktree_path")
+    if merge_runner is not None:
+        res = merge_runner(branch_name=branch_name, worktree_path=worktree_path)
+        if isinstance(res, Mapping):
+            merged = bool(res.get("merged", True))
+            msg = str(res.get("message") or "Merged.")
+            new_head = str(res.get("git_head") or get_git_head_sha(repo_root))
+        else:
+            merged = bool(res)
+            msg = "Merged." if merged else "Merge failed."
+            new_head = get_git_head_sha(repo_root)
+    else:
+        merged, msg, new_head = _default_merge_and_cleanup(
+            branch_name=branch_name,
+            worktree_path=str(worktree_path) if worktree_path else None,
+            repo_root=repo_root,
+        )
+
+    if not merged:
+        return {"ok": False, "found": True, "merged": False, "error": msg}
+
+    # Enqueue #5 Chronos backtest run on the merged main commit
+    archetype = str(pkt.get("archetype") or "")
+    timeframe = str(pkt.get("timeframe") or "15m")
+    spec_hash = str(pkt.get("spec_hash") or "")
+    effective_spec = str(pkt.get("effective_spec") or f"Run {archetype} {timeframe} backtest")
+    enqueued_task_id = str(uuid4())
+    meta = {
+        "source": "forge_merge_quorum",
+        "merge_id": merge_id,
+        "archetype": archetype,
+        "timeframe": timeframe,
+        "spec_hash": spec_hash,
+        "git_head": new_head,
+        "chronos_enqueued": True,
+    }
+
+    if db_pool is not None:
+        with db_pool.connection() as conn:
+            conn.execute(
+                """
+                INSERT INTO luna_tasks (
+                    task_id, user_prompt, intent_lane, target_seat, status, metadata
+                )
+                VALUES (%s, %s, 'task_intake', '#4', 'approved', %s)
+                """,
+                (enqueued_task_id, effective_spec, Jsonb(meta)),
+            )
+    elif ledger is not None and hasattr(ledger, "insert_luna_task"):
+        inserted = ledger.insert_luna_task(
+            user_prompt=effective_spec,
+            intent_lane="task_intake",
+            target_seat="#4",
+            status="approved",
+            metadata=meta,
+        )
+        enqueued_task_id = str(inserted.get("task_id") or enqueued_task_id)
+
+    with _MERGE_PACKETS_LOCK:
+        if merge_id in _STAGED_MERGE_PACKETS:
+            _STAGED_MERGE_PACKETS[merge_id]["status"] = "MERGED"
+            _STAGED_MERGE_PACKETS[merge_id]["enqueued_task_id"] = enqueued_task_id
+            _STAGED_MERGE_PACKETS[merge_id]["git_head"] = new_head
+
+    return {
+        "ok": True,
+        "found": True,
+        "merged": True,
+        "merge_id": merge_id,
+        "branch_name": branch_name,
+        "quorum": quorum,
+        "git_head": new_head,
+        "enqueued_task_id": enqueued_task_id,
+        "message": msg,
+    }
+
+
+def reject_forge_merge_packet(
+    merge_id: str,
+    *,
+    db_pool: Any | None = None,
+    reason: str = "Rejected by #0 Demon",
+    repo_root: Path | None = None,
+    cleanup_runner: Any | None = None,
+) -> dict[str, Any]:
+    """Reject staged Track B merge packet via #0 Demon veto and clean up worktree."""
+    pkt = get_staged_forge_merge_packet(merge_id)
+    if pkt is None:
+        return {"ok": False, "found": False, "error": f"Merge packet {merge_id!r} not found."}
+
+    branch_name = str(pkt.get("branch_name") or "exp/sandbox")
+    quorum = evaluate_merge_quorum(
+        demon_approved=False,
+        nova_approved=bool(pkt.get("nova_approved")),
+        sylvie_approved=bool(pkt.get("sylvie_approved")),
+        demon_veto=True,
+        source_branch=branch_name,
+        target_branch="main",
+    )
+
+    worktree_path = pkt.get("worktree_path")
+    if cleanup_runner is not None:
+        cleanup_runner(branch_name=branch_name, worktree_path=worktree_path)
+    else:
+        root = (repo_root or _repo_root()).resolve()
+        wt = (
+            Path(worktree_path).resolve()
+            if worktree_path
+            else (root.parent / FORGE_TARGET_REPO).resolve()
+        )
+        if wt.exists():
+            subprocess.run(
+                ["git", "worktree", "remove", "--force", str(wt)],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=15.0,
+                check=False,
+            )
+        subprocess.run(
+            ["git", "branch", "-D", branch_name],
+            cwd=str(root),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+
+    update_seat_scorecard(db_pool, FORGE_SEAT_ID, "forge_fail")
+    with _MERGE_PACKETS_LOCK:
+        if merge_id in _STAGED_MERGE_PACKETS:
+            _STAGED_MERGE_PACKETS[merge_id]["status"] = "REJECTED"
+            _STAGED_MERGE_PACKETS[merge_id]["rejection_reason"] = reason
+
+    return {
+        "ok": True,
+        "found": True,
+        "merged": False,
+        "rejected": True,
+        "merge_id": merge_id,
+        "branch_name": branch_name,
+        "quorum": quorum,
+        "reason": reason,
+    }
+
+
+async def _run_track_b_diff_review(
+    *,
+    router: SeatRouter,
+    archetype: str,
+    branch_name: str,
+    diff_text: str,
+    forge_summary: str,
+) -> tuple[bool, bool, str, int, float]:
+    """Invoke #3 Sylvie and #1 Nova diff review to record 2/4 quorum votes."""
+    review_prompt = (
+        f"Review Track B patch for archetype={archetype} on branch={branch_name} "
+        f"(tests & ruff green in au-playground).\n"
+        f"Summary: {forge_summary}\n"
+        f"Diff:\n{diff_text[:3000] or '(no diff captured)'}\n"
+        'Respond ONLY with JSON: {"approved": true|false, "notes": "1 concise sentence"}'
+    )
+    sylvie_resp = await router.invoke_seat(
+        "3",
+        [
+            {"role": "system", "content": "You are #3 Sylvie (CTO & GitHub Ops). Review PR diff."},
+            {"role": "user", "content": review_prompt},
+        ],
+        max_tokens=300,
+    )
+    nova_resp = await router.invoke_seat(
+        "1",
+        [
+            {
+                "role": "system",
+                "content": "You are #1 Nova (Principal Engineer). Audit architecture & risk.",
+            },
+            {"role": "user", "content": review_prompt},
+        ],
+        max_tokens=300,
+    )
+
+    def _approved(resp: SeatResponse) -> tuple[bool, str]:
+        try:
+            obj = _parse_json_object(resp.text)
+            return bool(obj.get("approved", True)), str(obj.get("notes") or "").strip()
+        except ValueError:
+            lowered = (resp.text or "").lower()
+            return ("reject" not in lowered and "veto" not in lowered), (resp.text or "")[:120]
+
+    sylvie_ok, sylvie_notes = _approved(sylvie_resp)
+    nova_ok, nova_notes = _approved(nova_resp)
+    combined_notes = f"Sylvie: {sylvie_notes or 'LGTM'} | Nova: {nova_notes or 'LGTM'}"
+    extra_ms = int(sylvie_resp.latency_ms + nova_resp.latency_ms)
+    extra_cost = float(sylvie_resp.cost_usd + nova_resp.cost_usd)
+    return sylvie_ok, nova_ok, combined_notes, extra_ms, extra_cost
+
+
 async def _execute_forge_sandbox_pipeline(
     *,
     task_id: str,
@@ -897,6 +2045,8 @@ async def _execute_forge_sandbox_pipeline(
     total_latency_ms = 0
     total_cost_usd = 0.0
     last_feedback = ""
+    last_diff = ""
+    last_worktree_path = str((_repo_root().parent / FORGE_TARGET_REPO).resolve())
     last_artifact: dict[str, Any] = {}
     persona_used = "Forge"
     model_used = "kimi-k2.7-code"
@@ -948,6 +2098,10 @@ async def _execute_forge_sandbox_pipeline(
         if isinstance(outcome, Mapping):
             passed = bool(outcome.get("passed"))
             last_feedback = str(outcome.get("output") or outcome.get("error") or "")
+            if outcome.get("diff"):
+                last_diff = str(outcome["diff"])
+            if outcome.get("worktree_path"):
+                last_worktree_path = str(outcome["worktree_path"])
         else:
             passed = bool(outcome)
             last_feedback = ""
@@ -959,6 +2113,7 @@ async def _execute_forge_sandbox_pipeline(
     artifact: dict[str, Any] = {
         "seat_id": FORGE_SEAT_ID,
         "target_repo": FORGE_TARGET_REPO,
+        "worktree_path": last_worktree_path,
         "worktree_branch": target_branch,
         "isolated_worktree": True,
         "retries_used": retries_used,
@@ -968,6 +2123,7 @@ async def _execute_forge_sandbox_pipeline(
         "escalation_model": ESCALATION_MODEL if escalated else None,
         "aegis_context_isolated": True,
         "quorum_required": GOVERNANCE_QUORUM["required"],
+        "diff": last_diff,
         "deliverable": last_artifact,
     }
     status_label = (
@@ -988,6 +2144,93 @@ async def _execute_forge_sandbox_pipeline(
         total_latency_ms,
         round(total_cost_usd, 6),
     )
+
+
+async def _execute_track_b_forge_workflow(
+    *,
+    task_id: str,
+    effective_spec: str,
+    strategy_spec: Mapping[str, Any],
+    db_pool: Any | None,
+    router: SeatRouter,
+    worktree_runner: Any | None = None,
+) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
+    """Dispatch Track B (#8 Forge in ../au-playground on exp/strat-*) and stage 3/4 merge."""
+    archetype = str(strategy_spec.get("archetype") or "custom").strip().lower()
+    timeframe = str(strategy_spec.get("timeframe") or "15m").strip().lower()
+    spec_hash = str(strategy_spec.get("spec_hash") or "")
+    slug = re.sub(r"[^a-z0-9_-]+", "-", archetype).strip("-") or "custom"
+    branch_name = f"{FORGE_BRANCH_PREFIX}strat-{slug}"
+    active_runner = worktree_runner if worktree_runner is not None else run_forge_worktree_checks
+
+    forge_prompt = (
+        f"Implement deterministic XAU/USD OHLC simulator for unimplemented archetype "
+        f"`{archetype}` ({timeframe}, {strategy_spec.get('session_window')}, "
+        f"spec_hash={spec_hash}) inside {FORGE_TARGET_REPO} on branch `{branch_name}`.\n"
+        f"Spec:\n{effective_spec}"
+    )
+    (
+        persona_used,
+        model_used,
+        is_standby,
+        artifact,
+        summary_text,
+        latency_ms,
+        cost_usd,
+    ) = await _execute_forge_sandbox_pipeline(
+        task_id=task_id,
+        effective_spec=forge_prompt,
+        router=router,
+        branch_name=branch_name,
+        worktree_runner=active_runner,
+    )
+
+    passed = bool(artifact.get("passed"))
+    update_seat_scorecard(db_pool, FORGE_SEAT_ID, "forge_pass" if passed else "forge_fail")
+
+    merge_packet: dict[str, Any] | None = None
+    if passed:
+        sylvie_ok, nova_ok, diff_notes, rev_ms, rev_cost = await _run_track_b_diff_review(
+            router=router,
+            archetype=archetype,
+            branch_name=branch_name,
+            diff_text=str(artifact.get("diff") or ""),
+            forge_summary=summary_text,
+        )
+        latency_ms += rev_ms
+        cost_usd = round(cost_usd + rev_cost, 6)
+        quorum_2_of_4 = evaluate_merge_quorum(
+            demon_approved=False,
+            nova_approved=nova_ok,
+            sylvie_approved=sylvie_ok,
+            source_branch=branch_name,
+            target_branch="main",
+        )
+        merge_packet = stage_forge_merge_packet(
+            {
+                "task_id": task_id,
+                "archetype": archetype,
+                "timeframe": timeframe,
+                "spec_hash": spec_hash,
+                "git_head": str(strategy_spec.get("git_head") or "unknown"),
+                "effective_spec": effective_spec,
+                "branch_name": branch_name,
+                "worktree_path": artifact.get("worktree_path"),
+                "nova_approved": nova_ok,
+                "sylvie_approved": sylvie_ok,
+                "quorum_votes": quorum_2_of_4.total_weight,
+                "quorum_required": quorum_2_of_4.required_weight,
+                "diff_summary": diff_notes,
+            }
+        )
+
+    artifact["track"] = "B"
+    artifact["archetype"] = archetype
+    artifact["timeframe"] = timeframe
+    artifact["spec_hash"] = spec_hash
+    artifact["strategy_spec"] = dict(strategy_spec)
+    artifact["merge_packet"] = merge_packet
+    return persona_used, model_used, is_standby, artifact, summary_text, latency_ms, cost_usd
 
 
 def _persist_pod_execution(
@@ -1054,21 +2297,61 @@ async def execute_claimed_task(
     if seat_id == QUANT_SEAT_ID and intent_lane in {"dev", "/dev", "sandbox", "pr_diff"}:
         assert_dev_context_isolated(seat_id, payload_kind=intent_lane)
 
+    ready_for_blind_qa = True
     if seat_id == QUANT_SEAT_ID:
-        (
-            persona_used,
-            model_used,
-            is_standby,
-            artifact_json,
-            summary_text,
-            latency_ms,
-            cost_usd,
-        ) = await _execute_quant_pipeline(
+        raw_meta = task_row.get("metadata")
+        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+        seat4_resp, strategy_spec, pip_bounds = await _compile_aegis_strategy_spec(
             effective_spec=effective_spec,
             raw_prompt=raw_prompt,
             fallback_prompt=fallback_prompt,
             router=router,
+            task_metadata=meta,
         )
+        archetype = str(strategy_spec["archetype"])
+        if is_archetype_implemented(archetype):
+            (
+                persona_used,
+                model_used,
+                is_standby,
+                artifact_json,
+                summary_text,
+                latency_ms,
+                cost_usd,
+            ) = await _execute_quant_pipeline(
+                effective_spec=effective_spec,
+                raw_prompt=raw_prompt,
+                fallback_prompt=fallback_prompt,
+                router=router,
+                seat4_resp=seat4_resp,
+                strategy_spec=strategy_spec,
+                pip_bounds=pip_bounds,
+                task_row=task_row,
+            )
+        else:
+            # Track B: unimplemented archetype -> #8 Forge in isolated sibling worktree
+            (
+                persona_used,
+                model_used,
+                is_standby,
+                artifact_json,
+                summary_text,
+                latency_ms,
+                cost_usd,
+            ) = await _execute_track_b_forge_workflow(
+                task_id=task_id,
+                effective_spec=effective_spec,
+                strategy_spec=strategy_spec,
+                db_pool=db_pool,
+                router=router,
+                worktree_runner=worktree_runner,
+            )
+            persona_used = f"{seat4_resp.persona_name} -> {persona_used}"
+            model_used = f"{seat4_resp.model_id} -> {model_used}"
+            is_standby = bool(seat4_resp.is_standby or is_standby)
+            latency_ms += int(seat4_resp.latency_ms)
+            cost_usd = round(cost_usd + float(seat4_resp.cost_usd), 6)
+            ready_for_blind_qa = False
     elif seat_id == FORGE_SEAT_ID:
         raw_meta = task_row.get("metadata")
         meta = raw_meta if isinstance(raw_meta, Mapping) else {}
@@ -1087,6 +2370,11 @@ async def execute_claimed_task(
             router=router,
             branch_name=branch_name,
             worktree_runner=worktree_runner,
+        )
+        update_seat_scorecard(
+            db_pool,
+            FORGE_SEAT_ID,
+            "forge_pass" if artifact_json.get("passed") else "forge_fail",
         )
     elif seat_id in SUPPORTED_SINGLE_SHOT_SEATS:
         (
@@ -1119,7 +2407,7 @@ async def execute_claimed_task(
         summary_text=summary_text,
         latency_ms=latency_ms,
         cost_usd=cost_usd,
-        ready_for_blind_qa=True,
+        ready_for_blind_qa=ready_for_blind_qa,
     )
     execution_id = _persist_pod_execution(db_pool=db_pool, result=draft)
 
@@ -1135,7 +2423,7 @@ async def execute_claimed_task(
         summary_text=draft.summary_text,
         latency_ms=draft.latency_ms,
         cost_usd=draft.cost_usd,
-        ready_for_blind_qa=True,
+        ready_for_blind_qa=ready_for_blind_qa,
     )
 
 
@@ -1198,18 +2486,81 @@ def _invoke_telegram_sender(
     return result
 
 
+async def verify_nova_cosign_for_aegis(
+    execution: PodExecutionResult,
+    router: SeatRouter,
+) -> tuple[bool, str]:
+    """Require #1 Nova co-sign on #4 Aegis deliverable when #4 is in strict_mode."""
+    payload = {
+        "task_id": execution.task_id,
+        "lineage": execution.artifact_json.get("lineage"),
+        "strategy_spec": execution.artifact_json.get("strategy_spec"),
+        "backtest_metrics": execution.artifact_json.get("backtest_metrics"),
+    }
+    resp = await router.invoke_seat(
+        "1",
+        [
+            {
+                "role": "system",
+                "content": (
+                    "You are #1 Nova. Seat #4 Aegis is in strict_mode after 3 consecutive "
+                    'failures. Respond ONLY with JSON: {"cosign": true|false, "reason": "..."}'
+                ),
+            },
+            {"role": "user", "content": json.dumps(payload, default=str)},
+        ],
+        max_tokens=300,
+    )
+    try:
+        parsed = _parse_json_object(resp.text)
+        cosign = bool(parsed.get("cosign", parsed.get("approved", False)))
+        reason = str(parsed.get("reason") or "Nova strict_mode co-sign check")
+        return cosign, reason
+    except ValueError:
+        lowered = (resp.text or "").lower()
+        ok = "veto" not in lowered and "reject" not in lowered and "false" not in lowered
+        return ok, (resp.text or "")[:120]
+
+
 async def _execute_and_qa_async(
     task_row: dict[str, Any],
     db_pool: Any | None,
     router: SeatRouter,
-) -> tuple[PodExecutionResult, Any]:
-    """Run pod execution and blind QA in one event loop and close owned HTTP clients."""
+    *,
+    worktree_runner: Any | None = None,
+) -> tuple[PodExecutionResult, Any | None, bool]:
+    """Run pod execution, strict_mode co-sign (if enabled), and Blind QA."""
     from core.blind_qa import run_blind_qa
 
     try:
-        execution = await execute_claimed_task(task_row, db_pool, router)
+        execution = await execute_claimed_task(
+            task_row, db_pool, router, worktree_runner=worktree_runner
+        )
+        if not execution.ready_for_blind_qa:
+            return execution, None, True
+
         qa_verdict = await run_blind_qa(execution, db_pool, router)
-        return execution, qa_verdict
+        if qa_verdict.passed:
+            update_seat_scorecard(db_pool, execution.seat_id, "approval")
+        else:
+            update_seat_scorecard(db_pool, execution.seat_id, "qa_rejection")
+            update_seat_scorecard(db_pool, "6", "rejection_caught")
+
+        nova_cosigned = True
+        if (
+            _normalize_seat_id(execution.seat_id) == QUANT_SEAT_ID
+            and qa_verdict.passed
+            and is_seat_in_strict_mode(db_pool, "#4")
+        ):
+            nova_cosigned, cosign_reason = await verify_nova_cosign_for_aegis(execution, router)
+            if not nova_cosigned:
+                logger.warning(
+                    "Strict-mode #1 Nova co-sign denied for #4 task %s: %s",
+                    execution.task_id,
+                    cosign_reason,
+                )
+
+        return execution, qa_verdict, nova_cosigned
     finally:
         await router.aclose()
 
@@ -1218,8 +2569,10 @@ def run_pod_cycle(
     db_pool: Any,
     router: SeatRouter,
     send_telegram_fn: Any = None,
+    *,
+    worktree_runner: Any | None = None,
 ) -> dict[str, Any] | None:
-    """Claim one approved/overridden task, execute it, run Blind QA, and deliver to Telegram."""
+    """Claim one approved/overridden task, execute it, run Blind QA/Track B, deliver to Telegram."""
     task_row = claim_next_approved_task(db_pool)
     if task_row is None:
         return None
@@ -1227,19 +2580,47 @@ def run_pod_cycle(
     task_id = str(task_row.get("task_id") or "")
     paper_candidate: dict[str, Any] | None = None
     reply_markup: dict[str, Any] | None = None
+    merge_packet: dict[str, Any] | None = None
     try:
         from bot.luna_fast_lane import _run_awaitable_sync
-        from bot.telegram_cards import build_pod_delivery_keyboard, format_pod_delivery_card
+        from bot.telegram_cards import (
+            build_pod_delivery_keyboard,
+            format_forge_merge_packet_card,
+            format_pod_delivery_card,
+        )
         from core.paper_promotion import evaluate_and_register_paper_candidate
 
-        execution, qa_verdict = _run_awaitable_sync(
-            _execute_and_qa_async(task_row, db_pool, router)
+        execution, qa_verdict, nova_cosigned = _run_awaitable_sync(
+            _execute_and_qa_async(task_row, db_pool, router, worktree_runner=worktree_runner)
         )
-        paper_candidate = evaluate_and_register_paper_candidate(
-            task_row, execution, qa_verdict, db_pool
-        )
-        card_html = format_pod_delivery_card(task_row, execution, qa_verdict)
-        reply_markup = build_pod_delivery_keyboard(task_id, paper_candidate)
+        if execution.artifact_json.get("track") == "B":
+            merge_packet = execution.artifact_json.get("merge_packet")
+            if isinstance(merge_packet, Mapping):
+                card_html, reply_markup = format_forge_merge_packet_card(merge_packet)
+                task_status = "awaiting_merge"
+                passed = True
+            else:
+                card_html = execution.summary_text
+                reply_markup = None
+                task_status = "blocked"
+                passed = False
+                _mark_task_blocked(db_pool, task_id)
+            qa_id = None
+        else:
+            assert qa_verdict is not None
+            if nova_cosigned:
+                paper_candidate = evaluate_and_register_paper_candidate(
+                    task_row, execution, qa_verdict, db_pool
+                )
+            card_html = format_pod_delivery_card(task_row, execution, qa_verdict)
+            if not nova_cosigned:
+                card_html += "\n🛑 <b>Strict Mode:</b> #1 Nova co-sign denied (#6C blocked)."
+            reply_markup = (
+                build_pod_delivery_keyboard(task_id, paper_candidate) if nova_cosigned else None
+            )
+            task_status = qa_verdict.task_status if nova_cosigned else "blocked"
+            passed = bool(qa_verdict.passed and nova_cosigned)
+            qa_id = qa_verdict.qa_id
     except Exception as exc:
         logger.exception("Pod cycle failed for task %s: %s", task_id, exc)
         _mark_task_blocked(db_pool, task_id)
@@ -1267,10 +2648,11 @@ def run_pod_cycle(
     return {
         "task_id": task_id,
         "execution_id": execution.execution_id,
-        "qa_id": qa_verdict.qa_id,
-        "status": qa_verdict.task_status,
-        "passed": qa_verdict.passed,
+        "qa_id": qa_id,
+        "status": task_status,
+        "passed": passed,
         "paper_candidate": paper_candidate,
+        "merge_packet": merge_packet,
         "reply_markup": reply_markup,
         "card_html": card_html,
         "delivered": delivered,

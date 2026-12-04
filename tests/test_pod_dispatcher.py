@@ -28,14 +28,26 @@ MIGRATION_004_PATH = (
 def _pod_seat_configs() -> list[SeatConfig]:
     return [
         SeatConfig(
+            seat_id="1",
+            role="Principal Engineer",
+            pod="architecture",
+            primary_name="Nova",
+            primary_model="qwen4-max",
+            standby_name="Escalation",
+            standby_model="claude-sonnet-5.5",
+            standby_badge="[Escalation: claude-sonnet-5.5]",
+            daily_cap_usd=0.50,
+            is_active=True,
+        ),
+        SeatConfig(
             seat_id="2",
-            role="Career & DS/AI Coach",
-            pod="career",
-            primary_name="Sage",
-            primary_model="deepseek/deepseek-v4-pro",
-            standby_name="Echo",
-            standby_model="Qwen/Qwen3.8-Max",
-            standby_badge="[Standby: Echo]",
+            role="XAU Strategy Architect",
+            pod="quant",
+            primary_name="Alpha",
+            primary_model="glm-5.3",
+            standby_name="Escalation",
+            standby_model="claude-sonnet-5.5",
+            standby_badge="[Escalation: claude-sonnet-5.5]",
             daily_cap_usd=0.40,
             is_active=True,
         ),
@@ -84,6 +96,27 @@ def _pod_seat_configs() -> list[SeatConfig]:
             standby_name="Cipher",
             standby_model="z-ai/glm-5.3-flash",
             standby_badge="[Standby: Cipher]",
+            daily_cap_usd=1.30,
+            is_active=True,
+        ),
+        SeatConfig(
+            seat_id="6",
+            role="QA, Security & Compliance Auditor",
+            pod="qa",
+            primary_name="Veritas",
+            primary_model="glm-5.3",
+            daily_cap_usd=0.40,
+            is_active=True,
+        ),
+        SeatConfig(
+            seat_id="8",
+            role="Dedicated Sandbox Builder",
+            pod="dev",
+            primary_name="Forge",
+            primary_model="kimi-k2.7-code",
+            standby_name="Escalation",
+            standby_model="claude-sonnet-5.5",
+            standby_badge="[Escalation: claude-sonnet-5.5]",
             daily_cap_usd=1.30,
             is_active=True,
         ),
@@ -198,6 +231,166 @@ class _FakeConn:
                 self.db.luna_tasks[task_id]["result_summary"] = summary_text
             return _FakeResult()
 
+        if "INSERT INTO luna_tasks" in normalized:
+            tid = str(params[0])
+            raw_meta = params[2].obj if hasattr(params[2], "obj") else params[2]
+            self.db.luna_tasks[tid] = {
+                "task_id": tid,
+                "user_prompt": params[1],
+                "intent_lane": "task_intake",
+                "target_seat": "#4",
+                "status": "approved",
+                "metadata": dict(raw_meta) if isinstance(raw_meta, dict) else {},
+                "created_at": datetime.now(UTC),
+            }
+            return _FakeResult()
+
+        if "UPDATE luna_tasks SET status = %s" in normalized:
+            status, tid = params[0], str(params[1])
+            if tid in self.db.luna_tasks:
+                self.db.luna_tasks[tid]["status"] = status
+            return _FakeResult()
+
+        if "INSERT INTO qa_verdicts" in normalized:
+            qa_id = str(uuid4())
+            self.db.qa_verdicts.append(
+                {
+                    "qa_id": qa_id,
+                    "task_id": params[0],
+                    "execution_id": params[1],
+                    "qa_persona": params[2],
+                    "passed": params[5],
+                }
+            )
+            return _FakeResult(one=(qa_id,))
+
+        if "FROM paper_candidates WHERE LOWER(status) IN" in normalized:
+            cnt = sum(
+                1
+                for c in self.db.paper_candidates
+                if str(c.get("status", "")).lower() in {"promoted", "active"}
+                and not c.get("shadow_paused", False)
+            )
+            return _FakeResult(one=(cnt,))
+
+        if "SELECT created_at FROM strategy_proposals" in normalized:
+            if not self.db.strategy_proposals:
+                return _FakeResult(one=None)
+            ordered = sorted(
+                self.db.strategy_proposals,
+                key=lambda p: p["created_at"],
+                reverse=True,
+            )
+            return _FakeResult(one=(ordered[0]["created_at"],))
+
+        if "SELECT COUNT(*) FROM strategy_proposals WHERE created_at >=" in normalized:
+            cutoff = params[0]
+            cnt = sum(1 for p in self.db.strategy_proposals if p["created_at"] >= cutoff)
+            return _FakeResult(one=(cnt,))
+
+        if "FROM strategy_proposals WHERE status IN ('DROPPED', 'RETIRED')" in normalized:
+            rows = [
+                (p["archetype"], p["status"], p.get("failure_reason"))
+                for p in self.db.strategy_proposals
+                if p.get("status") in {"DROPPED", "RETIRED"} and p.get("failure_reason")
+            ]
+            return _FakeResult(all_rows=rows)
+
+        if "SELECT proposal_id, status FROM strategy_proposals WHERE spec_hash = %s" in normalized:
+            sh = str(params[0])
+            for p in self.db.strategy_proposals:
+                if p.get("spec_hash") == sh:
+                    return _FakeResult(one=(p["proposal_id"], p["status"]))
+            return _FakeResult(one=None)
+
+        if "INSERT INTO strategy_proposals" in normalized:
+            raw_spec = params[6].obj if hasattr(params[6], "obj") else params[6]
+            prop = {
+                "proposal_id": str(params[0]),
+                "spec_hash": str(params[1]),
+                "archetype": str(params[2]),
+                "timeframe": str(params[3]),
+                "session_start_utc": str(params[4]),
+                "session_end_utc": str(params[5]),
+                "spec_json": dict(raw_spec) if isinstance(raw_spec, dict) else {},
+                "status": "PROPOSED",
+                "failure_reason": None,
+                "created_at": params[7],
+                "updated_at": params[8],
+            }
+            self.db.strategy_proposals.append(prop)
+            return _FakeResult()
+
+        if "INSERT INTO seat_scorecards" in normalized:
+            sid = str(params[0])
+            sname = str(params[1])
+            app_inc = int(params[2])
+            rej_inc = int(params[3])
+            win_inc = int(params[4])
+            ret_inc = int(params[5])
+            init_consec = int(params[6])
+            existing = self.db.seat_scorecards.get(sid)
+            if existing is None:
+                existing = {
+                    "seat_id": sid,
+                    "seat_name": sname,
+                    "approvals": app_inc,
+                    "rejections_caught": rej_inc,
+                    "shadow_wins": win_inc,
+                    "shadow_retirements": ret_inc,
+                    "consecutive_failures": init_consec,
+                    "strict_mode": init_consec >= 3,
+                    "updated_at": datetime.now(UTC),
+                }
+                self.db.seat_scorecards[sid] = existing
+            else:
+                existing["seat_name"] = sname
+                existing["approvals"] += app_inc
+                existing["rejections_caught"] += rej_inc
+                existing["shadow_wins"] += win_inc
+                existing["shadow_retirements"] += ret_inc
+                if "consecutive_failures = 0" in normalized:
+                    existing["consecutive_failures"] = 0
+                    existing["strict_mode"] = False
+                elif "consecutive_failures + 1" in normalized:
+                    existing["consecutive_failures"] += 1
+                    existing["strict_mode"] = existing["consecutive_failures"] >= 3
+            return _FakeResult(
+                one=(
+                    existing["seat_id"],
+                    existing["seat_name"],
+                    existing["approvals"],
+                    existing["rejections_caught"],
+                    existing["shadow_wins"],
+                    existing["shadow_retirements"],
+                    existing["consecutive_failures"],
+                    existing["strict_mode"],
+                    existing["updated_at"],
+                )
+            )
+
+        if "SELECT strict_mode FROM seat_scorecards WHERE seat_id = %s" in normalized:
+            sid = str(params[0])
+            sc = self.db.seat_scorecards.get(sid)
+            return _FakeResult(one=(sc["strict_mode"],) if sc else None)
+
+        if "FROM seat_scorecards ORDER BY seat_id ASC" in normalized:
+            rows = [
+                (
+                    sc["seat_id"],
+                    sc["seat_name"],
+                    sc["approvals"],
+                    sc["rejections_caught"],
+                    sc["shadow_wins"],
+                    sc["shadow_retirements"],
+                    sc["consecutive_failures"],
+                    sc["strict_mode"],
+                    sc["updated_at"],
+                )
+                for _, sc in sorted(self.db.seat_scorecards.items())
+            ]
+            return _FakeResult(all_rows=rows)
+
         return _FakeResult()
 
 
@@ -206,6 +399,10 @@ class _FakeDbPool:
         self.luna_tasks: dict[str, dict[str, Any]] = {}
         self.nova_audits: list[dict[str, Any]] = []
         self.pod_executions: list[dict[str, Any]] = []
+        self.qa_verdicts: list[dict[str, Any]] = []
+        self.paper_candidates: list[dict[str, Any]] = []
+        self.strategy_proposals: list[dict[str, Any]] = []
+        self.seat_scorecards: dict[str, dict[str, Any]] = {}
         self.queries: list[tuple[str, tuple[Any, ...]]] = []
 
     @contextmanager
@@ -296,7 +493,10 @@ async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5(
     db = _FakeDbPool()
     now = datetime.now(UTC)
     task_id = str(uuid4())
-    counter_spec = "XAU 15m, UTC 00:00-06:00, >=100 trades, fixed 1:2 R:R"
+    counter_spec = (
+        "STRAT_SMA18_5M_V1 sma_18_2candle_breakout XAU 5m, "
+        "UTC 07:00-18:00, >=100 trades, fixed 1:2 R:R"
+    )
 
     db.luna_tasks[task_id] = {
         "task_id": task_id,
@@ -338,9 +538,10 @@ async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5(
                                 "content": json.dumps(
                                     {
                                         "symbol": "XAU/USD",
-                                        "timeframe": "15m",
-                                        "session_utc": "00:00-06:00",
-                                        "entry_rule": "Asia session range breakout",
+                                        "archetype": "sma_18_2candle_breakout",
+                                        "timeframe": "5m",
+                                        "session_utc": "07:00-18:00 UTC",
+                                        "entry_rule": "18-SMA 2-candle breakout setup",
                                         "exit_rule": "1:2 R:R fixed TP/SL",
                                         "min_trades": 100,
                                         "rr_target": 2.0,
@@ -364,7 +565,7 @@ async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5(
                         {
                             "message": {
                                 "content": (
-                                    "Engine-5 XAU 15m (00:00-06:00 UTC) completed >=100 trades "
+                                    "Engine-5 XAU 5m (08:00-17:00 UTC) completed >=100 trades "
                                     "with deterministic spread/slippage and OOS split."
                                 )
                             }
@@ -395,6 +596,9 @@ async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5(
     assert result.model_used == "deepseek/deepseek-v4-pro -> deepseek/deepseek-v4-flash"
     assert result.is_standby is False
     assert result.ready_for_blind_qa is True
+    assert result.artifact_json["lineage"]["archetype"] == "sma_18_2candle_breakout"
+    assert result.artifact_json["lineage"]["timeframe"] == "5m"
+    assert result.artifact_json["lineage"]["spec_hash"]
 
     # Verify #4 -> #5 invocation order and that Quant received Nova's counter_proposal
     assert [c["model"] for c in seen_calls] == [
@@ -498,11 +702,12 @@ async def test_seat4_1m_spec_honors_timeframe_and_trade_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import core.pod_dispatcher as pod_dispatcher_mod
+    from aurelia.xau_backtester import BacktestMetrics
 
     db = _FakeDbPool()
     now = datetime.now(UTC)
     task_id = str(uuid4())
-    spec_1m = "XAU/USD 1m, UTC 00:00-06:00, 100-130 trades, fixed 1:2 R:R"
+    spec_1m = "XAU/USD 1m sma_18_2candle_breakout, UTC 07:00-17:00, 100-130 trades, fixed 1:2 R:R"
 
     db.luna_tasks[task_id] = {
         "task_id": task_id,
@@ -518,11 +723,51 @@ async def test_seat4_1m_spec_honors_timeframe_and_trade_cap(
     assert claimed is not None
 
     sim_calls: list[dict[str, Any]] = []
-    real_sim = pod_dispatcher_mod.simulate_xau_rr_strategy
 
-    def _spy_sim(**kwargs: Any) -> Any:
+    def _spy_sim(**kwargs: Any) -> BacktestMetrics:
         sim_calls.append(kwargs)
-        return real_sim(**kwargs)
+        return BacktestMetrics(
+            seed=42,
+            rr_target=float(kwargs["rr_target"]),
+            nominal_rr=float(kwargs["rr_target"]),
+            spread_points=float(kwargs["spread_points"]),
+            slippage_points=float(kwargs["slippage_points"]),
+            net_rr_after_costs=1.8,
+            total_signals=140,
+            spread_rejected_signals=5,
+            executed_trades=120,
+            wins=54,
+            losses=66,
+            win_rate=0.45,
+            gross_pnl_usd=1800.0,
+            net_pnl_usd=1200.0,
+            expectancy_per_trade_usd=10.0,
+            profit_factor=1.35,
+            max_drawdown_usd=450.0,
+            max_drawdown_pct=4.5,
+            account_equity=10000.0,
+            risk_pct=1.0,
+            trade_log=[
+                {
+                    "outcome": "WIN" if i % 2 == 0 else "LOSS",
+                    "pnl_usd": 20.0 if i % 2 == 0 else -10.0,
+                }
+                for i in range(120)
+            ],
+            timeframe=str(kwargs["timeframe"]),
+            archetype=str(kwargs["archetype"]),
+            session_window=str(kwargs["session_window"]),
+            slippage_sensitivity={
+                "pf_1x": 1.35,
+                "pf_1_5x": 1.25,
+                "pf_2x": 1.15,
+                "exp_1x": 10.0,
+                "exp_2x": 5.0,
+            },
+            spread_pips=1.8,
+            slippage_pips=0.3,
+            avg_stop_pips=50.0,
+        )
 
     monkeypatch.setattr(pod_dispatcher_mod, "simulate_xau_rr_strategy", _spy_sim)
 
@@ -806,9 +1051,10 @@ async def test_nova_counter_preserves_raw_prompt_po3_archetype_session_and_rr(
 
 
 @pytest.mark.anyio
-async def test_london_breakout_target_r_overrides_quant_asian_defaults(
+async def test_london_breakout_unimplemented_dispatches_track_b_forge(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Unimplemented archetype (london_breakout) routes to Track B #8 Forge + 3/4 merge."""
     import core.pod_dispatcher as pod_dispatcher_mod
 
     db = _FakeDbPool()
@@ -831,50 +1077,60 @@ async def test_london_breakout_target_r_overrides_quant_asian_defaults(
     claimed = claim_next_approved_task(db)
     assert claimed is not None
 
-    sim_calls: list[dict[str, Any]] = []
-    real_sim = pod_dispatcher_mod.simulate_xau_rr_strategy
+    monkeypatch.setattr(
+        pod_dispatcher_mod,
+        "run_forge_worktree_checks",
+        lambda **kw: {
+            "passed": True,
+            "output": "ruff + pytest green",
+            "worktree_path": "../au-playground",
+            "branch": kw["branch"],
+            "diff": "+def _simulate_london_breakout(): pass",
+        },
+    )
 
-    def _spy_sim(**kwargs: Any) -> Any:
-        sim_calls.append(kwargs)
-        return real_sim(**kwargs)
-
-    monkeypatch.setattr(pod_dispatcher_mod, "simulate_xau_rr_strategy", _spy_sim)
+    invoked_seats: list[str] = []
 
     def _mock_llm(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         model = body["model"]
+        sys_msg = str((body.get("messages") or [{}])[0].get("content") or "")
         if model == "deepseek/deepseek-v4-pro":
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [
-                        {
-                            "message": {
-                                "content": json.dumps(
-                                    {
-                                        "symbol": "XAU/USD",
-                                        "timeframe": "15m",
-                                        "archetype": "asian_breakout",
-                                        "session_window": "00:00-06:00 UTC",
-                                        "min_trades": 100,
-                                        "rr_target": 2.0,
-                                    }
-                                )
-                            }
-                        }
-                    ],
-                    "usage": {"prompt_tokens": 150, "completion_tokens": 60},
-                },
+            invoked_seats.append("#4")
+            content = json.dumps(
+                {
+                    "symbol": "XAU/USD",
+                    "timeframe": "15m",
+                    "archetype": "asian_breakout",
+                    "session_window": "00:00-06:00 UTC",
+                    "min_trades": 100,
+                    "rr_target": 2.0,
+                }
             )
-        if model == "deepseek/deepseek-v4-flash":
-            return httpx.Response(
-                200,
-                json={
-                    "choices": [{"message": {"content": ""}}],
-                    "usage": {"prompt_tokens": 180, "completion_tokens": 10},
-                },
+        elif model == "kimi-k2.7-code":
+            invoked_seats.append("#8")
+            content = json.dumps(
+                {
+                    "summary": "Implemented london_breakout simulator",
+                    "files_changed": ["src/aurelia/xau_backtester.py"],
+                    "patch_notes": "Added deterministic 15m London breakout.",
+                }
             )
-        raise AssertionError(f"Unexpected model invoked: {model}")
+        elif model == "moonshotai/Kimi-K3" or "Sylvie" in sys_msg:
+            invoked_seats.append("#3")
+            content = json.dumps({"approved": True, "notes": "Clean diff."})
+        elif model == "qwen4-max" or "Nova" in sys_msg:
+            invoked_seats.append("#1")
+            content = json.dumps({"approved": True, "notes": "Tests green."})
+        else:
+            raise AssertionError(f"Unexpected model invoked: {model}")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 40},
+            },
+        )
 
     async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)) as client:
         router = SeatRouter(
@@ -886,14 +1142,17 @@ async def test_london_breakout_target_r_overrides_quant_asian_defaults(
         )
         result = await execute_claimed_task(claimed, db, router)
 
-    assert len(sim_calls) == 1
-    assert sim_calls[0]["archetype"] == "london_breakout"
-    assert sim_calls[0]["session_window"] == "07:00-10:00 UTC"
-    assert sim_calls[0]["rr_target"] == 1.8
-
+    assert invoked_seats == ["#4", "#8", "#3", "#1"]
+    assert result.ready_for_blind_qa is False
+    assert result.artifact_json["track"] == "B"
     assert result.artifact_json["archetype"] == "london_breakout"
-    assert result.artifact_json["session_window"] == "07:00-10:00 UTC"
-    assert result.artifact_json["rr_ratio"] == 1.8
+    assert result.artifact_json["worktree_branch"] == "exp/strat-london_breakout"
+    pkt = result.artifact_json["merge_packet"]
+    assert pkt is not None
+    assert pkt["nova_approved"] is True
+    assert pkt["sylvie_approved"] is True
+    assert pkt["quorum_votes"] == 2
+    assert pkt["quorum_required"] == 3
 
 
 @pytest.mark.anyio
@@ -1106,7 +1365,11 @@ def test_seat_and_chat_prompts_include_xau_pip_convention() -> None:
 
 
 @pytest.mark.anyio
-async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary() -> None:
+async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.pod_dispatcher as pod_dispatcher_mod
+    from aurelia.xau_backtester import BacktestMetrics
     from core.pod_dispatcher import _execute_quant_pipeline, _extract_pip_bounds
 
     bounds = _extract_pip_bounds("Run 15m asian_breakout with stop 100 pips and max spread 3 pips")
@@ -1116,6 +1379,51 @@ async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary() -> Non
     assert bounds["spread_pips"] == 3.0
     assert bounds["spread_usd"] == 0.30
     assert bounds["spread_points"] == 30.0
+
+    captured_kwargs: dict[str, Any] = {}
+
+    def _mock_sim(**kwargs: Any) -> BacktestMetrics:
+        captured_kwargs.update(kwargs)
+        rr = float(kwargs.get("rr_target") or 2.3)
+        params = dict(kwargs.get("params") or {})
+        return BacktestMetrics(
+            seed=42,
+            timeframe=str(kwargs["timeframe"]),
+            archetype=str(kwargs["archetype"]),
+            session_window=str(kwargs["session_window"]),
+            rr_target=rr,
+            nominal_rr=rr,
+            spread_points=18.0,
+            slippage_points=3.0,
+            net_rr_after_costs=round(rr - 0.15, 4),
+            total_signals=140,
+            spread_rejected_signals=20,
+            executed_trades=120,
+            wins=60,
+            losses=60,
+            win_rate=0.50,
+            gross_pnl_usd=2400.0,
+            net_pnl_usd=1800.0,
+            expectancy_per_trade_usd=15.0,
+            profit_factor=1.50,
+            max_drawdown_usd=350.0,
+            max_drawdown_pct=3.5,
+            account_equity=10000.0,
+            risk_pct=1.0,
+            trade_log=[],
+            slippage_sensitivity={
+                "pf_1x": 1.50,
+                "pf_1_5x": 1.35,
+                "pf_2x": 1.20,
+                "exp_1x": 15.0,
+                "exp_2x": 10.0,
+            },
+            spread_pips=1.8,
+            slippage_pips=0.3,
+            avg_stop_pips=float(params.get("sl_distance_points") or 1000.0) / 10.0,
+        )
+
+    monkeypatch.setattr(pod_dispatcher_mod, "simulate_xau_rr_strategy", _mock_sim)
 
     db = _FakeDbPool()
 
@@ -1132,11 +1440,11 @@ async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary() -> Non
                                 "content": json.dumps(
                                     {
                                         "symbol": "XAU/USD",
-                                        "timeframe": "15m",
-                                        "archetype": "asian_breakout",
-                                        "session_window": "00:00-06:00 UTC",
+                                        "timeframe": "5m",
+                                        "archetype": "three_candle_breakout",
+                                        "session_window": "08:00-17:00 UTC",
                                         "min_trades": 100,
-                                        "rr_ratio": 2.0,
+                                        "rr_ratio": 2.3,
                                         "spread_points": 18.0,
                                         "slippage_points": 3.0,
                                     }
@@ -1166,7 +1474,7 @@ async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary() -> Non
             api_key="test-key",
         )
         _, _, _, artifact_json, summary_text, _, _ = await _execute_quant_pipeline(
-            effective_spec="15m asian_breakout 1:2 R:R",
+            effective_spec="5m three_candle_breakout 1:2.3 R:R stop 100 pips",
             router=router,
         )
 
@@ -1176,3 +1484,336 @@ async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary() -> Non
     assert bt["slippage_pips"] == 0.3
     assert bt["avg_stop_pips"] == 100.0
     assert "1.8 pips ($0.18) spread, 0.3 pips ($0.03) slippage" in summary_text
+
+
+@pytest.mark.anyio
+async def test_alpha_ideation_cooldown_cap_dedup_and_ny_po3_ban() -> None:
+    from core.pod_dispatcher import trigger_alpha_ideation_if_slot_open
+
+    db = _FakeDbPool()
+    db.strategy_proposals.append(
+        {
+            "proposal_id": "prev-drop-1",
+            "spec_hash": "dropped-hash",
+            "archetype": "ny_po3_ifvg",
+            "timeframe": "15m",
+            "session_start_utc": "14:00",
+            "session_end_utc": "17:00",
+            "status": "DROPPED",
+            "failure_reason": "Under-sampled under 1.5x slippage",
+            "created_at": datetime.now(UTC) - timedelta(hours=2),
+            "updated_at": datetime.now(UTC) - timedelta(hours=2),
+        }
+    )
+
+    llm_calls: list[dict[str, Any]] = []
+    alpha_payload = {
+        "archetype": "vwap_reclaim_breakout",
+        "timeframe": "5m",
+        "session_start_utc": "08:00",
+        "session_end_utc": "16:30",
+        "rr_ratio": 2.2,
+        "min_trades": 120,
+        "entry_rule": "5m close above session VWAP after liquidity sweep",
+        "exit_rule": "2.2R TP, swing SL, 20:45 UTC flat cutoff",
+        "rationale": "Avoids NY open chop.",
+    }
+
+    def _mock_alpha(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        llm_calls.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": json.dumps(alpha_payload)}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 80},
+            },
+        )
+
+    now = datetime.now(UTC)
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_alpha)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            settings=_offline_settings(),
+            http_client=client,
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        res1 = await trigger_alpha_ideation_if_slot_open(db, router, now_utc=now)
+        assert res1["triggered"] is True
+        assert res1["status"] == "PROPOSED"
+        assert res1["archetype"] == "vwap_reclaim_breakout"
+        assert len(llm_calls) == 1
+        user_msg = llm_calls[0]["messages"][1]["content"]
+        assert "Under-sampled under 1.5x slippage" in user_msg
+        assert "1 pip = $0.10" in user_msg
+        assert "20:45 UTC" in user_msg
+        assert "ny_po3_ifvg" in user_msg
+
+        # 30-min cooldown blocks at $0 LLM cost
+        res_cd = await trigger_alpha_ideation_if_slot_open(
+            db, router, now_utc=now + timedelta(minutes=10)
+        )
+        assert res_cd["triggered"] is False
+        assert res_cd["reason"] == "cooldown_active"
+        assert len(llm_calls) == 1
+
+        # Duplicate spec_hash blocked after cooldown expires
+        res_dup = await trigger_alpha_ideation_if_slot_open(
+            db, router, now_utc=now + timedelta(minutes=35)
+        )
+        assert res_dup["triggered"] is False
+        assert res_dup["reason"] == "duplicate_spec_hash"
+
+        # Slot full (>= 3 active #6C) blocks at $0 LLM cost
+        calls_before = len(llm_calls)
+        db.paper_candidates = [
+            {"status": "promoted", "shadow_paused": False},
+            {"status": "promoted", "shadow_paused": False},
+            {"status": "active", "shadow_paused": False},
+        ]
+        res_full = await trigger_alpha_ideation_if_slot_open(
+            db, router, now_utc=now + timedelta(minutes=70)
+        )
+        assert res_full["triggered"] is False
+        assert res_full["reason"] == "slots_full"
+        assert len(llm_calls) == calls_before
+
+        # Daily cap (6/day) blocks at $0 LLM cost
+        db.paper_candidates = []
+        for idx in range(5):
+            db.strategy_proposals.append(
+                {
+                    "proposal_id": f"cap-{idx}",
+                    "spec_hash": f"cap-hash-{idx}",
+                    "archetype": "other",
+                    "timeframe": "5m",
+                    "session_start_utc": "08:00",
+                    "session_end_utc": "12:00",
+                    "status": "PROPOSED",
+                    "failure_reason": None,
+                    "created_at": now.replace(hour=0, minute=5) + timedelta(minutes=idx),
+                    "updated_at": now,
+                }
+            )
+        res_cap = await trigger_alpha_ideation_if_slot_open(
+            db, router, now_utc=now + timedelta(hours=2)
+        )
+        assert res_cap["triggered"] is False
+        assert res_cap["reason"] == "daily_cap_reached"
+        assert len(llm_calls) == calls_before
+
+
+@pytest.mark.anyio
+async def test_track_b_merge_callback_enforces_3_of_4_quorum_and_enqueues_chronos(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.pod_dispatcher as pod_dispatcher_mod
+    from bot.nova_callbacks import handle_merge_callback
+
+    db = _FakeDbPool()
+    task_id = str(uuid4())
+    db.luna_tasks[task_id] = {
+        "task_id": task_id,
+        "user_prompt": "Run asian_breakout 15m 1:2 R:R",
+        "intent_lane": "task_intake",
+        "target_seat": "#4",
+        "status": "approved",
+        "metadata": {"chat_id": "555000111"},
+        "created_at": datetime.now(UTC),
+    }
+
+    monkeypatch.setattr(
+        pod_dispatcher_mod,
+        "run_forge_worktree_checks",
+        lambda **kw: {
+            "passed": True,
+            "output": "green",
+            "worktree_path": "../au-playground",
+            "branch": kw["branch"],
+            "diff": "+def _simulate_asian(): pass",
+        },
+    )
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        model = body["model"]
+        sys_msg = str((body.get("messages") or [{}])[0].get("content") or "")
+        if model == "deepseek/deepseek-v4-pro":
+            content = json.dumps(
+                {
+                    "symbol": "XAU/USD",
+                    "timeframe": "15m",
+                    "archetype": "asian_breakout",
+                    "session_window": "00:00-06:00 UTC",
+                    "min_trades": 100,
+                    "rr_ratio": 2.0,
+                }
+            )
+        elif model == "kimi-k2.7-code":
+            content = json.dumps({"summary": "Added asian_breakout simulator"})
+        elif model == "moonshotai/Kimi-K3" or "Sylvie" in sys_msg:
+            content = json.dumps({"approved": True, "notes": "Sylvie LGTM"})
+        elif model == "qwen4-max" or "Nova" in sys_msg:
+            content = json.dumps({"approved": True, "notes": "Nova LGTM"})
+        else:
+            raise AssertionError(f"Unexpected model: {model}")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": content}}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+            },
+        )
+
+    sent_cards: list[dict[str, Any]] = []
+    router = SeatRouter(
+        db_pool=db,
+        settings=_offline_settings(),
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)),
+        seat_loader=lambda: _pod_seat_configs(),
+        api_base_url="https://mock.goat.local/v1",
+        api_key="test-key",
+    )
+    cycle_res = pod_dispatcher_mod.run_pod_cycle(
+        db,
+        router,
+        send_telegram_fn=lambda txt, **kw: sent_cards.append({"text": txt, **kw}),
+    )
+    assert cycle_res is not None
+    assert cycle_res["status"] == "awaiting_merge"
+    assert cycle_res["merge_packet"] is not None
+    merge_id = cycle_res["merge_packet"]["merge_id"]
+    assert len(sent_cards) == 1
+    assert "merge:approve:" in json.dumps(sent_cards[0]["reply_markup"])
+
+    # #0 Demon taps [Approve & Merge] -> 3/4 quorum satisfied, branch merged, #5 Chronos enqueued
+    merge_calls: list[dict[str, Any]] = []
+    cb_res = handle_merge_callback(
+        f"merge:approve:{merge_id}",
+        db_pool=db,
+        chat_id="555000111",
+        merge_runner=lambda **kw: merge_calls.append(kw) or {"merged": True, "git_head": "abc1234"},
+    )
+    assert cb_res["merged"] is True
+    assert cb_res["enqueued_task_id"] is not None
+    assert len(merge_calls) == 1
+    assert merge_calls[0]["branch_name"] == "exp/strat-asian_breakout"
+    enqueued = db.luna_tasks[cb_res["enqueued_task_id"]]
+    assert enqueued["status"] == "approved"
+    assert enqueued["metadata"]["chronos_enqueued"] is True
+
+
+def test_lead_scorecards_strict_mode_and_org_state_injection() -> None:
+    from aurelia.ledger import InMemoryLedgerRepository
+    from bot.luna_fast_lane import build_luna_org_context
+    from core.pod_dispatcher import is_seat_in_strict_mode, update_seat_scorecard
+
+    db = _FakeDbPool()
+    assert is_seat_in_strict_mode(db, "#4") is False
+
+    for _ in range(3):
+        update_seat_scorecard(db, "#4", "qa_rejection")
+        update_seat_scorecard(db, "#6", "rejection_caught")
+
+    assert is_seat_in_strict_mode(db, "#4") is True
+    assert db.seat_scorecards["#4"]["consecutive_failures"] == 3
+    assert db.seat_scorecards["#6"]["rejections_caught"] == 3
+
+    ledger = InMemoryLedgerRepository(settings=_offline_settings())
+    ledger._pool = db  # type: ignore[attr-defined]
+    org_state = build_luna_org_context(ledger, _offline_settings())
+    assert "Lead Scorecards:" in org_state
+    assert "STRICT_MODE=ON" in org_state
+    assert "#4 Aegis" in org_state
+
+
+@pytest.mark.anyio
+async def test_track_a_lineage_equality_and_strict_mode_nova_cosign() -> None:
+    from core.pod_dispatcher import (
+        PodExecutionResult,
+        validate_lineage_equality,
+        verify_nova_cosign_for_aegis,
+    )
+
+    good_artifact = {
+        "archetype": "three_candle_breakout",
+        "timeframe": "5m",
+        "lineage": {
+            "spec_hash": "hash_aaa",
+            "archetype": "three_candle_breakout",
+            "timeframe": "5m",
+            "git_head": "deadbeef",
+        },
+        "strategy_spec": {
+            "spec_hash": "hash_aaa",
+            "archetype": "three_candle_breakout",
+            "timeframe": "5m",
+        },
+        "backtest_metrics": {
+            "spec_hash": "hash_aaa",
+            "archetype": "three_candle_breakout",
+            "timeframe": "5m",
+            "git_head": "deadbeef",
+        },
+    }
+    ok, reason = validate_lineage_equality(good_artifact, expected_git_head="deadbeef")
+    assert ok is True and reason is None
+
+    bad_hash = {
+        **good_artifact,
+        "backtest_metrics": {**good_artifact["backtest_metrics"], "spec_hash": "hash_bbb"},
+    }
+    ok_hash, msg_hash = validate_lineage_equality(bad_hash)
+    assert ok_hash is False and msg_hash is not None
+
+    ok_head, msg_head = validate_lineage_equality(good_artifact, expected_git_head="cafe1234")
+    assert ok_head is False and msg_head is not None
+
+    db = _FakeDbPool()
+
+    def _mock_nova(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert body["model"] == "qwen4-max"
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"cosign": False, "reason": "Strict mode veto: fragile OOS"}
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 40, "completion_tokens": 20},
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_nova)) as client:
+        router = SeatRouter(
+            db_pool=db,
+            settings=_offline_settings(),
+            http_client=client,
+            seat_loader=lambda: _pod_seat_configs(),
+            api_base_url="https://mock.goat.local/v1",
+            api_key="test-key",
+        )
+        execution = PodExecutionResult(
+            execution_id="exec-strict-1",
+            task_id="task-strict-1",
+            seat_id="4",
+            persona_used="Quant -> Engine-5",
+            model_used="deepseek/deepseek-v4-pro -> deepseek/deepseek-v4-flash",
+            is_standby=False,
+            effective_spec="5m three_candle_breakout",
+            artifact_json=good_artifact,
+            summary_text="Aegis 5m backtest",
+            latency_ms=120,
+            cost_usd=0.01,
+        )
+        cosigned, veto_reason = await verify_nova_cosign_for_aegis(execution, router)
+
+    assert cosigned is False
+    assert "Strict mode veto" in veto_reason

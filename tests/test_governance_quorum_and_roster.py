@@ -36,7 +36,7 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
         "#0": "human",
         "+1": "gpt-6-luna",
         "#1": "qwen4-max",
-        "#2": "glm-5.3-flash",
+        "#2": "glm-5.3",
         "#3": "gpt-5.6-sol",
         "#4": "deepseek-v4-pro",
         "#5": "gemini-3.8-flash",
@@ -51,7 +51,11 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
         assert AURELIA_SEAT_ROSTER[seat_key]["model"] == expected_model
         assert resolve_seat_model(seat_key) == expected_model
 
-    for escalated_seat in ("#1", "#3", "#8", "pool_deep"):
+    assert AURELIA_SEAT_ROSTER["#2"]["name"] == "Alpha"
+    assert AURELIA_SEAT_ROSTER["#2"]["role"] == "XAU Strategy Architect"
+    assert AURELIA_SEAT_ROSTER["#2"]["vote_weight"] == 0
+
+    for escalated_seat in ("#1", "#2", "#3", "#8", "pool_deep"):
         assert AURELIA_SEAT_ROSTER[escalated_seat]["escalation"] == ESCALATION_MODEL
 
     assert GOVERNANCE_QUORUM == {
@@ -64,7 +68,8 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
     for roster in (LOCKED_ROSTER, GOAT_M1_ROSTER):
         assert roster["+1"].model_name == "gpt-6-luna"
         assert roster["1"].model_name == "qwen4-max"
-        assert roster["2"].model_name == "glm-5.3-flash"
+        assert roster["2"].model_name == "glm-5.3"
+        assert roster["2"].role_name == "XAU Strategy Architect"
         assert roster["3"].model_name == "gpt-5.6-sol"
         assert roster["4"].model_name == "deepseek-v4-pro"
         assert roster["5"].model_name == "gemini-3.8-flash"
@@ -294,6 +299,8 @@ def test_ping_seat_returns_runtime_bindings_with_empty_db_history() -> None:
     cases = [
         ("#0", "Demon", "Sovereign Lead / Final Decision Authority", "human", 2),
         ("Demon", "Demon", "Sovereign Lead / Final Decision Authority", "human", 2),
+        ("#2", "Alpha", "XAU Strategy Architect", "glm-5.3", 0),
+        ("Alpha", "Alpha", "XAU Strategy Architect", "glm-5.3", 0),
         ("#3", "Sylvie", "CTO & GitHub Ops", "gpt-5.6-sol", 1),
         ("Sylvie", "Sylvie", "CTO & GitHub Ops", "gpt-5.6-sol", 1),
         ("#4", "Aegis", "XAU Desk Lead", "deepseek-v4-pro", 0),
@@ -335,3 +342,32 @@ def test_ping_seat_returns_runtime_bindings_with_empty_db_history() -> None:
 
     assert sync_seats_registry(_FakePool()) == len(AURELIA_SEAT_ROSTER)
     assert len(executed_rows) == len(AURELIA_SEAT_ROSTER)
+
+
+def test_migration_010_and_root_cleanup() -> None:
+    """Verify migration 010 defines strategy_proposals & seat_scorecards and root junk is gone."""
+    import subprocess
+    from pathlib import Path
+
+    sql_path = Path("migrations/010_phase6_strategy_pipeline_and_scorecards.sql")
+    assert sql_path.exists()
+    sql_lines = [
+        line
+        for line in sql_path.read_text(encoding="utf-8").splitlines()
+        if not line.lstrip().startswith("--")
+    ]
+    upper = "\n".join(sql_lines).upper()
+    assert "CREATE TABLE IF NOT EXISTS STRATEGY_PROPOSALS" in upper
+    assert "CREATE TABLE IF NOT EXISTS SEAT_SCORECARDS" in upper
+    assert "PROPOSAL_ID" in upper and "SPEC_HASH" in upper
+    assert "CONSECUTIVE_FAILURES" in upper and "STRICT_MODE" in upper
+    assert "DROP TABLE" not in upper
+    assert "TRUNCATE" not in upper
+
+    tracked = (
+        subprocess.check_output(["git", "ls-files"])
+        .decode("utf-8", errors="ignore")
+        .splitlines()
+    )
+    assert "0.75`" not in tracked
+    assert "`three_candle_breakout`" not in tracked

@@ -629,6 +629,23 @@ class TelegramBridge:
                 callback_query_id=cq_id,
             )
 
+        if data.startswith("merge:"):
+            from bot.nova_callbacks import handle_merge_callback
+
+            msg_id = message.get("message_id") if isinstance(message, Mapping) else None
+            orig_text = message.get("text") if isinstance(message, Mapping) else None
+            db_pool = getattr(self.ledger, "_pool", None)
+            return handle_merge_callback(
+                data,
+                db_pool=db_pool,
+                ledger=self.ledger,
+                chat_id=chat_id_str,
+                message_id=int(msg_id) if msg_id is not None else None,
+                original_text=str(orig_text) if orig_text is not None else None,
+                telegram_bridge=self,
+                callback_query_id=cq_id,
+            )
+
         if data.startswith("verdict:"):
             parts = data.split(":", 2)
             if len(parts) == 3 and parts[1] in {"approve", "reject"} and parts[2]:
