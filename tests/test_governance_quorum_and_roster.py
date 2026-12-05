@@ -65,6 +65,22 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
         "required": 3,
     }
 
+    assert LOCKED_ROSTER["6"].model_name == "glm-5.3"
+    assert LOCKED_ROSTER["7"].model_name == "claude-haiku-5.5"
+    assert LOCKED_ROSTER["8"].model_name == "moonshotai/Kimi-K2.7-Code"
+    assert LOCKED_ROSTER["8"].fallback_model_name == "zai-org/GLM-5.3"
+    assert LOCKED_ROSTER["pool_fast"].model_name == "deepseek-v4.1-flash"
+    assert LOCKED_ROSTER["pool_deep"].model_name == "gemini-3.8-flash"
+
+    assert GOAT_M1_ROSTER["6"].model_name == "GLM-5.4"
+    assert GOAT_M1_ROSTER["6"].fallback_model_name == "Grok 4.7"
+    assert GOAT_M1_ROSTER["7"].model_name == "Glyph Cluster"
+    assert GOAT_M1_ROSTER["7"].fallback_model_name == "Flint 1.1"
+    assert GOAT_M1_ROSTER["8"].model_name == "Kimi K3.1 Pro"
+    assert GOAT_M1_ROSTER["8"].fallback_model_name == "GLM-5.4"
+    assert GOAT_M1_ROSTER["pool_fast"].model_name == "MiMo V2.6 Pro"
+    assert GOAT_M1_ROSTER["pool_deep"].model_name == "SubQ Savant 1.4"
+
     for roster in (LOCKED_ROSTER, GOAT_M1_ROSTER):
         assert roster["+1"].model_name == "gpt-6-luna"
         assert roster["1"].model_name == "qwen4-max"
@@ -74,12 +90,6 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
         assert roster["3"].model_name == "gpt-5.6-sol"
         assert roster["4"].model_name == "deepseek-v4-pro"
         assert roster["5"].model_name == "gemini-3.8-flash"
-        assert roster["6"].model_name == "glm-5.3"
-        assert roster["7"].model_name == "claude-haiku-5.5"
-        assert roster["8"].model_name == "moonshotai/Kimi-K2.7-Code"
-        assert roster["8"].fallback_model_name == "zai-org/GLM-5.3"
-        assert roster["pool_fast"].model_name == "deepseek-v4.1-flash"
-        assert roster["pool_deep"].model_name == "gemini-3.8-flash"
 
 
 def test_quorum_math_and_demon_veto_override() -> None:

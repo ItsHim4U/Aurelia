@@ -126,12 +126,22 @@ def resolve_seat_entry(seat_id: str) -> dict[str, Any]:
     return AURELIA_SEAT_ROSTER[key]
 
 
-def resolve_seat_model(seat_id: str, *, estimated_tokens: int = 0) -> str:
+def resolve_seat_model(
+    seat_id: str,
+    *,
+    estimated_tokens: int = 0,
+    settings: "Settings | None" = None,
+) -> str:
     """Resolve the effective model ID for `seat_id`, applying >250K context escalation on #3."""
     key = normalize_roster_seat_key(seat_id)
     entry = resolve_seat_entry(key)
     if key == "#3" and estimated_tokens > CONTEXT_OVERFLOW_THRESHOLD_TOKENS:
         return str(entry.get("escalation") or ESCALATION_MODEL)
+    if settings is not None:
+        roster_key = key.lstrip("#") if key.startswith("#") else key
+        active_roster = get_active_roster(settings)
+        if roster_key in active_roster:
+            return active_roster[roster_key].model_name
     return str(entry["model"])
 
 
@@ -152,6 +162,7 @@ class SeatSpec:
     fallback_protocol: ProtocolName | None = None
     fallback_input_per_1m: float | None = None
     fallback_output_per_1m: float | None = None
+    pool_models: tuple[str, ...] = ()
 
 
 LOCKED_ROSTER: dict[str, SeatSpec] = {
@@ -376,9 +387,13 @@ GOAT_M1_ROSTER: dict[str, SeatSpec] = {
         role_name="QA, Security & Compliance Auditor",
         provider="goat",
         protocol="openai",
-        model_name="glm-5.3",
+        model_name="GLM-5.4",
         input_cost_per_1m=1.40,
         output_cost_per_1m=4.40,
+        fallback_model_name="Grok 4.7",
+        fallback_protocol="openai",
+        fallback_input_per_1m=1.40,
+        fallback_output_per_1m=4.40,
         batch_only=False,
         essential=True,
     ),
@@ -386,10 +401,14 @@ GOAT_M1_ROSTER: dict[str, SeatSpec] = {
         seat_id="7",
         role_name="Ops & Telemetry",
         provider="goat",
-        protocol="anthropic",
-        model_name="claude-haiku-5.5",
+        protocol="openai",
+        model_name="Glyph Cluster",
         input_cost_per_1m=0.10,
         output_cost_per_1m=0.50,
+        fallback_model_name="Flint 1.1",
+        fallback_protocol="openai",
+        fallback_input_per_1m=0.10,
+        fallback_output_per_1m=0.50,
         batch_only=False,
         essential=True,
     ),
@@ -398,10 +417,10 @@ GOAT_M1_ROSTER: dict[str, SeatSpec] = {
         role_name="Dedicated Sandbox Builder",
         provider="goat",
         protocol="openai",
-        model_name="moonshotai/Kimi-K2.7-Code",
+        model_name="Kimi K3.1 Pro",
         input_cost_per_1m=0.95,
         output_cost_per_1m=4.00,
-        fallback_model_name="zai-org/GLM-5.3",
+        fallback_model_name="GLM-5.4",
         fallback_protocol="openai",
         fallback_input_per_1m=1.40,
         fallback_output_per_1m=4.40,
@@ -413,9 +432,14 @@ GOAT_M1_ROSTER: dict[str, SeatSpec] = {
         role_name="Contract Worker Data",
         provider="goat",
         protocol="openai",
-        model_name="deepseek-v4.1-flash",
+        model_name="MiMo V2.6 Pro",
         input_cost_per_1m=0.15,
         output_cost_per_1m=0.60,
+        fallback_model_name="deepseek-v4.1-flash",
+        fallback_protocol="openai",
+        fallback_input_per_1m=0.15,
+        fallback_output_per_1m=0.60,
+        pool_models=("MiMo V2.6 Pro", "deepseek-v4.1-flash"),
         batch_only=False,
         essential=False,
     ),
@@ -424,13 +448,14 @@ GOAT_M1_ROSTER: dict[str, SeatSpec] = {
         role_name="Research Scout",
         provider="goat",
         protocol="openai",
-        model_name="gemini-3.8-flash",
+        model_name="SubQ Savant 1.4",
         input_cost_per_1m=1.50,
         output_cost_per_1m=7.50,
         fallback_model_name=ESCALATION_MODEL,
         fallback_protocol="anthropic",
         fallback_input_per_1m=2.00,
         fallback_output_per_1m=10.00,
+        pool_models=("SubQ Savant 1.4", "gemini-3.8-flash"),
         batch_only=False,
         essential=False,
     ),

@@ -464,3 +464,190 @@ def test_call_chat_completions_reasoning_models_budget_effort_and_empty_diag(
         assert "completion_tokens" in caplog.text
 
     _run_coro(_run())
+
+
+def test_invoke_seat_enforces_4096_floor_goat_m1_roster_and_scoped_memory() -> None:
+    from contextlib import contextmanager
+
+    from aurelia.config import Settings
+    from core.seat_memory import load_active_seat_memories, record_seat_memory
+    from core.seat_router import DEFAULT_MAX_TOKENS, SeatConfig, SeatRouter
+
+    class _MemConn:
+        def __init__(self, store: list[dict[str, Any]]) -> None:
+            self._store = store
+            self._one: Any = None
+            self._rows: list[Any] = []
+
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _MemConn:
+            norm = " ".join(sql.split())
+            if "SELECT memory_id FROM seat_memory" in norm:
+                self._one = None
+                self._rows = []
+            elif "INSERT INTO seat_memory" in norm:
+                self._store.append(
+                    {
+                        "memory_id": f"mem-{len(self._store) + 1}",
+                        "seat_id": params[0],
+                        "department": params[1],
+                        "category": params[2],
+                        "lesson": params[3],
+                        "source_ref": params[4],
+                        "hit_count": 0,
+                        "is_active": True,
+                    }
+                )
+                self._one = (f"mem-{len(self._store)}",)
+            elif "FROM seat_memory" in norm:
+                target_seat = str(params[0]) if params else "#8"
+                dept = str(params[1]) if len(params) > 1 else "engineering"
+                limit = int(params[2]) if len(params) > 2 else 8
+                matched = [
+                    r
+                    for r in self._store
+                    if r["is_active"]
+                    and (
+                        (
+                            target_seat == "#8"
+                            and (
+                                (r["seat_id"] in {"#1", "#4"} and r["category"] == "invariant")
+                                or (r["seat_id"] == target_seat and r["department"] == dept)
+                            )
+                        )
+                        or (r["seat_id"] == target_seat and r["department"] == dept)
+                    )
+                ]
+                self._rows = [
+                    (
+                        r["memory_id"],
+                        r["seat_id"],
+                        r["department"],
+                        r["category"],
+                        r["lesson"],
+                        r["source_ref"],
+                        r["hit_count"],
+                        r["is_active"],
+                    )
+                    for r in matched[:limit]
+                ]
+            elif "SELECT daily_cap_usd FROM seats_registry" in norm:
+                self._one = (1.3,)
+            else:
+                self._one = None
+                self._rows = []
+            return self
+
+        def fetchone(self) -> Any:
+            return self._one
+
+        def fetchall(self) -> list[Any]:
+            return list(self._rows)
+
+    class _MemDb:
+        def __init__(self) -> None:
+            self.rows: list[dict[str, Any]] = []
+
+        @contextmanager
+        def connection(self):
+            yield _MemConn(self.rows)
+
+    db = _MemDb()
+    record_seat_memory(
+        db,
+        seat_id="#1",
+        department="engineering",
+        category="invariant",
+        lesson="Never bypass ruff check before commit",
+    )
+    record_seat_memory(
+        db,
+        seat_id="#6",
+        department="assurance",
+        category="mistake",
+        lesson="Assurance-only lesson must not leak to Forge",
+    )
+
+    forge_memories = load_active_seat_memories(db, seat_id="#8", department="engineering", limit=8)
+    assert any("Never bypass ruff check" in m["lesson"] for m in forge_memories)
+    assert not any("Assurance-only lesson" in m["lesson"] for m in forge_memories)
+
+    goat_settings = Settings(
+        _env_file=None,
+        roster_profile="goat_m1",
+        goat_api_key="test-goat-key",
+        goat_base_url="https://mock.goat.local/v1",
+    )
+    payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+            },
+        )
+
+    async def _run() -> None:
+        class _DbWithSeats(_MemDb):
+            def __init__(self, rows_ref: list[dict[str, Any]]) -> None:
+                super().__init__()
+                self.rows = rows_ref
+
+        class _ConnWithSeats(_MemConn):
+            def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _ConnWithSeats:
+                norm = " ".join(sql.split())
+                if "FROM seats_registry" in norm and "SELECT seat_id, role" in norm:
+                    self._rows = [
+                        (
+                            "8",
+                            "Dedicated Sandbox Builder",
+                            "engineering",
+                            "Forge",
+                            "stale-slug",
+                            "Cipher",
+                            "stale-fallback",
+                            "[Standby: Cipher]",
+                            1.3,
+                            True,
+                        )
+                    ]
+                    return self
+                super().execute(sql, params)
+                return self
+
+        class _Pool(_DbWithSeats):
+            @contextmanager
+            def connection(self):
+                yield _ConnWithSeats(self.rows)
+
+        pool = _Pool(db.rows)
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            router = SeatRouter(
+                db_pool=pool,
+                settings=goat_settings,
+                http_client=client,
+                api_base_url="https://mock.goat.local/v1",
+                api_key="test-goat-key",
+            )
+            resp = await router.invoke_seat(
+                "8",
+                [{"role": "user", "content": "Implement clean module"}],
+                max_tokens=250,
+                department="engineering",
+            )
+        assert isinstance(SeatConfig, type)
+        assert resp.model_id == "Kimi K3.1 Pro"
+        assert payloads[0]["model"] == "Kimi K3.1 Pro"
+        assert payloads[0]["max_tokens"] == DEFAULT_MAX_TOKENS
+        sys_contents = " ".join(
+            str(m.get("content") or "")
+            for m in payloads[0]["messages"]
+            if m.get("role") == "system"
+        )
+        assert "Never bypass ruff check" in sys_contents
+        assert "Assurance-only lesson" not in sys_contents
+
+    _run_coro(_run())

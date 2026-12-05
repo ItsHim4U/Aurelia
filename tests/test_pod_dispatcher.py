@@ -56,7 +56,7 @@ def _pod_seat_configs() -> list[SeatConfig]:
             role="Software Engineer",
             pod="engineering",
             primary_name="Koda",
-            primary_model="moonshotai/Kimi-K3",
+            primary_model="gpt-5.6-sol",
             standby_name="Forge",
             standby_model="moonshotai/Kimi-K2.7-Code",
             standby_badge="[Standby: Forge]",
@@ -80,7 +80,7 @@ def _pod_seat_configs() -> list[SeatConfig]:
             role="XAU/USD Strategist",
             pod="quant",
             primary_name="Quant",
-            primary_model="deepseek/deepseek-v4-pro",
+            primary_model="deepseek-v4-pro",
             standby_name="Cipher",
             standby_model="zai-org/GLM-5.3",
             standby_badge="[Standby: Cipher]",
@@ -92,7 +92,7 @@ def _pod_seat_configs() -> list[SeatConfig]:
             role="XAU Batch Backtester",
             pod="quant",
             primary_name="Engine-5",
-            primary_model="python+deepseek/deepseek-v4-flash",
+            primary_model="gemini-3.8-flash",
             standby_name="Cipher",
             standby_model="z-ai/glm-5.3-flash",
             standby_badge="[Standby: Cipher]",
@@ -113,7 +113,7 @@ def _pod_seat_configs() -> list[SeatConfig]:
             role="Dedicated Sandbox Builder",
             pod="dev",
             primary_name="Forge",
-            primary_model="kimi-k2.7-code",
+            primary_model="moonshotai/Kimi-K2.7-Code",
             standby_name="Escalation",
             standby_model="claude-sonnet-5.5",
             standby_badge="[Escalation: claude-sonnet-5.5]",
@@ -241,11 +241,12 @@ class _FakeConn:
         if "INSERT INTO luna_tasks" in normalized:
             tid = str(params[0])
             raw_meta = params[2].obj if hasattr(params[2], "obj") else params[2]
+            inferred_seat = "#5" if "'#5'" in normalized else "#4"
             self.db.luna_tasks[tid] = {
                 "task_id": tid,
                 "user_prompt": params[1],
                 "intent_lane": "task_intake",
-                "target_seat": "#4",
+                "target_seat": inferred_seat,
                 "status": "approved",
                 "metadata": dict(raw_meta) if isinstance(raw_meta, dict) else {},
                 "created_at": datetime.now(UTC),
@@ -475,6 +476,8 @@ class _FakeDbPool:
 
 def _offline_settings() -> Settings:
     return Settings(
+        _env_file=None,
+        roster_profile="canonical",
         goat_base_url="https://mock.goat.local/v1",
         goat_api_key="test-key",
         goat_enforce_zdr=True,
@@ -590,7 +593,7 @@ async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5(
         seen_calls.append(body)
         model = body["model"]
 
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             # Seat #4 Quant response
             return httpx.Response(
                 200,
@@ -619,7 +622,7 @@ async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5(
                 },
             )
 
-        if model == "deepseek/deepseek-v4-flash":
+        if model == "gemini-3.8-flash":
             # Seat #5 Engine-5 report formatter
             return httpx.Response(
                 200,
@@ -656,7 +659,7 @@ async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5(
     assert result.seat_id == "4"
     assert result.effective_spec == counter_spec
     assert result.persona_used == "Quant -> Engine-5"
-    assert result.model_used == "deepseek/deepseek-v4-pro -> deepseek/deepseek-v4-flash"
+    assert result.model_used == "deepseek-v4-pro -> gemini-3.8-flash"
     assert result.is_standby is False
     assert result.ready_for_blind_qa is True
     assert result.artifact_json["lineage"]["archetype"] == "sma_18_2candle_breakout"
@@ -665,8 +668,8 @@ async def test_counter_approved_seat4_resolves_counter_proposal_and_runs_4_to_5(
 
     # Verify #4 -> #5 invocation order and that Quant received Nova's counter_proposal
     assert [c["model"] for c in seen_calls] == [
-        "deepseek/deepseek-v4-pro",
-        "deepseek/deepseek-v4-flash",
+        "deepseek-v4-pro",
+        "gemini-3.8-flash",
     ]
     assert seen_calls[0]["messages"][-1]["content"] == counter_spec
 
@@ -750,10 +753,10 @@ async def test_single_shot_seats_and_overridden_task_use_exact_models() -> None:
         )
         result = await execute_claimed_task(claimed, db, router)
 
-    assert seen_models == ["moonshotai/Kimi-K3"]
+    assert seen_models == ["gpt-5.6-sol"]
     assert result.seat_id == "3"
     assert result.persona_used == "Koda"
-    assert result.model_used == "moonshotai/Kimi-K3"
+    assert result.model_used == "gpt-5.6-sol"
     # Overridden task must execute the original user_prompt, not Nova's counter_proposal
     assert result.effective_spec == original_prompt
     assert result.summary_text == "Implemented bounded exponential backoff helper."
@@ -841,7 +844,7 @@ async def test_seat4_1m_spec_honors_timeframe_and_trade_cap(
         seen_calls.append(body)
         model = body["model"]
 
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             # Simulate Quant mis-defaulting timeframe to "15m" and omitting max_trades
             return httpx.Response(
                 200,
@@ -869,7 +872,7 @@ async def test_seat4_1m_spec_honors_timeframe_and_trade_cap(
                 },
             )
 
-        if model == "deepseek/deepseek-v4-flash":
+        if model == "gemini-3.8-flash":
             return httpx.Response(
                 200,
                 json={
@@ -952,7 +955,7 @@ async def test_execute_quant_pipeline_po3_archetype_and_slippage_sensitivity(
     def _mock_llm(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         model = body["model"]
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             return httpx.Response(
                 200,
                 json={
@@ -974,7 +977,7 @@ async def test_execute_quant_pipeline_po3_archetype_and_slippage_sensitivity(
                     "usage": {"prompt_tokens": 150, "completion_tokens": 60},
                 },
             )
-        if model == "deepseek/deepseek-v4-flash":
+        if model == "gemini-3.8-flash":
             return httpx.Response(
                 200,
                 json={
@@ -1054,7 +1057,7 @@ async def test_nova_counter_preserves_raw_prompt_po3_archetype_session_and_rr(
     def _mock_llm(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         model = body["model"]
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             seen_quant_prompts.append(body["messages"][-1]["content"])
             # Even if Quant defaults to asian_breakout / 2.0, combined_spec must preserve PO3
             return httpx.Response(
@@ -1079,7 +1082,7 @@ async def test_nova_counter_preserves_raw_prompt_po3_archetype_session_and_rr(
                     "usage": {"prompt_tokens": 150, "completion_tokens": 60},
                 },
             )
-        if model == "deepseek/deepseek-v4-flash":
+        if model == "gemini-3.8-flash":
             return httpx.Response(
                 200,
                 json={
@@ -1158,7 +1161,7 @@ async def test_london_breakout_unimplemented_dispatches_track_b_forge(
         body = json.loads(request.content.decode("utf-8"))
         model = body["model"]
         sys_msg = str((body.get("messages") or [{}])[0].get("content") or "")
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             invoked_seats.append("#4")
             content = json.dumps(
                 {
@@ -1170,7 +1173,7 @@ async def test_london_breakout_unimplemented_dispatches_track_b_forge(
                     "rr_target": 2.0,
                 }
             )
-        elif model == "kimi-k2.7-code":
+        elif model == "moonshotai/Kimi-K2.7-Code":
             invoked_seats.append("#8")
             content = json.dumps(
                 {
@@ -1179,7 +1182,7 @@ async def test_london_breakout_unimplemented_dispatches_track_b_forge(
                     "patch_notes": "Added deterministic 15m London breakout.",
                 }
             )
-        elif model == "moonshotai/Kimi-K3" or "Sylvie" in sys_msg:
+        elif model == "gpt-5.6-sol" or "Sylvie" in sys_msg:
             invoked_seats.append("#3")
             content = json.dumps({"approved": True, "notes": "Clean diff."})
         elif model == "qwen4-max" or "Nova" in sys_msg:
@@ -1256,7 +1259,7 @@ async def test_three_candle_breakout_overrides_asian_context_and_defaults_5m_08_
     def _mock_llm(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         model = body["model"]
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             return httpx.Response(
                 200,
                 json={
@@ -1279,7 +1282,7 @@ async def test_three_candle_breakout_overrides_asian_context_and_defaults_5m_08_
                     "usage": {"prompt_tokens": 150, "completion_tokens": 60},
                 },
             )
-        if model == "deepseek/deepseek-v4-flash":
+        if model == "gemini-3.8-flash":
             return httpx.Response(
                 200,
                 json={
@@ -1350,7 +1353,7 @@ async def test_volume_profile_va_routes_strat_dat_va_15m_07_18_and_2r(
     def _mock_llm(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         model = body["model"]
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             return httpx.Response(
                 200,
                 json={
@@ -1373,7 +1376,7 @@ async def test_volume_profile_va_routes_strat_dat_va_15m_07_18_and_2r(
                     "usage": {"prompt_tokens": 150, "completion_tokens": 60},
                 },
             )
-        if model == "deepseek/deepseek-v4-flash":
+        if model == "gemini-3.8-flash":
             return httpx.Response(
                 200,
                 json={
@@ -1493,7 +1496,7 @@ async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary(
     def _mock_llm(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         model = body.get("model")
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             return httpx.Response(
                 200,
                 json={
@@ -1518,7 +1521,7 @@ async def test_pod_dispatcher_parses_pip_bounds_and_formats_pip_summary(
                     "usage": {"prompt_tokens": 100, "completion_tokens": 40},
                 },
             )
-        if model == "deepseek/deepseek-v4-flash":
+        if model == "gemini-3.8-flash":
             return httpx.Response(
                 200,
                 json={
@@ -1709,7 +1712,7 @@ async def test_track_b_merge_callback_enforces_3_of_4_quorum_and_enqueues_chrono
         body = json.loads(request.content.decode("utf-8"))
         model = body["model"]
         sys_msg = str((body.get("messages") or [{}])[0].get("content") or "")
-        if model == "deepseek/deepseek-v4-pro":
+        if model == "deepseek-v4-pro":
             content = json.dumps(
                 {
                     "symbol": "XAU/USD",
@@ -1720,9 +1723,9 @@ async def test_track_b_merge_callback_enforces_3_of_4_quorum_and_enqueues_chrono
                     "rr_ratio": 2.0,
                 }
             )
-        elif model == "kimi-k2.7-code":
+        elif model == "moonshotai/Kimi-K2.7-Code":
             content = json.dumps({"summary": "Added asian_breakout simulator"})
-        elif model == "moonshotai/Kimi-K3" or "Sylvie" in sys_msg:
+        elif model == "gpt-5.6-sol" or "Sylvie" in sys_msg:
             content = json.dumps({"approved": True, "notes": "Sylvie LGTM"})
         elif model == "qwen4-max" or "Nova" in sys_msg:
             content = json.dumps({"approved": True, "notes": "Nova LGTM"})
@@ -2048,3 +2051,199 @@ def test_sweep_proposed_strategy_proposals_and_daemon_hook() -> None:
 
     # Idempotent: second sweep sees 0 remaining PROPOSED rows
     assert sweep_proposed_strategy_proposals(db) == []
+
+
+def test_migration_011_department_hierarchy_and_seat_memory() -> None:
+    mig_011 = (
+        Path(__file__).resolve().parents[1]
+        / "migrations"
+        / "011_department_hierarchy_and_seat_memory.sql"
+    )
+    sql_text = mig_011.read_text(encoding="utf-8")
+    upper = " ".join(
+        line for line in sql_text.splitlines() if not line.lstrip().startswith("--")
+    ).upper()
+    assert "DROP TABLE" not in upper
+    assert "TRUNCATE" not in upper
+    assert "CREATE TABLE IF NOT EXISTS SEAT_MEMORY" in upper
+    assert "CHECK (CATEGORY IN ('MISTAKE', 'RULING', 'INVARIANT'))" in upper
+    assert "ADD COLUMN IF NOT EXISTS DEPARTMENT" in upper
+    assert "ADD COLUMN IF NOT EXISTS REPO_TARGET" in upper
+    assert "ADD COLUMN IF NOT EXISTS BRANCH_NAME" in upper
+    assert "ADD COLUMN IF NOT EXISTS VERIFY_CMD" in upper
+    assert "ALTER TABLE SPEND_LEDGER" in upper
+
+
+def test_department_ownership_worktree_resolution_and_spend_caps() -> None:
+    from core.pod_dispatcher import enforce_department_ownership, resolve_forge_worktree
+
+    repo_root = Path("C:/tmp/work/Aurelia")
+    xau_repo, xau_wt = resolve_forge_worktree(department="xau", repo_root=repo_root)
+    assert xau_repo == "au-playground"
+    assert xau_wt == (repo_root.parent / "au-playground").resolve()
+
+    eng_repo, eng_wt = resolve_forge_worktree(
+        department="engineering", repo_target="aurelia-web", repo_root=repo_root
+    )
+    assert eng_repo == "aurelia-web"
+    assert eng_wt == (repo_root.parent / "worktrees" / "aurelia-web").resolve()
+
+    with pytest.raises(ValueError, match="Unsafe repo_target"):
+        resolve_forge_worktree(
+            department="engineering",
+            repo_target="../escape",
+            repo_root=repo_root,
+        )
+
+    assert enforce_department_ownership({"target_seat": "#4", "department": "xau"}) == "xau"
+    assert (
+        enforce_department_ownership(
+            {"target_seat": "#8", "intent_lane": "venture_lab", "user_prompt": "Build MVP"}
+        )
+        == "engineering"
+    )
+    assert (
+        enforce_department_ownership({"target_seat": "#6", "department": "assurance"})
+        == "assurance"
+    )
+
+    with pytest.raises(ValueError, match="Department ownership violation"):
+        enforce_department_ownership({"target_seat": "#3", "department": "xau"})
+
+    class _SpendConn:
+        def execute(self, sql: str, params: tuple[Any, ...] = ()) -> _FakeResult:
+            if "FROM spend_ledger" in sql:
+                return _FakeResult(one=(2.50,))
+            return _FakeResult()
+
+    class _SpendPool:
+        @contextmanager
+        def connection(self):
+            yield _SpendConn()
+
+    with pytest.raises(ValueError, match="Assurance spend cap reached"):
+        enforce_department_ownership(
+            {"target_seat": "#4", "department": "xau"},
+            db_pool=_SpendPool(),
+            department_caps={"xau": 2.0},
+        )
+
+
+def test_track_b_sandbox_guardrails_rng_check_format_and_commit(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from core.pod_dispatcher import check_no_synthetic_rng, run_forge_worktree_checks
+
+    repo_root = tmp_path / "Aurelia"
+    repo_root.mkdir()
+    (repo_root / "src").mkdir()
+    (repo_root / "tests").mkdir()
+    (repo_root / "src" / "clean_strat.py").write_text(
+        '"""Base."""\n\n\ndef value() -> int:\n    return 1\n',
+        encoding="utf-8",
+    )
+    (repo_root / "tests" / "test_clean_strat.py").write_text(
+        (
+            "from src.clean_strat import value\n\n\n"
+            "def test_value() -> None:\n    assert value() > 0\n"
+        ),
+        encoding="utf-8",
+    )
+
+    def _git(cwd: Path, *args: str) -> None:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr or proc.stdout}"
+
+    _git(repo_root, "init", "-b", "main")
+    _git(repo_root, "config", "user.email", "test@example.com")
+    _git(repo_root, "config", "user.name", "Test")
+    _git(repo_root, "add", "-A")
+    _git(repo_root, "commit", "-m", "initial commit")
+
+    # 1. Reject synthetic RNG in src/
+    bad_wt = tmp_path / "worktrees" / "rng-check"
+    res_rng = run_forge_worktree_checks(
+        department="engineering",
+        repo_target="rng-check",
+        branch="exp/rng-bad",
+        artifact={
+            "files": {
+                "src/clean_strat.py": (
+                    "import numpy as np\n\n"
+                    "def value() -> int:\n"
+                    "    return int(np.random.randint(1, 5))\n"
+                )
+            }
+        },
+        attempt=0,
+        repo_root=repo_root,
+        verify_cmd=f"{sys.executable.replace(chr(92), '/')} -m pytest -q",
+    )
+    assert res_rng["passed"] is False
+    assert "RNG" in res_rng["output"] or "numpy" in res_rng["output"]
+    rng_ok, _ = check_no_synthetic_rng(bad_wt, touched_files=["src/clean_strat.py"])
+    assert rng_ok is False
+
+    # 2. Clean edit passes ruff --fix/format, pytest, commits, and asserts commits_ahead >= 1
+    res_ok = run_forge_worktree_checks(
+        department="engineering",
+        repo_target="eng-demo",
+        branch="exp/clean-demo",
+        artifact={
+            "files": {
+                "src/clean_strat.py": (
+                    '"""Deterministic."""\n\ndef value() -> int:\n    x=   2\n    return x\n'
+                )
+            }
+        },
+        attempt=0,
+        repo_root=repo_root,
+        verify_cmd=f"{sys.executable.replace(chr(92), '/')} -m pytest -q",
+    )
+    assert res_ok["passed"] is True, res_ok["output"]
+    assert res_ok["commits_ahead"] >= 1
+    assert Path(res_ok["worktree_path"]) == (tmp_path / "worktrees" / "eng-demo").resolve()
+
+
+def test_approve_merge_packet_propagates_proposal_id_and_enqueues_chronos() -> None:
+    from core.pod_dispatcher import approve_and_merge_forge_packet, stage_forge_merge_packet
+
+    db = _FakeDbPool()
+    pkt = stage_forge_merge_packet(
+        {
+            "proposal_id": "prop-chrono-99",
+            "branch_name": "exp/strat-london",
+            "archetype": "london_breakout",
+            "timeframe": "15m",
+            "spec_hash": "abc123",
+            "effective_spec": "Run london_breakout 15m backtest",
+            "nova_approved": True,
+            "sylvie_approved": True,
+            "department": "xau",
+            "repo_target": "au-playground",
+        }
+    )
+    res = approve_and_merge_forge_packet(
+        pkt["merge_id"],
+        db_pool=db,
+        merge_runner=lambda **_kw: {
+            "merged": True,
+            "git_head": "deadbeef",
+            "message": "Merged cleanly",
+        },
+    )
+    assert res["ok"] is True
+    assert res["merged"] is True
+    assert res["proposal_id"] == "prop-chrono-99"
+    enqueued = db.luna_tasks[res["enqueued_task_id"]]
+    assert enqueued["target_seat"] == "#5"
+    assert enqueued["status"] == "approved"
+    assert enqueued["metadata"]["proposal_id"] == "prop-chrono-99"
+    assert enqueued["metadata"]["chronos_enqueued"] is True

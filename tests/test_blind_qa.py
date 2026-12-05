@@ -214,7 +214,7 @@ async def test_veritas_rejects_under_100_trades_and_marks_override_regressed() -
         body = json.loads(request.content.decode("utf-8"))
         seen_requests.append(body)
         assert body["model"] == "google/gemini-3.8-flash"
-        assert body["max_tokens"] == 1600
+        assert body["max_tokens"] == 4096
         user_content = body["messages"][1]["content"]
         # Strict model-family isolation assertions
         assert "Quant" not in user_content
@@ -364,8 +364,8 @@ async def test_veritas_pass_valid_xau_triggers_red_team_and_marks_done() -> None
         verdict = await run_blind_qa(execution, db, router)
 
     assert invoked_models == [
-        ("google/gemini-3.8-flash", 1600),
-        ("xai/grok-4.5", 1000),
+        ("google/gemini-3.8-flash", 4096),
+        ("xai/grok-4.5", 4096),
     ]
     assert verdict.passed is True
     assert verdict.defects == []

@@ -213,9 +213,9 @@ async def test_nova_gate_vetoes_15_trade_xau_and_3_parallel_ml_models() -> None:
 
     assert isinstance(verdict, NovaVerdict)
     assert len(captured_requests) == 1
-    assert captured_requests[0]["model"] == "qwen-3.8-max-prime"
+    assert captured_requests[0]["model"] == "qwen4-max"
     assert verdict.persona_used == "Nova"
-    assert verdict.model_used == "qwen-3.8-max-prime"
+    assert verdict.model_used == "qwen4-max"
     assert verdict.is_standby is False
     assert verdict.badge == ""
     assert verdict.verdict == "veto"
@@ -244,7 +244,7 @@ async def test_nova_timeout_falls_back_to_atlas_standby() -> None:
     def _handler(request: httpx.Request) -> httpx.Response:
         body = json.loads(request.content.decode("utf-8"))
         captured_models.append(body["model"])
-        if body["model"] == "qwen-3.8-max-prime":
+        if body["model"] == "qwen4-max":
             raise httpx.ReadTimeout("Nova primary timed out")
         atlas_payload = {
             "verdict": "greenlit",
@@ -271,11 +271,11 @@ async def test_nova_timeout_falls_back_to_atlas_standby() -> None:
         )
         verdict = await evaluate_with_nova(brief, seat_router=router, db_pool=db)
 
-    assert captured_models == ["qwen-3.8-max-prime", "deepseek-v4-pro"]
+    assert captured_models == ["qwen4-max", "claude-sonnet-5.5"]
     assert verdict.is_standby is True
     assert verdict.persona_used == "Atlas"
-    assert verdict.model_used == "deepseek-v4-pro"
-    assert verdict.badge == "[Standby: Atlas]"
+    assert verdict.model_used == "claude-sonnet-5.5"
+    assert verdict.badge == "[Escalation: claude-sonnet-5.5]"
     assert verdict.verdict == "greenlit"
     assert verdict.task_status == "awaiting_approval"
     assert db.luna_tasks[task_id]["status"] == "awaiting_approval"
@@ -334,9 +334,9 @@ async def test_nova_daily_cap_routes_directly_to_atlas_standby() -> None:
         )
         verdict = await evaluate_with_nova(brief, seat_router=router, db_pool=db)
 
-    assert captured_models == ["deepseek-v4-pro"]
+    assert captured_models == ["claude-sonnet-5.5"]
     assert verdict.is_standby is True
-    assert verdict.badge == "[Standby: Atlas]"
+    assert verdict.badge == "[Escalation: claude-sonnet-5.5]"
     assert verdict.verdict == "clarify"
     assert verdict.task_status == "awaiting_approval"
 

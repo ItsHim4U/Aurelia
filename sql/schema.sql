@@ -12,7 +12,8 @@ CREATE TABLE IF NOT EXISTS spend_ledger (
     output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
     cached_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0),
     cost_usd NUMERIC(12, 6) NOT NULL CHECK (cost_usd >= 0),
-    is_batch BOOLEAN NOT NULL DEFAULT FALSE
+    is_batch BOOLEAN NOT NULL DEFAULT FALSE,
+    department TEXT NULL CHECK (department IN ('xau', 'engineering', 'assurance'))
 );
 
 CREATE INDEX IF NOT EXISTS idx_spend_ledger_ist_date
@@ -20,6 +21,9 @@ CREATE INDEX IF NOT EXISTS idx_spend_ledger_ist_date
 
 CREATE INDEX IF NOT EXISTS idx_spend_ledger_seat_id
     ON spend_ledger (seat_id);
+
+CREATE INDEX IF NOT EXISTS idx_spend_ledger_department_ist_date
+    ON spend_ledger (department, ((created_at AT TIME ZONE 'Asia/Kolkata')::date));
 
 CREATE TABLE IF NOT EXISTS board_packets (
     id BIGSERIAL PRIMARY KEY,
@@ -154,6 +158,10 @@ CREATE TABLE IF NOT EXISTS luna_tasks (
     intent_lane TEXT NOT NULL,
     target_seat TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'running', 'blocked', 'done')),
+    department TEXT NULL CHECK (department IN ('xau', 'engineering', 'assurance')),
+    repo_target TEXT NULL,
+    branch_name TEXT NULL,
+    verify_cmd TEXT NULL,
     metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -181,3 +189,46 @@ CREATE TABLE IF NOT EXISTS luna_memory (
     value TEXT NOT NULL,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+CREATE TABLE IF NOT EXISTS paper_trades (
+    trade_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    candidate_id UUID NOT NULL,
+    archetype TEXT NOT NULL,
+    direction TEXT NOT NULL CHECK (direction IN ('LONG', 'SHORT')),
+    status TEXT NOT NULL DEFAULT 'OPEN' CHECK (status IN ('OPEN', 'CLOSED')),
+    entry_time_utc TIMESTAMPTZ NOT NULL,
+    entry_price DOUBLE PRECISION NOT NULL,
+    stop_loss DOUBLE PRECISION NOT NULL,
+    take_profit DOUBLE PRECISION NOT NULL,
+    stop_pips DOUBLE PRECISION NOT NULL,
+    rr_target DOUBLE PRECISION NOT NULL,
+    exit_time_utc TIMESTAMPTZ NULL,
+    exit_price DOUBLE PRECISION NULL,
+    exit_reason TEXT NULL,
+    pnl_pips DOUBLE PRECISION NULL,
+    pnl_usd DOUBLE PRECISION NULL,
+    bar_timestamp_utc TIMESTAMPTZ NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE (candidate_id, entry_time_utc)
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_trades_status_entry
+    ON paper_trades (status, entry_time_utc DESC);
+
+CREATE INDEX IF NOT EXISTS idx_paper_trades_candidate_status
+    ON paper_trades (candidate_id, status);
+
+CREATE TABLE IF NOT EXISTS seat_memory (
+    memory_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+    seat_id TEXT NOT NULL,
+    department TEXT NOT NULL CHECK (department IN ('xau', 'engineering', 'assurance')),
+    category TEXT NOT NULL CHECK (category IN ('mistake', 'ruling', 'invariant')),
+    lesson TEXT NOT NULL,
+    source_ref TEXT NULL,
+    hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+    is_active BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_seat_memory_seat_dept_active
+    ON seat_memory (seat_id, department, is_active, hit_count DESC, created_at DESC);

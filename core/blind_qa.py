@@ -12,6 +12,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from core.pod_dispatcher import PodExecutionResult, validate_lineage_equality
+from core.seat_memory import record_seat_memory
 from core.seat_router import SeatResponse, SeatRouter
 
 VERITAS_SEAT_ID = "6"
@@ -339,7 +340,7 @@ async def run_blind_qa(
     veritas_resp: SeatResponse = await router.invoke_seat(
         VERITAS_SEAT_ID,
         veritas_messages,
-        max_tokens=1600,
+        max_tokens=4096,
     )
 
     try:
@@ -406,7 +407,7 @@ async def run_blind_qa(
         red_team_resp: SeatResponse = await router.invoke_seat(
             RED_TEAM_SEAT_ID,
             red_team_messages,
-            max_tokens=1000,
+            max_tokens=4096,
         )
         red_team_notes = (red_team_resp.text or "").strip() or None
         total_latency_ms += int(red_team_resp.latency_ms)
@@ -430,6 +431,20 @@ async def run_blind_qa(
     )
 
     qa_id, override_outcome_status = _persist_qa_verdict(db_pool=db_pool, verdict=draft)
+    if not draft.passed and db_pool is not None:
+        defect_summary = "; ".join(
+            str(d.get("detail") or d.get("code") or "").strip()
+            for d in (draft.defects or [])[:2]
+            if str(d.get("detail") or d.get("code") or "").strip()
+        )
+        if defect_summary:
+            record_seat_memory(
+                db_pool,
+                seat_id=draft.seat_id if hasattr(draft, "seat_id") else execution.seat_id,
+                category="mistake",
+                lesson=f"Blind QA rejection: {defect_summary}",
+                source_ref=f"qa:{qa_id or draft.task_id}",
+            )
     return QaVerdict(
         qa_id=qa_id,
         task_id=draft.task_id,

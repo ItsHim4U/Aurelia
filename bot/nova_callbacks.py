@@ -6,6 +6,7 @@ import html
 from typing import Any
 
 from aurelia.ledger import LedgerRepository
+from core.seat_memory import record_seat_memory
 
 _FOOTER_LABELS: dict[str, str] = {
     "kill": "❌ Killed by Founder",
@@ -86,6 +87,16 @@ def handle_nova_callback(
     if action == "kill":
         new_status = "vetoed"
         ledger.update_luna_task_status(task_id, new_status)
+        db_pool = getattr(ledger, "_pool", None)
+        reason = str(audit_row.get("blunt_reason") or "").strip()
+        if db_pool is not None and reason:
+            record_seat_memory(
+                db_pool,
+                seat_id="#1",
+                category="ruling",
+                lesson=f"Founder killed task after Nova {nova_verdict}: {reason}",
+                source_ref=f"nova:{audit_id}",
+            )
     elif action == "counter":
         new_status = "approved"
         patch: dict[str, Any] = {
@@ -110,6 +121,16 @@ def handle_nova_callback(
             notes="Overridden via Telegram inline button",
         )
         ledger.update_luna_task_status(task_id, new_status)
+        db_pool = getattr(ledger, "_pool", None)
+        reason = str(audit_row.get("blunt_reason") or "").strip()
+        if db_pool is not None and reason:
+            record_seat_memory(
+                db_pool,
+                seat_id="#1",
+                category="ruling",
+                lesson=f"Founder overrode Nova {nova_verdict}: {reason}",
+                source_ref=f"override:{audit_id}",
+            )
     else:  # approve
         new_status = "approved"
         ledger.update_luna_task_status(task_id, new_status)

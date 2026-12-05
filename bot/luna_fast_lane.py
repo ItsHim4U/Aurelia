@@ -1074,10 +1074,10 @@ def _normalize_seat_key(seat: str) -> str | None:
     return None
 
 
-def _seat_router_config_map() -> dict[str, dict[str, Any]]:
+def _seat_router_config_map(settings: Settings | None = None) -> dict[str, dict[str, Any]]:
     """Build a lookup of `SeatRouter` `SeatConfig` metadata keyed by `AURELIA_SEAT_ROSTER` key."""
     configs: dict[str, dict[str, Any]] = {}
-    for cfg in build_aurelia_seat_configs():
+    for cfg in build_aurelia_seat_configs(settings):
         roster_key = normalize_roster_seat_key(cfg.seat_id)
         configs[roster_key] = {
             "seat_id": cfg.seat_id,
@@ -1101,12 +1101,12 @@ def tool_ping_seat(
     settings: Settings,
 ) -> dict[str, Any]:
     """Query a seat's runtime binding (`AURELIA_SEAT_ROSTER` / `SeatRouter`) plus live queue/DB."""
-    router_configs = _seat_router_config_map()
+    router_configs = _seat_router_config_map(settings)
     cleaned_query = str(seat or "").strip().lower()
     if cleaned_query in {"all", "roster", "*"}:
         roster_bindings: dict[str, dict[str, Any]] = {}
         for roster_key in AURELIA_SEAT_ROSTER:
-            binding = get_runtime_seat_binding(roster_key)
+            binding = get_runtime_seat_binding(roster_key, settings=settings)
             if roster_key in router_configs:
                 binding["seat_router"] = router_configs[roster_key]
             roster_bindings[roster_key] = binding
@@ -1132,7 +1132,9 @@ def tool_ping_seat(
         }
 
     runtime_binding = (
-        get_runtime_seat_binding(canonical) if canonical in AURELIA_SEAT_ROSTER else None
+        get_runtime_seat_binding(canonical, settings=settings)
+        if canonical in AURELIA_SEAT_ROSTER
+        else None
     )
     router_cfg = router_configs.get(canonical)
 

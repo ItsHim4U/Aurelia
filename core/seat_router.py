@@ -17,8 +17,13 @@ from aurelia.config import (
     ESCALATION_ELIGIBLE_SEATS,
     ESCALATION_MODEL,
     GOVERNANCE_QUORUM,
+    LOCKED_ROSTER,
+    SeatSpec,
+    Settings,
+    get_active_roster,
     normalize_roster_seat_key,
 )
+from core.seat_memory import format_seat_memory_block, load_active_seat_memories
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +59,20 @@ _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
     "glm-5.3": (1.40, 4.40),
     "zai-org/GLM-5.3": (1.40, 4.40),
     "zai-org/glm-5.3": (1.40, 4.40),
+    "GLM-5.4": (1.40, 4.40),
+    "glm-5.4": (1.40, 4.40),
+    "Kimi K3.1 Pro": (0.95, 4.00),
+    "kimi k3.1 pro": (0.95, 4.00),
+    "Grok 4.7": (1.40, 4.40),
+    "grok 4.7": (1.40, 4.40),
+    "Glyph Cluster": (0.10, 0.50),
+    "glyph cluster": (0.10, 0.50),
+    "Flint 1.1": (0.10, 0.50),
+    "flint 1.1": (0.10, 0.50),
+    "SubQ Savant 1.4": (1.50, 7.50),
+    "subq savant 1.4": (1.50, 7.50),
+    "MiMo V2.6 Pro": (0.15, 0.60),
+    "mimo v2.6 pro": (0.15, 0.60),
 }
 
 
@@ -72,11 +91,23 @@ def _resolve_standby_metadata(
     entry: Mapping[str, Any],
     *,
     default_escalation_name: str,
+    spec: SeatSpec | None = None,
 ) -> tuple[str | None, str | None, str | None]:
-    standby_model = entry.get("standby_model") or entry.get("escalation")
+    standby_model = (
+        spec.fallback_model_name if spec is not None else None
+    ) or entry.get("standby_model") or entry.get("escalation")
+    if spec is not None and spec.fallback_model_name is None:
+        standby_model = None
     if not standby_model:
         return None, None, None
-    has_dedicated = bool(entry.get("standby_model"))
+    has_dedicated = bool(
+        entry.get("standby_model")
+        or (
+            spec is not None
+            and spec.fallback_model_name
+            and spec.fallback_model_name != ESCALATION_MODEL
+        )
+    )
     fallback_name = "Standby" if has_dedicated else default_escalation_name
     standby_name = str(entry.get("standby_name") or fallback_name)
     default_badge = (
@@ -88,30 +119,36 @@ def _resolve_standby_metadata(
     return standby_name, str(standby_model), standby_badge
 
 
-def build_aurelia_seat_configs() -> list[SeatConfig]:
-    """Build `SeatConfig` entries from the finalized `AURELIA_SEAT_ROSTER`."""
+def build_aurelia_seat_configs(settings: Settings | None = None) -> list[SeatConfig]:
+    """Build `SeatConfig` entries strictly from `get_active_roster(settings)` & roster metadata."""
+    active_roster = get_active_roster(settings) if settings is not None else LOCKED_ROSTER
     configs: list[SeatConfig] = []
     for raw_key, entry in AURELIA_SEAT_ROSTER.items():
         seat_id = raw_key.lstrip("#") if raw_key.startswith("#") else raw_key
+        spec = active_roster.get(seat_id)
+        primary_model = spec.model_name if spec is not None else str(entry["model"])
+        role = spec.role_name if spec is not None and spec.seat_id != "+1" else str(entry["role"])
+        default_esc = "Escalation" if spec is not None else str(entry.get("name") or raw_key)
         standby_name, standby_model, standby_badge = _resolve_standby_metadata(
             entry,
-            default_escalation_name=str(entry.get("name") or raw_key),
+            default_escalation_name=default_esc,
+            spec=spec,
         )
         default_pod = "governance" if raw_key in {"#0", "#1", "#3"} else "operations"
         configs.append(
             SeatConfig(
                 seat_id=seat_id,
-                role=str(entry["role"]),
-                pod=str(entry.get("pod") or default_pod),
+                role=role,
+                pod=str(entry.get("pod") or _SEAT_POD_MAP.get(raw_key, default_pod)),
                 primary_name=str(entry.get("name") or raw_key),
-                primary_model=str(entry["model"]),
+                primary_model=primary_model,
                 standby_name=standby_name,
                 standby_model=standby_model,
                 standby_badge=standby_badge,
                 daily_cap_usd=float(
                     entry.get("daily_cap_usd")
                     if entry.get("daily_cap_usd") is not None
-                    else (0.50 if raw_key == "#1" else 0.25)
+                    else _SEAT_DAILY_CAPS.get(raw_key, 0.50 if raw_key == "#1" else 0.25)
                 ),
                 is_active=True,
             )
@@ -125,13 +162,27 @@ def _strip_python_prefix(model_id: str) -> str:
 
 
 def _is_reasoning_model(model_id: str) -> bool:
-    """Return True for reasoning models that emit `reasoning_content` tokens."""
+    """Return True for reasoning/thinking models that emit `reasoning_content` tokens."""
     lowered = (model_id or "").strip().lower()
-    if not lowered or "flash" in lowered:
+    if not lowered or any(tok in lowered for tok in ("flash", "mini", "lite", "flint")):
         return False
     return any(
         token in lowered
-        for token in ("deepseek-v4-pro", "glm-5.3", "qwen3.8-max", "qwen-3.8-max")
+        for token in (
+            "deepseek-v4-pro",
+            "glm-5.3",
+            "glm-5.4",
+            "qwen3.8-max",
+            "qwen-3.8-max",
+            "qwen4-max",
+            "kimi-k3",
+            "kimi k3",
+            "grok-4.7",
+            "grok 4.7",
+            "subq",
+            "thinking",
+            "reason",
+        )
     )
 
 
@@ -205,27 +256,37 @@ _SEAT_DAILY_CAPS: dict[str, float] = {
 }
 
 
-def get_runtime_seat_binding(seat_id: str) -> dict[str, Any]:
-    """Return authoritative runtime binding from `AURELIA_SEAT_ROSTER` and `GOVERNANCE_QUORUM`."""
+def get_runtime_seat_binding(
+    seat_id: str,
+    settings: Settings | None = None,
+) -> dict[str, Any]:
+    """Return authoritative runtime binding from `get_active_roster` & `AURELIA_SEAT_ROSTER`."""
     normalized = normalize_roster_seat_key(seat_id)
     if normalized not in AURELIA_SEAT_ROSTER:
         raise KeyError(f"Seat {seat_id!r} not found in AURELIA_SEAT_ROSTER.")
     entry = AURELIA_SEAT_ROSTER[normalized]
+    db_seat_id = normalized.lstrip("#") if normalized.startswith("#") else normalized
+    active_roster = get_active_roster(settings) if settings is not None else LOCKED_ROSTER
+    spec = active_roster.get(db_seat_id)
+    model_name = spec.model_name if spec is not None else entry["model"]
+    fallback_model = spec.fallback_model_name if spec is not None else entry.get("escalation")
     return {
         "seat_id": normalized,
         "name": entry.get("name", normalized),
         "role": entry["role"],
-        "model": entry["model"],
-        "escalation": entry.get("escalation"),
+        "model": model_name,
+        "fallback_model": fallback_model,
+        "escalation": fallback_model or entry.get("escalation"),
         "vote_weight": int(entry.get("vote_weight", 0)),
         "governance_quorum": dict(GOVERNANCE_QUORUM),
     }
 
 
-def sync_seats_registry(db_pool: Any) -> int:
-    """Idempotently sync `seats_registry` rows in Postgres to match `AURELIA_SEAT_ROSTER`."""
+def sync_seats_registry(db_pool: Any, settings: Settings | None = None) -> int:
+    """Idempotently sync `seats_registry` rows in Postgres to match `get_active_roster`."""
     if db_pool is None:
         return 0
+    active_roster = get_active_roster(settings) if settings is not None else LOCKED_ROSTER
     upsert_sql = """
         INSERT INTO seats_registry (
             seat_id, role, pod, primary_name, primary_model,
@@ -248,10 +309,13 @@ def sync_seats_registry(db_pool: Any) -> int:
     synced = 0
     with db_pool.connection() as conn:
         for roster_key, entry in AURELIA_SEAT_ROSTER.items():
-            db_seat_id = roster_key.lstrip("#")
+            db_seat_id = roster_key.lstrip("#") if roster_key.startswith("#") else roster_key
+            spec = active_roster.get(db_seat_id)
+            primary_model = spec.model_name if spec is not None else str(entry["model"])
             standby_name, standby_model, standby_badge = _resolve_standby_metadata(
                 entry,
                 default_escalation_name="Escalation",
+                spec=spec,
             )
             conn.execute(
                 upsert_sql,
@@ -260,7 +324,7 @@ def sync_seats_registry(db_pool: Any) -> int:
                     str(entry["role"]),
                     _SEAT_POD_MAP.get(roster_key, "core"),
                     str(entry.get("name", roster_key)),
-                    str(entry["model"]),
+                    primary_model,
                     standby_name,
                     standby_model,
                     standby_badge,
@@ -286,7 +350,11 @@ def build_standby_system_guard(
 
 
 def _estimate_cost_usd(model_id: str, input_tokens: int, output_tokens: int) -> float:
-    in_rate, out_rate = _MODEL_RATES_PER_1M.get(model_id, (0.15, 0.50))
+    in_rate, out_rate = (
+        _MODEL_RATES_PER_1M.get(model_id)
+        or _MODEL_RATES_PER_1M.get(model_id.lower())
+        or (0.15, 0.50)
+    )
     return round(
         (max(0, input_tokens) / 1_000_000.0) * in_rate
         + (max(0, output_tokens) / 1_000_000.0) * out_rate,
@@ -356,6 +424,41 @@ class SeatRouter:
             )
         return self._http_client
 
+    def _overlay_active_roster(self, cfg: SeatConfig) -> SeatConfig:
+        """Strictly resolve primary and fallback models from `get_active_roster()`."""
+        active_roster = get_active_roster(self.settings)
+        spec = active_roster.get(cfg.seat_id)
+        if spec is None:
+            return cfg
+        standby_model = spec.fallback_model_name
+        if standby_model:
+            has_dedicated = standby_model != ESCALATION_MODEL
+            standby_name = cfg.standby_name or ("Standby" if has_dedicated else "Escalation")
+            standby_badge = (
+                f"[Standby: {standby_name}]"
+                if has_dedicated and cfg.standby_name
+                else (
+                    f"[Standby: {standby_model}]"
+                    if has_dedicated
+                    else f"[Escalation: {standby_model}]"
+                )
+            )
+        else:
+            standby_name = None
+            standby_badge = None
+        return SeatConfig(
+            seat_id=cfg.seat_id,
+            role=cfg.role,
+            pod=cfg.pod,
+            primary_name=cfg.primary_name,
+            primary_model=spec.model_name,
+            standby_name=standby_name,
+            standby_model=standby_model,
+            standby_badge=standby_badge,
+            daily_cap_usd=cfg.daily_cap_usd,
+            is_active=cfg.is_active,
+        )
+
     async def _load_seats_from_source(self) -> dict[str, SeatConfig]:
         if self._seat_loader is not None:
             loaded = self._seat_loader()
@@ -387,9 +490,16 @@ class SeatRouter:
                     daily_cap_usd=float(row[8] or 0.0),
                     is_active=bool(row[9]),
                 )
-                configs[cfg.seat_id] = cfg
+                configs[cfg.seat_id] = self._overlay_active_roster(cfg)
             if configs:
                 return configs
+            # If seats_registry table returned 0 rows but settings exist, seed from active roster
+            if self.settings is not None:
+                return {
+                    cfg.seat_id: cfg
+                    for cfg in build_aurelia_seat_configs(self.settings)
+                    if cfg.is_active
+                }
 
         raise RuntimeError(
             "seats_registry is unavailable or empty; "
@@ -539,14 +649,33 @@ class SeatRouter:
         tools: list[dict[str, Any]] | None = None,
         estimated_tokens: int | None = None,
         reasoning_effort: str | None = None,
+        department: str | None = None,
     ) -> SeatResponse:
-        """Invoke a seat with identity enforcement, context-overflow escalation, and failover."""
+        """Invoke a seat with identity enforcement, memory injection, escalation, and failover."""
+        if max_tokens is not None:
+            max_tokens = max(DEFAULT_MAX_TOKENS, int(max_tokens))
+
         seat = await self.get_seat_config(seat_id)
         use_standby = bool(force_standby)
         try:
             normalized_seat = normalize_roster_seat_key(seat.seat_id)
         except KeyError:
             normalized_seat = str(seat.seat_id)
+
+        effective_messages = list(messages)
+        if self.db_pool is not None:
+            memories = load_active_seat_memories(
+                self.db_pool,
+                seat_id=seat.seat_id,
+                department=department,
+                limit=8,
+            )
+            mem_block = format_seat_memory_block(memories)
+            if mem_block:
+                effective_messages = [
+                    {"role": "system", "content": mem_block},
+                    *effective_messages,
+                ]
 
         if not use_standby and seat_id in {"+1", "1"}:
             daily_spend = await self.get_today_seat_spend(seat_id)
@@ -563,7 +692,9 @@ class SeatRouter:
         start = time.perf_counter()
         primary_model = _strip_python_prefix(seat.primary_model)
         ctx_tokens = (
-            estimate_prompt_tokens(messages) if estimated_tokens is None else int(estimated_tokens)
+            estimate_prompt_tokens(effective_messages)
+            if estimated_tokens is None
+            else int(estimated_tokens)
         )
 
         # Context-overflow escalation: #3 Sylvie (gpt-5.6-sol) > 250K tokens -> claude-sonnet-5.5
@@ -581,7 +712,7 @@ class SeatRouter:
             )
             text, cost_usd, tool_calls = await self._call_chat_completions(
                 model_id=ESCALATION_MODEL,
-                messages=list(messages),
+                messages=list(effective_messages),
                 timeout_seconds=self._standby_timeout_seconds,
                 max_tokens=max_tokens,
                 tools=tools,
@@ -609,7 +740,7 @@ class SeatRouter:
             try:
                 text, cost_usd, tool_calls = await self._call_chat_completions(
                     model_id=primary_model,
-                    messages=list(messages),
+                    messages=list(effective_messages),
                     timeout_seconds=self._primary_timeout_seconds,
                     max_tokens=max_tokens,
                     tools=tools,
@@ -678,7 +809,7 @@ class SeatRouter:
                 role=seat.role,
             ),
         }
-        standby_messages = [guard_msg, *messages]
+        standby_messages = [guard_msg, *effective_messages]
 
         standby_start = time.perf_counter()
         text, cost_usd, tool_calls = await self._call_chat_completions(

@@ -16,6 +16,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from aurelia.config import GOVERNANCE_QUORUM
+from core.seat_memory import record_seat_memory, resolve_seat_department
 from core.seat_router import SeatResponse, SeatRouter
 
 logger = logging.getLogger(__name__)
@@ -236,6 +237,10 @@ def build_nova_brief(task_row: dict[str, Any], db_pool: Any | None) -> dict[str,
         "task_id": task_id,
         "user_prompt": user_prompt,
         "target_seat": target_seat,
+        "department": resolve_seat_department(
+            target_seat,
+            explicit_department=task_row.get("department"),
+        ),
         "hardware_ceiling": HARDWARE_CEILING_LABEL,
         "max_heavy_workers": MAX_HEAVY_WORKERS,
         "active_running_tasks": active_running_tasks,
@@ -424,7 +429,7 @@ async def evaluate_with_nova(
             NOVA_SEAT_ID,
             messages,
             force_standby=force_standby,
-            max_tokens=900,
+            max_tokens=4096,
         )
     finally:
         if owns_router and active_router is not None:
@@ -484,6 +489,16 @@ async def evaluate_with_nova(
             latency_ms=verdict_obj.latency_ms,
             cost_usd=verdict_obj.cost_usd,
             task_status=verdict_obj.task_status,
+        )
+
+    if verdict_obj.verdict in {"veto", "counter"} and verdict_obj.blunt_reason:
+        record_seat_memory(
+            db_pool,
+            seat_id=str(brief.get("target_seat") or NOVA_SEAT_ID),
+            department=brief.get("department"),
+            category="mistake" if verdict_obj.verdict == "veto" else "ruling",
+            lesson=verdict_obj.blunt_reason,
+            source_ref=f"nova:{verdict_obj.audit_id or verdict_obj.task_id}",
         )
 
     return verdict_obj

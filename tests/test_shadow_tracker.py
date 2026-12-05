@@ -1089,3 +1089,70 @@ def test_close_shadow_trades_marks_orphan_trades_closed_and_preserves_active() -
     assert closed_paused["exit_reason"] == "manual_founder_close"
     assert closed_paused["pnl_pips"] == 0.0
     assert next(t for t in db.paper_trades if t["trade_id"] == t_active_id)["status"] == "OPEN"
+
+
+def test_fetch_completed_bars_caches_5m_and_resamples_15m_locally() -> None:
+    from aurelia.shadow_tracker import clear_5m_bar_cache, fetch_completed_bars
+
+    clear_5m_bar_cache()
+    td_calls: list[str] = []
+
+    raw_5m_values = [
+        {
+            "datetime": "2026-06-15 10:10:00",
+            "open": "2324.0",
+            "high": "2326.0",
+            "low": "2323.5",
+            "close": "2325.5",
+            "volume": "12",
+        },
+        {
+            "datetime": "2026-06-15 10:05:00",
+            "open": "2322.0",
+            "high": "2324.5",
+            "low": "2321.0",
+            "close": "2324.0",
+            "volume": "15",
+        },
+        {
+            "datetime": "2026-06-15 10:00:00",
+            "open": "2320.0",
+            "high": "2323.0",
+            "low": "2319.5",
+            "close": "2322.0",
+            "volume": "10",
+        },
+    ]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        interval = str(request.url.params.get("interval") or "")
+        td_calls.append(interval)
+        return httpx.Response(200, json={"status": "ok", "values": raw_5m_values})
+
+    settings = Settings(_env_file=None, twelvedata_api_key="test-td-key")
+    now_same_window = datetime(2026, 6, 15, 10, 16, 10, tzinfo=UTC)
+    now_second_tick_same_5m = datetime(2026, 6, 15, 10, 19, 45, tzinfo=UTC)
+
+    with httpx.Client(transport=httpx.MockTransport(_handler)) as client:
+        bars_5m_first = fetch_completed_bars(
+            "5m", settings=settings, now_utc=now_same_window, http_client=client
+        )
+        bars_5m_cached = fetch_completed_bars(
+            "5m", settings=settings, now_utc=now_second_tick_same_5m, http_client=client
+        )
+        bars_15m_resampled = fetch_completed_bars(
+            "15m", settings=settings, now_utc=now_second_tick_same_5m, http_client=client
+        )
+
+    assert td_calls == ["5min"]
+    assert len(bars_5m_first) == 3
+    assert len(bars_5m_cached) == 3
+    assert len(bars_15m_resampled) == 1
+    bar_15 = bars_15m_resampled[0]
+    assert bar_15.ts == datetime(2026, 6, 15, 10, 0, tzinfo=UTC)
+    assert bar_15.open == 2320.0
+    assert bar_15.high == 2326.0
+    assert bar_15.low == 2319.5
+    assert bar_15.close == 2325.5
+    assert bar_15.volume == 37.0
+    clear_5m_bar_cache()

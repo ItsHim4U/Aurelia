@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import inspect
 import json
 import logging
 import os
 import re
+import shlex
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -42,6 +44,12 @@ from aurelia.xau_backtester import (
     simulate_xau_rr_strategy,
 )
 from core.nova_gate import QuorumDecision, evaluate_merge_quorum
+from core.seat_memory import (
+    DEPARTMENT_HEADS,
+    normalize_department,
+    record_seat_memory,
+    resolve_seat_department,
+)
 from core.seat_router import SeatResponse, SeatRouter
 
 logger = logging.getLogger(__name__)
@@ -121,12 +129,33 @@ ENGINE5_SEAT_ID = "5"
 ALPHA_SEAT_ID = "2"
 FORGE_SEAT_ID = "8"
 FORGE_MAX_RETRIES = 2
-FORGE_TARGET_REPO = "au-playground"
+DEFAULT_XAU_REPO = "au-playground"
+WORKTREES_DIR_NAME = "worktrees"
+FORGE_TARGET_REPO = DEFAULT_XAU_REPO
 FORGE_BRANCH_PREFIX = "exp/"
 ALPHA_MAX_ACTIVE_CANDIDATES = 3
 ALPHA_COOLDOWN_MINUTES = 30
 ALPHA_DAILY_CAP = 6
-SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"1", "2", "3", "3B"})
+SUPPORTED_SINGLE_SHOT_SEATS: frozenset[str] = frozenset({"1", "2", "3", "3B", "6", "7"})
+
+DEPARTMENT_ALLOWED_SEATS: dict[str, frozenset[str]] = {
+    "xau": frozenset({"2", "4", "5", "8"}),
+    "engineering": frozenset({"1", "3", "3B", "8", "pool_fast", "pool_deep"}),
+    "assurance": frozenset({"6", "6B", "7", "+1"}),
+}
+
+DEPARTMENT_DAILY_CAPS_USD: dict[str, float] = {
+    "xau": 2.00,
+    "engineering": 1.50,
+    "assurance": 0.50,
+}
+
+_SYNTHETIC_RNG_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bnp\.random\b"),
+    re.compile(r"\bnumpy\.random\b"),
+    re.compile(r"\brandom\.seed\b"),
+    re.compile(r"\bRandom\s*\("),
+)
 
 _CANDIDATE_AUDIT_SYSTEM_PROMPT = """You are auditing Aurelia #6C Paper-Sim candidates.
 The user prompt contains the COMPLETE, authoritative read-only snapshot from Postgres
@@ -212,7 +241,12 @@ Respond ONLY with a single valid JSON object containing your structured delivera
 }"""
 
 FORGE_SYSTEM_PROMPT = """You are Seat #8 (Forge, Dedicated Sandbox Builder) for Aurelia.
-Operate strictly inside an isolated git worktree targeting au-playground (exp/* branch).
+Operate strictly inside an isolated git worktree (`../au-playground` for XAU,
+`../worktrees/<repo_target>` for engineering) on an `exp/*` branch.
+For any XAU/USD backtest or strategy code, you MUST load real 24-month Dukascopy
+Parquet bars via `load_xau_bars` (`data/xauusd_5m.parquet` / `data/xauusd_15m.parquet`).
+NEVER generate synthetic bars or call synthetic RNG (`np.random`, `random.seed`,
+`Random(`) in `src/`.
 Generate clean Python code and tests, and iterate on pytest and ruff feedback (max 2 retries).
 Never touch main directly and never route /dev build logs or PR diffs to Seat #4 (Aegis).
 Respond ONLY with a single valid JSON object:
@@ -221,6 +255,146 @@ Respond ONLY with a single valid JSON object:
   "files_changed": ["relative/path.py"],
   "patch_notes": "Short implementation note"
 }"""
+
+
+def resolve_forge_worktree(
+    *,
+    department: str | None = None,
+    repo_target: str | None = None,
+    repo_root: Path | None = None,
+) -> tuple[str, Path]:
+    """Resolve `(target_repo_label, worktree_path)` dynamically by department and repo_target.
+
+    - `xau` (or `repo_target == "au-playground"`) -> `../au-playground`
+    - `engineering` with `<repo_target>` -> `../worktrees/<repo_target>`
+    """
+    root = (repo_root or _repo_root()).resolve()
+    parent_dir = root.parent.resolve()
+    dept = normalize_department(department)
+
+    raw_repo = str(repo_target or "").strip()
+    if raw_repo:
+        if (
+            ".." in Path(raw_repo).parts
+            or "/" in raw_repo
+            or "\\" in raw_repo
+            or raw_repo.startswith(".")
+        ):
+            raise ValueError(f"Unsafe repo_target path: {repo_target!r}")
+
+    if dept == "xau" or raw_repo == DEFAULT_XAU_REPO:
+        resolved_repo = DEFAULT_XAU_REPO
+        wt_path = (parent_dir / DEFAULT_XAU_REPO).resolve()
+    elif dept == "engineering":
+        resolved_repo = raw_repo or "sandbox"
+        wt_path = (parent_dir / WORKTREES_DIR_NAME / resolved_repo).resolve()
+    elif raw_repo:
+        resolved_repo = raw_repo
+        wt_path = (parent_dir / WORKTREES_DIR_NAME / resolved_repo).resolve()
+    else:
+        resolved_repo = DEFAULT_XAU_REPO
+        wt_path = (parent_dir / DEFAULT_XAU_REPO).resolve()
+
+    if not wt_path.is_relative_to(parent_dir):
+        raise ValueError(f"Resolved worktree path escapes parent directory: {wt_path}")
+    return resolved_repo, wt_path
+
+
+def check_department_spend_cap(
+    db_pool: Any | None,
+    department: str,
+    *,
+    caps: Mapping[str, float] | None = None,
+) -> tuple[bool, float, float]:
+    """Check #6/#7 assurance daily IST spend cap for a department."""
+    dept = resolve_seat_department("#1", explicit_department=department)
+    cap_map = caps if caps is not None else DEPARTMENT_DAILY_CAPS_USD
+    cap_usd = float(cap_map.get(dept, 2.00))
+    if db_pool is None:
+        return True, 0.0, cap_usd
+    try:
+        with db_pool.connection() as conn:
+            row = conn.execute(
+                """
+                SELECT COALESCE(SUM(cost_usd), 0)
+                FROM spend_ledger
+                WHERE department = %s
+                  AND (created_at AT TIME ZONE 'Asia/Kolkata')::date
+                      = (NOW() AT TIME ZONE 'Asia/Kolkata')::date
+                """,
+                (dept,),
+            ).fetchone()
+        val = _first_col(row)
+        spent = float(val or 0.0) if isinstance(val, (int, float)) else 0.0
+    except Exception:
+        spent = 0.0
+    return spent < cap_usd, round(spent, 6), cap_usd
+
+
+def enforce_department_ownership(
+    task_row: Mapping[str, Any],
+    db_pool: Any | None = None,
+    *,
+    department_caps: Mapping[str, float] | None = None,
+) -> str:
+    """Enforce 3-department ownership (#4 xau, #1 engineering + MVPs, #6/#7 assurance) & caps."""
+    seat_id = _normalize_seat_id(task_row.get("target_seat"))
+    raw_meta = task_row.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, Mapping) else {}
+    intent_lane = str(task_row.get("intent_lane") or "").strip().lower()
+
+    explicit_dept_raw = task_row.get("department") or meta.get("department")
+    if explicit_dept_raw is not None and str(explicit_dept_raw).strip():
+        dept = normalize_department(str(explicit_dept_raw))
+        assert dept is not None
+        allowed = DEPARTMENT_ALLOWED_SEATS[dept]
+        if seat_id not in allowed:
+            head = DEPARTMENT_HEADS[dept]
+            raise ValueError(
+                f"Department ownership violation: seat #{seat_id} cannot execute "
+                f"{dept!r} task (owned by {head})."
+            )
+    elif intent_lane in {"venture_lab", "mvp", "engineering", "dev", "/dev"}:
+        dept = "engineering"
+        if seat_id not in DEPARTMENT_ALLOWED_SEATS[dept]:
+            raise ValueError(
+                f"Department ownership violation: seat #{seat_id} cannot execute "
+                f"{intent_lane!r} task (owned by #1 Nova)."
+            )
+    elif intent_lane in {"assurance", "qa", "audit", "telemetry"}:
+        dept = "assurance"
+        if seat_id not in DEPARTMENT_ALLOWED_SEATS[dept]:
+            raise ValueError(
+                f"Department ownership violation: seat #{seat_id} cannot execute "
+                f"{intent_lane!r} task (owned by #6 Veritas / #7 Pulse)."
+            )
+    else:
+        dept = resolve_seat_department(seat_id)
+
+    if seat_id == QUANT_SEAT_ID and (
+        intent_lane in {"dev", "/dev", "sandbox", "pr_diff"} or dept == "engineering"
+    ):
+        assert_dev_context_isolated(seat_id, payload_kind=intent_lane or dept)
+
+    within_cap, spent, cap_usd = check_department_spend_cap(
+        db_pool, dept, caps=department_caps
+    )
+    if not within_cap:
+        msg = (
+            f"Assurance spend cap reached for department {dept!r} "
+            f"(${spent:.4f} >= ${cap_usd:.2f})."
+        )
+        record_seat_memory(
+            db_pool,
+            seat_id="#6",
+            department="assurance",
+            category="ruling",
+            lesson=msg,
+            source_ref=f"spend_cap:{dept}",
+        )
+        raise ValueError(msg)
+
+    return dept
 
 
 def assert_dev_context_isolated(target_seat: str, payload_kind: str = "dev_log") -> None:
@@ -781,6 +955,8 @@ def route_strategy_proposal(
             f"Spec JSON: {spec_payload}",
         ]
     )
+    slug = re.sub(r"[^a-z0-9_-]+", "-", archetype).strip("-") or "custom"
+    branch_name = f"{FORGE_BRANCH_PREFIX}strat-{slug}" if track == "B" else None
     task_metadata: dict[str, Any] = {
         "source": "alpha_proposal_handoff",
         "proposal_id": proposal_id,
@@ -792,6 +968,9 @@ def route_strategy_proposal(
         "min_trades": min_trades,
         "spec_json": spec_json,
         "track": track,
+        "department": "xau",
+        "repo_target": DEFAULT_XAU_REPO if track == "B" else None,
+        "branch_name": branch_name,
         "routed_by": "#4",
         "target_executor": target_executor,
     }
@@ -819,11 +998,18 @@ def route_strategy_proposal(
             conn.execute(
                 """
                 INSERT INTO luna_tasks (
-                    task_id, user_prompt, intent_lane, target_seat, status, metadata
+                    task_id, user_prompt, intent_lane, target_seat, status, metadata,
+                    department, repo_target, branch_name
                 )
-                VALUES (%s, %s, 'task_intake', '#4', 'approved', %s)
+                VALUES (%s, %s, 'task_intake', '#4', 'approved', %s, 'xau', %s, %s)
                 """,
-                (enqueued_task_id, user_prompt, Jsonb(task_metadata)),
+                (
+                    enqueued_task_id,
+                    user_prompt,
+                    Jsonb(task_metadata),
+                    DEFAULT_XAU_REPO if track == "B" else None,
+                    branch_name,
+                ),
             )
 
         conn.execute(
@@ -1458,7 +1644,8 @@ def claim_next_approved_task(db_pool: Any) -> dict[str, Any] | None:
             claim_row = conn.execute(
                 """
                 SELECT task_id, user_prompt, intent_lane, target_seat,
-                       status, metadata, counter_proposal, created_at
+                       status, metadata, counter_proposal, created_at,
+                       department, repo_target, branch_name, verify_cmd
                 FROM luna_tasks
                 WHERE status IN ('approved', 'overridden')
                 ORDER BY created_at ASC
@@ -1483,6 +1670,10 @@ def claim_next_approved_task(db_pool: Any) -> dict[str, Any] | None:
                     "metadata": claim_row[5] if len(claim_row) > 5 else {},
                     "counter_proposal": claim_row[6] if len(claim_row) > 6 else None,
                     "created_at": claim_row[7] if len(claim_row) > 7 else None,
+                    "department": claim_row[8] if len(claim_row) > 8 else None,
+                    "repo_target": claim_row[9] if len(claim_row) > 9 else None,
+                    "branch_name": claim_row[10] if len(claim_row) > 10 else None,
+                    "verify_cmd": claim_row[11] if len(claim_row) > 11 else None,
                 }
 
             task["claimed_from_status"] = str(task.get("status") or "")
@@ -1782,7 +1973,7 @@ async def _execute_quant_pipeline(
     seat5_resp: SeatResponse = await router.invoke_seat(
         ENGINE5_SEAT_ID,
         engine5_messages,
-        max_tokens=700,
+        max_tokens=4096,
     )
 
     ss = metrics.slippage_sensitivity
@@ -1863,12 +2054,18 @@ async def _execute_single_shot_seat(
     effective_spec: str,
     router: SeatRouter,
     system_prompt: str = POD_SINGLE_SHOT_SYSTEM_PROMPT,
+    department: str | None = None,
 ) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
     messages = [
         {"role": "system", "content": system_prompt},
         {"role": "user", "content": effective_spec},
     ]
-    resp: SeatResponse = await router.invoke_seat(seat_id, messages, max_tokens=4096)
+    resp: SeatResponse = await router.invoke_seat(
+        seat_id,
+        messages,
+        max_tokens=4096,
+        department=department,
+    )
 
     try:
         artifact = _parse_json_object(resp.text)
@@ -1929,18 +2126,164 @@ def _resolve_venv_tool(worktree_path: Path, repo_root: Path, tool_name: str) -> 
     return [sys.executable, "-m", tool_name]
 
 
+def _concise_output(stdout: str, stderr: str, *, max_chars: int = 1500) -> str:
+    """Return concise stderr/stdout tail for Forge retry feedback."""
+    err = (stderr or "").strip()
+    out = (stdout or "").strip()
+    combined = "\n".join(part for part in (err, out) if part)
+    if len(combined) > max_chars:
+        return combined[-max_chars:]
+    return combined
+
+
+def check_no_synthetic_rng(
+    worktree_path: Path,
+    touched_files: Sequence[str] | None = None,
+) -> tuple[bool, str | None]:
+    """Reject synthetic RNG calls (`np.random`, `random.seed`, `Random(`) in `src/` via AST/diff."""
+    candidate_rel_paths: set[str] = set()
+    for item in touched_files or ():
+        rel = str(item or "").strip().replace("\\", "/").lstrip("/")
+        if rel.startswith("src/") and rel.endswith(".py"):
+            candidate_rel_paths.add(rel)
+
+    for git_cmd in (
+        ["git", "diff", "--name-only", "HEAD", "--", "src"],
+        ["git", "ls-files", "--others", "--exclude-standard", "--", "src"],
+    ):
+        try:
+            proc = subprocess.run(
+                git_cmd,
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    rel = line.strip().replace("\\", "/").lstrip("/")
+                    if rel.startswith("src/") and rel.endswith(".py"):
+                        candidate_rel_paths.add(rel)
+        except Exception:
+            pass
+
+    for rel in sorted(candidate_rel_paths):
+        fpath = (worktree_path / rel).resolve()
+        if not fpath.exists() or not fpath.is_file() or not fpath.is_relative_to(worktree_path):
+            continue
+        source = fpath.read_text(encoding="utf-8", errors="ignore")
+        try:
+            tree = ast.parse(source, filename=rel)
+        except SyntaxError as exc:
+            return False, f"SyntaxError in {rel}: {exc}"
+
+        numpy_aliases: set[str] = {"np", "numpy"}
+        random_aliases: set[str] = {"random"}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    if alias.name == "numpy":
+                        numpy_aliases.add(alias.asname or "numpy")
+                    elif alias.name == "numpy.random":
+                        return (
+                            False,
+                            f"Forbidden synthetic RNG import `numpy.random` in {rel}:{node.lineno}",
+                        )
+                    elif alias.name == "random":
+                        random_aliases.add(alias.asname or "random")
+            elif isinstance(node, ast.ImportFrom):
+                if node.module in {"numpy.random", "numpy"}:
+                    for alias in node.names:
+                        if node.module == "numpy.random" or alias.name == "random":
+                            return (
+                                False,
+                                f"Forbidden synthetic RNG import `{node.module}` "
+                                f"in {rel}:{node.lineno}",
+                            )
+                elif node.module == "random":
+                    for alias in node.names:
+                        if alias.name in {"Random", "seed"}:
+                            return (
+                                False,
+                                f"Forbidden synthetic RNG import `random.{alias.name}` "
+                                f"in {rel}:{node.lineno}",
+                            )
+            elif isinstance(node, ast.Attribute):
+                if (
+                    node.attr == "random"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in numpy_aliases
+                ):
+                    return (
+                        False,
+                        f"Forbidden synthetic RNG call `{node.value.id}.random` "
+                        f"in {rel}:{node.lineno}",
+                    )
+                if (
+                    node.attr == "seed"
+                    and isinstance(node.value, ast.Name)
+                    and node.value.id in random_aliases
+                ):
+                    return (
+                        False,
+                        f"Forbidden synthetic RNG call `{node.value.id}.seed` "
+                        f"in {rel}:{node.lineno}",
+                    )
+            elif isinstance(node, ast.Call):
+                if isinstance(node.func, ast.Name) and node.func.id == "Random":
+                    return (
+                        False,
+                        f"Forbidden synthetic RNG call `Random(...)` in {rel}:{node.lineno}",
+                    )
+                if isinstance(node.func, ast.Attribute) and node.func.attr == "Random":
+                    return (
+                        False,
+                        f"Forbidden synthetic RNG call `*.Random(...)` in {rel}:{node.lineno}",
+                    )
+
+    # Diff check on added lines under src/
+    try:
+        diff_proc = subprocess.run(
+            ["git", "diff", "-U0", "HEAD", "--", "src"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if diff_proc.returncode == 0 and diff_proc.stdout:
+            for line in diff_proc.stdout.splitlines():
+                if line.startswith("+") and not line.startswith("+++"):
+                    for pat in _SYNTHETIC_RNG_PATTERNS:
+                        if pat.search(line):
+                            snippet = line[1:].strip()[:120]
+                            return False, f"Forbidden synthetic RNG in src/ diff: {snippet}"
+    except Exception:
+        pass
+
+    return True, None
+
+
 def run_forge_worktree_checks(
     *,
-    target_repo: str,
+    target_repo: str | None = None,
     branch: str,
     artifact: Mapping[str, Any],
     attempt: int,
     repo_root: Path | None = None,
+    department: str | None = None,
+    repo_target: str | None = None,
+    verify_cmd: str | None = None,
 ) -> dict[str, Any]:
-    """Execute #8 Forge ruff + pytest checks inside isolated ../au-playground worktree."""
+    """Execute #8 Forge sandbox guardrails, ruff, pytest/verify_cmd, and commit inside worktree."""
     del attempt
     root = (repo_root or _repo_root()).resolve()
-    worktree_path = (root.parent / target_repo).resolve()
+    resolved_repo, worktree_path = resolve_forge_worktree(
+        department=department,
+        repo_target=repo_target or target_repo,
+        repo_root=root,
+    )
 
     base_ref = "main"
     chk = subprocess.run(
@@ -1955,6 +2298,7 @@ def run_forge_worktree_checks(
         base_ref = "HEAD"
 
     if not worktree_path.exists():
+        worktree_path.parent.mkdir(parents=True, exist_ok=True)
         wt_add = subprocess.run(
             ["git", "worktree", "add", "-B", branch, str(worktree_path), base_ref],
             cwd=str(root),
@@ -1964,23 +2308,43 @@ def run_forge_worktree_checks(
             check=False,
         )
         if wt_add.returncode != 0:
+            err_tail = _concise_output(wt_add.stdout, wt_add.stderr)
             return {
                 "passed": False,
-                "output": f"git worktree add failed: {wt_add.stderr or wt_add.stdout}",
+                "output": f"git worktree add failed: {err_tail}",
                 "worktree_path": str(worktree_path),
+                "target_repo": resolved_repo,
                 "branch": branch,
                 "diff": "",
             }
     else:
-        subprocess.run(
+        for prep_cmd in (
+            ["git", "reset", "--hard", "HEAD"],
+            ["git", "clean", "-fd"],
             ["git", "checkout", "-B", branch, base_ref],
-            cwd=str(worktree_path),
-            capture_output=True,
-            text=True,
-            timeout=10.0,
-            check=False,
-        )
+        ):
+            prep_proc = subprocess.run(
+                prep_cmd,
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                timeout=10.0,
+                check=False,
+            )
+            if prep_proc.returncode != 0:
+                return {
+                    "passed": False,
+                    "output": (
+                        f"{' '.join(prep_cmd)} failed: "
+                        f"{_concise_output(prep_proc.stdout, prep_proc.stderr)}"
+                    ),
+                    "worktree_path": str(worktree_path),
+                    "target_repo": resolved_repo,
+                    "branch": branch,
+                    "diff": "",
+                }
 
+    touched_files: list[str] = []
     files_map = artifact.get("files") if isinstance(artifact, Mapping) else None
     if isinstance(files_map, Mapping):
         for rel_path, content in files_map.items():
@@ -1993,13 +2357,50 @@ def run_forge_worktree_checks(
                     "passed": False,
                     "output": f"Blocked unsafe path outside worktree: {rel_path}",
                     "worktree_path": str(worktree_path),
+                    "target_repo": resolved_repo,
                     "branch": branch,
                     "diff": "",
                 }
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(str(content), encoding="utf-8")
+            touched_files.append(rel_str)
 
-    ruff_cmd = [*_resolve_venv_tool(worktree_path, root, "ruff"), "check", "."]
+    rng_ok, rng_err = check_no_synthetic_rng(worktree_path, touched_files=touched_files)
+    if not rng_ok:
+        return {
+            "passed": False,
+            "output": rng_err or "Synthetic RNG blocked in src/.",
+            "worktree_path": str(worktree_path),
+            "target_repo": resolved_repo,
+            "branch": branch,
+            "diff": "",
+        }
+
+    ruff_bin = _resolve_venv_tool(worktree_path, root, "ruff")
+    touched_py = [
+        rel
+        for rel in touched_files
+        if rel.endswith(".py") and (worktree_path / rel).exists()
+    ]
+    if touched_py:
+        subprocess.run(
+            [*ruff_bin, "check", "--fix", *touched_py],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=False,
+        )
+        subprocess.run(
+            [*ruff_bin, "format", *touched_py],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            timeout=60.0,
+            check=False,
+        )
+
+    ruff_cmd = [*ruff_bin, "check", "."]
     ruff_proc = subprocess.run(
         ruff_cmd,
         cwd=str(worktree_path),
@@ -2011,37 +2412,120 @@ def run_forge_worktree_checks(
     if ruff_proc.returncode != 0:
         return {
             "passed": False,
-            "output": f"ruff failed:\n{ruff_proc.stdout}\n{ruff_proc.stderr}".strip(),
+            "output": f"ruff failed:\n{_concise_output(ruff_proc.stdout, ruff_proc.stderr)}",
             "worktree_path": str(worktree_path),
+            "target_repo": resolved_repo,
             "branch": branch,
             "diff": "",
         }
 
-    pytest_cmd = [*_resolve_venv_tool(worktree_path, root, "pytest"), "-q"]
+    if verify_cmd and str(verify_cmd).strip():
+        test_cmd = shlex.split(str(verify_cmd).strip())
+    else:
+        test_cmd = [*_resolve_venv_tool(worktree_path, root, "pytest"), "-q"]
     pytest_proc = subprocess.run(
-        pytest_cmd,
+        test_cmd,
         cwd=str(worktree_path),
         capture_output=True,
         text=True,
         timeout=180.0,
         check=False,
     )
-    diff_proc = subprocess.run(
-        ["git", "diff", "HEAD"],
+    if pytest_proc.returncode != 0:
+        return {
+            "passed": False,
+            "output": (
+                f"verify rc={pytest_proc.returncode}\n"
+                f"{_concise_output(pytest_proc.stdout, pytest_proc.stderr)}"
+            ).strip(),
+            "worktree_path": str(worktree_path),
+            "target_repo": resolved_repo,
+            "branch": branch,
+            "diff": "",
+        }
+
+    # Commit inside worktree and assert git rev-list --count main..HEAD >= 1
+    subprocess.run(
+        ["git", "add", "-A"],
         cwd=str(worktree_path),
         capture_output=True,
         text=True,
         timeout=10.0,
         check=False,
     )
-    passed = pytest_proc.returncode == 0
+    status_proc = subprocess.run(
+        ["git", "status", "--porcelain"],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    if (status_proc.stdout or "").strip():
+        commit_proc = subprocess.run(
+            ["git", "commit", "-m", f"feat(forge): implement {branch}"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            timeout=10.0,
+            check=False,
+        )
+        if commit_proc.returncode != 0:
+            return {
+                "passed": False,
+                "output": (
+                    f"git commit failed: "
+                    f"{_concise_output(commit_proc.stdout, commit_proc.stderr)}"
+                ),
+                "worktree_path": str(worktree_path),
+                "target_repo": resolved_repo,
+                "branch": branch,
+                "diff": "",
+            }
+
+    rev_count_proc = subprocess.run(
+        ["git", "rev-list", "--count", f"{base_ref}..HEAD"],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    try:
+        commit_count = int((rev_count_proc.stdout or "").strip() or 0)
+    except ValueError:
+        commit_count = 0
+    if rev_count_proc.returncode != 0 or commit_count < 1:
+        return {
+            "passed": False,
+            "output": (
+                f"Commit guard failed: git rev-list --count {base_ref}..HEAD = "
+                f"{commit_count} (< 1)."
+            ),
+            "worktree_path": str(worktree_path),
+            "target_repo": resolved_repo,
+            "branch": branch,
+            "diff": "",
+        }
+
+    diff_proc = subprocess.run(
+        ["git", "diff", f"{base_ref}..HEAD"],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        timeout=10.0,
+        check=False,
+    )
     return {
-        "passed": passed,
+        "passed": True,
         "output": (
-            f"pytest rc={pytest_proc.returncode}\n{pytest_proc.stdout}\n{pytest_proc.stderr}"
+            f"verify rc={pytest_proc.returncode} | commits_ahead={commit_count}\n"
+            f"{_concise_output(pytest_proc.stdout, pytest_proc.stderr)}"
         ).strip(),
         "worktree_path": str(worktree_path),
+        "target_repo": resolved_repo,
         "branch": branch,
+        "commits_ahead": commit_count,
         "diff": (diff_proc.stdout or "")[:8000],
     }
 
@@ -2070,13 +2554,18 @@ def _default_merge_and_cleanup(
     branch_name: str,
     worktree_path: str | None,
     repo_root: Path | None = None,
+    department: str | None = None,
+    repo_target: str | None = None,
 ) -> tuple[bool, str, str]:
     root = (repo_root or _repo_root()).resolve()
-    wt = (
-        Path(worktree_path).resolve()
-        if worktree_path
-        else (root.parent / FORGE_TARGET_REPO).resolve()
-    )
+    if worktree_path:
+        wt = Path(worktree_path).resolve()
+    else:
+        _, wt = resolve_forge_worktree(
+            department=department,
+            repo_target=repo_target,
+            repo_root=root,
+        )
 
     if wt.exists():
         subprocess.run(
@@ -2167,6 +2656,8 @@ def approve_and_merge_forge_packet(
         }
 
     worktree_path = pkt.get("worktree_path")
+    department = pkt.get("department")
+    repo_target = pkt.get("repo_target")
     if merge_runner is not None:
         res = merge_runner(branch_name=branch_name, worktree_path=worktree_path)
         if isinstance(res, Mapping):
@@ -2182,6 +2673,8 @@ def approve_and_merge_forge_packet(
             branch_name=branch_name,
             worktree_path=str(worktree_path) if worktree_path else None,
             repo_root=repo_root,
+            department=str(department) if department else None,
+            repo_target=str(repo_target) if repo_target else None,
         )
 
     if not merged:
@@ -2191,15 +2684,18 @@ def approve_and_merge_forge_packet(
     archetype = str(pkt.get("archetype") or "")
     timeframe = str(pkt.get("timeframe") or "15m")
     spec_hash = str(pkt.get("spec_hash") or "")
+    proposal_id = str(pkt.get("proposal_id") or "")
     effective_spec = str(pkt.get("effective_spec") or f"Run {archetype} {timeframe} backtest")
     enqueued_task_id = str(uuid4())
     meta = {
         "source": "forge_merge_quorum",
         "merge_id": merge_id,
+        "proposal_id": proposal_id,
         "archetype": archetype,
         "timeframe": timeframe,
         "spec_hash": spec_hash,
         "git_head": new_head,
+        "department": "xau",
         "chronos_enqueued": True,
     }
 
@@ -2208,9 +2704,9 @@ def approve_and_merge_forge_packet(
             conn.execute(
                 """
                 INSERT INTO luna_tasks (
-                    task_id, user_prompt, intent_lane, target_seat, status, metadata
+                    task_id, user_prompt, intent_lane, target_seat, status, metadata, department
                 )
-                VALUES (%s, %s, 'task_intake', '#4', 'approved', %s)
+                VALUES (%s, %s, 'task_intake', '#5', 'approved', %s, 'xau')
                 """,
                 (enqueued_task_id, effective_spec, Jsonb(meta)),
             )
@@ -2218,9 +2714,10 @@ def approve_and_merge_forge_packet(
         inserted = ledger.insert_luna_task(
             user_prompt=effective_spec,
             intent_lane="task_intake",
-            target_seat="#4",
+            target_seat="#5",
             status="approved",
             metadata=meta,
+            department="xau",
         )
         enqueued_task_id = str(inserted.get("task_id") or enqueued_task_id)
 
@@ -2235,6 +2732,7 @@ def approve_and_merge_forge_packet(
         "found": True,
         "merged": True,
         "merge_id": merge_id,
+        "proposal_id": proposal_id,
         "branch_name": branch_name,
         "quorum": quorum,
         "git_head": new_head,
@@ -2271,11 +2769,14 @@ def reject_forge_merge_packet(
         cleanup_runner(branch_name=branch_name, worktree_path=worktree_path)
     else:
         root = (repo_root or _repo_root()).resolve()
-        wt = (
-            Path(worktree_path).resolve()
-            if worktree_path
-            else (root.parent / FORGE_TARGET_REPO).resolve()
-        )
+        if worktree_path:
+            wt = Path(worktree_path).resolve()
+        else:
+            _, wt = resolve_forge_worktree(
+                department=pkt.get("department"),
+                repo_target=pkt.get("repo_target"),
+                repo_root=root,
+            )
         if wt.exists():
             subprocess.run(
                 ["git", "worktree", "remove", "--force", str(wt)],
@@ -2295,6 +2796,14 @@ def reject_forge_merge_packet(
         )
 
     update_seat_scorecard(db_pool, FORGE_SEAT_ID, "forge_fail")
+    record_seat_memory(
+        db_pool,
+        seat_id=DEPARTMENT_HEADS.get(str(pkt.get("department") or "xau"), "#4"),
+        department=str(pkt.get("department") or "xau"),
+        category="ruling",
+        lesson=f"Merge packet {merge_id} ({branch_name}) rejected: {reason}",
+        source_ref=f"merge:{merge_id}",
+    )
     with _MERGE_PACKETS_LOCK:
         if merge_id in _STAGED_MERGE_PACKETS:
             _STAGED_MERGE_PACKETS[merge_id]["status"] = "REJECTED"
@@ -2319,11 +2828,12 @@ async def _run_track_b_diff_review(
     branch_name: str,
     diff_text: str,
     forge_summary: str,
+    target_repo: str = DEFAULT_XAU_REPO,
 ) -> tuple[bool, bool, str, int, float]:
     """Invoke #3 Sylvie and #1 Nova diff review to record 2/4 quorum votes."""
     review_prompt = (
         f"Review Track B patch for archetype={archetype} on branch={branch_name} "
-        f"(tests & ruff green in au-playground).\n"
+        f"(tests & ruff green in {target_repo}).\n"
         f"Summary: {forge_summary}\n"
         f"Diff:\n{diff_text[:3000] or '(no diff captured)'}\n"
         'Respond ONLY with JSON: {"approved": true|false, "notes": "1 concise sentence"}'
@@ -2334,7 +2844,7 @@ async def _run_track_b_diff_review(
             {"role": "system", "content": "You are #3 Sylvie (CTO & GitHub Ops). Review PR diff."},
             {"role": "user", "content": review_prompt},
         ],
-        max_tokens=300,
+        max_tokens=4096,
     )
     nova_resp = await router.invoke_seat(
         "1",
@@ -2364,6 +2874,38 @@ async def _run_track_b_diff_review(
     return sylvie_ok, nova_ok, combined_notes, extra_ms, extra_cost
 
 
+def _invoke_worktree_runner(
+    worktree_runner: Any,
+    *,
+    target_repo: str,
+    branch: str,
+    artifact: Mapping[str, Any],
+    attempt: int,
+    department: str,
+    verify_cmd: str | None,
+) -> Any:
+    """Invoke `worktree_runner` while staying compatible with minimal mock runner signatures."""
+    kwargs: dict[str, Any] = {
+        "target_repo": target_repo,
+        "branch": branch,
+        "artifact": artifact,
+        "attempt": attempt,
+    }
+    try:
+        sig = inspect.signature(worktree_runner)
+        params = sig.parameters
+        accepts_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if accepts_varkw or "department" in params:
+            kwargs["department"] = department
+        if accepts_varkw or "repo_target" in params:
+            kwargs["repo_target"] = target_repo
+        if verify_cmd and (accepts_varkw or "verify_cmd" in params):
+            kwargs["verify_cmd"] = verify_cmd
+    except (TypeError, ValueError):
+        pass
+    return worktree_runner(**kwargs)
+
+
 async def _execute_forge_sandbox_pipeline(
     *,
     task_id: str,
@@ -2371,6 +2913,10 @@ async def _execute_forge_sandbox_pipeline(
     router: SeatRouter,
     branch_name: str | None = None,
     worktree_runner: Any | None = None,
+    department: str | None = None,
+    repo_target: str | None = None,
+    verify_cmd: str | None = None,
+    db_pool: Any | None = None,
 ) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
     """Run #8 Forge sandbox codegen + pytest/ruff loop in isolated git worktree (max 2 retries)."""
     default_branch = f"{FORGE_BRANCH_PREFIX}forge-{task_id[:8] or 'sandbox'}"
@@ -2378,14 +2924,22 @@ async def _execute_forge_sandbox_pipeline(
     if not target_branch.startswith(FORGE_BRANCH_PREFIX):
         target_branch = f"{FORGE_BRANCH_PREFIX}{target_branch}"
 
+    resolved_dept = normalize_department(department) or (
+        "xau" if str(repo_target or "").strip() == DEFAULT_XAU_REPO else "engineering"
+    )
+    resolved_repo, resolved_wt_path = resolve_forge_worktree(
+        department=resolved_dept if repo_target or department else None,
+        repo_target=repo_target,
+    )
+
     total_latency_ms = 0
     total_cost_usd = 0.0
     last_feedback = ""
     last_diff = ""
-    last_worktree_path = str((_repo_root().parent / FORGE_TARGET_REPO).resolve())
+    last_worktree_path = str(resolved_wt_path)
     last_artifact: dict[str, Any] = {}
     persona_used = "Forge"
-    model_used = "kimi-k2.7-code"
+    model_used = "moonshotai/Kimi-K2.7-Code"
     is_standby = False
     passed = False
     retries_used = 0
@@ -2406,6 +2960,7 @@ async def _execute_forge_sandbox_pipeline(
                 {"role": "user", "content": prompt},
             ],
             max_tokens=4096,
+            department=resolved_dept,
         )
         persona_used = resp.persona_name
         model_used = resp.model_id
@@ -2422,11 +2977,14 @@ async def _execute_forge_sandbox_pipeline(
             passed = True
             break
 
-        outcome = worktree_runner(
-            target_repo=FORGE_TARGET_REPO,
+        outcome = _invoke_worktree_runner(
+            worktree_runner,
+            target_repo=resolved_repo,
             branch=target_branch,
             artifact=last_artifact,
             attempt=attempt,
+            department=resolved_dept,
+            verify_cmd=verify_cmd,
         )
         if inspect.isawaitable(outcome):
             outcome = await outcome
@@ -2446,9 +3004,23 @@ async def _execute_forge_sandbox_pipeline(
             break
 
     escalated = not passed
+    if escalated and db_pool is not None and last_feedback:
+        record_seat_memory(
+            db_pool,
+            seat_id=DEPARTMENT_HEADS.get(resolved_dept, "#1"),
+            department=resolved_dept,
+            category="mistake",
+            lesson=(
+                f"Forge sandbox failed on {resolved_repo} ({target_branch}): "
+                f"{last_feedback[:300]}"
+            ),
+            source_ref=f"forge:{task_id}",
+        )
+
     artifact: dict[str, Any] = {
         "seat_id": FORGE_SEAT_ID,
-        "target_repo": FORGE_TARGET_REPO,
+        "department": resolved_dept,
+        "target_repo": resolved_repo,
         "worktree_path": last_worktree_path,
         "worktree_branch": target_branch,
         "isolated_worktree": True,
@@ -2468,7 +3040,7 @@ async def _execute_forge_sandbox_pipeline(
         else f"escalated to {ESCALATION_MODEL} after {FORGE_MAX_RETRIES} retries"
     )
     summary_text = (
-        f"Forge (#8) sandbox on {FORGE_TARGET_REPO} ({target_branch}) {status_label}: "
+        f"Forge (#8) sandbox on {resolved_repo} ({target_branch}) {status_label}: "
         f"{str(last_artifact.get('summary') or '').strip()}"
     ).strip()[:500]
     return (
@@ -2490,19 +3062,29 @@ async def _execute_track_b_forge_workflow(
     db_pool: Any | None,
     router: SeatRouter,
     worktree_runner: Any | None = None,
+    proposal_id: str | None = None,
+    repo_target: str | None = None,
+    branch_name: str | None = None,
+    verify_cmd: str | None = None,
 ) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
     """Dispatch Track B (#8 Forge in ../au-playground on exp/strat-*) and stage 3/4 merge."""
     archetype = str(strategy_spec.get("archetype") or "custom").strip().lower()
     timeframe = str(strategy_spec.get("timeframe") or "15m").strip().lower()
     spec_hash = str(strategy_spec.get("spec_hash") or "")
+    resolved_proposal_id = str(proposal_id or strategy_spec.get("proposal_id") or "")
     slug = re.sub(r"[^a-z0-9_-]+", "-", archetype).strip("-") or "custom"
-    branch_name = f"{FORGE_BRANCH_PREFIX}strat-{slug}"
+    resolved_branch = (branch_name or f"{FORGE_BRANCH_PREFIX}strat-{slug}").strip()
+    resolved_repo, _ = resolve_forge_worktree(
+        department="xau",
+        repo_target=repo_target or DEFAULT_XAU_REPO,
+    )
     active_runner = worktree_runner if worktree_runner is not None else run_forge_worktree_checks
 
     forge_prompt = (
         f"Implement deterministic XAU/USD OHLC simulator for unimplemented archetype "
         f"`{archetype}` ({timeframe}, {strategy_spec.get('session_window')}, "
-        f"spec_hash={spec_hash}) inside {FORGE_TARGET_REPO} on branch `{branch_name}`.\n"
+        f"spec_hash={spec_hash}) inside {resolved_repo} on branch `{resolved_branch}`.\n"
+        f"MUST load real 24-month Dukascopy bars via `load_xau_bars` (no synthetic RNG).\n"
         f"Spec:\n{effective_spec}"
     )
     (
@@ -2517,8 +3099,12 @@ async def _execute_track_b_forge_workflow(
         task_id=task_id,
         effective_spec=forge_prompt,
         router=router,
-        branch_name=branch_name,
+        branch_name=resolved_branch,
         worktree_runner=active_runner,
+        department="xau",
+        repo_target=resolved_repo,
+        verify_cmd=verify_cmd,
+        db_pool=db_pool,
     )
 
     passed = bool(artifact.get("passed"))
@@ -2529,9 +3115,10 @@ async def _execute_track_b_forge_workflow(
         sylvie_ok, nova_ok, diff_notes, rev_ms, rev_cost = await _run_track_b_diff_review(
             router=router,
             archetype=archetype,
-            branch_name=branch_name,
+            branch_name=resolved_branch,
             diff_text=str(artifact.get("diff") or ""),
             forge_summary=summary_text,
+            target_repo=resolved_repo,
         )
         latency_ms += rev_ms
         cost_usd = round(cost_usd + rev_cost, 6)
@@ -2539,18 +3126,21 @@ async def _execute_track_b_forge_workflow(
             demon_approved=False,
             nova_approved=nova_ok,
             sylvie_approved=sylvie_ok,
-            source_branch=branch_name,
+            source_branch=resolved_branch,
             target_branch="main",
         )
         merge_packet = stage_forge_merge_packet(
             {
                 "task_id": task_id,
+                "proposal_id": resolved_proposal_id,
+                "department": "xau",
+                "repo_target": resolved_repo,
                 "archetype": archetype,
                 "timeframe": timeframe,
                 "spec_hash": spec_hash,
                 "git_head": str(strategy_spec.get("git_head") or "unknown"),
                 "effective_spec": effective_spec,
-                "branch_name": branch_name,
+                "branch_name": resolved_branch,
                 "worktree_path": artifact.get("worktree_path"),
                 "nova_approved": nova_ok,
                 "sylvie_approved": sylvie_ok,
@@ -2561,6 +3151,7 @@ async def _execute_track_b_forge_workflow(
         )
 
     artifact["track"] = "B"
+    artifact["proposal_id"] = resolved_proposal_id
     artifact["archetype"] = archetype
     artifact["timeframe"] = timeframe
     artifact["spec_hash"] = spec_hash
@@ -2670,8 +3261,11 @@ async def execute_claimed_task(
     fallback_prompt = str(task_row.get("raw_prompt") or task_row.get("user_prompt") or "").strip()
 
     intent_lane = str(task_row.get("intent_lane") or "").strip().lower()
+    raw_meta = task_row.get("metadata")
+    meta = raw_meta if isinstance(raw_meta, Mapping) else {}
     if seat_id == QUANT_SEAT_ID and intent_lane in {"dev", "/dev", "sandbox", "pr_diff"}:
         assert_dev_context_isolated(seat_id, payload_kind=intent_lane)
+    department = enforce_department_ownership(task_row, db_pool=db_pool)
 
     from aurelia.shadow_tracker import is_shadow_or_candidate_audit
 
@@ -2741,6 +3335,16 @@ async def execute_claimed_task(
             )
         else:
             # Track B: unimplemented archetype -> #8 Forge in isolated sibling worktree
+            proposal_id = str(meta.get("proposal_id") or "")
+            repo_target = str(
+                task_row.get("repo_target") or meta.get("repo_target") or DEFAULT_XAU_REPO
+            )
+            branch_name = (
+                str(task_row.get("branch_name") or meta.get("branch_name") or "").strip() or None
+            )
+            verify_cmd = (
+                str(task_row.get("verify_cmd") or meta.get("verify_cmd") or "").strip() or None
+            )
             (
                 persona_used,
                 model_used,
@@ -2756,6 +3360,10 @@ async def execute_claimed_task(
                 db_pool=db_pool,
                 router=router,
                 worktree_runner=worktree_runner,
+                proposal_id=proposal_id,
+                repo_target=repo_target,
+                branch_name=branch_name,
+                verify_cmd=verify_cmd,
             )
             persona_used = f"{seat4_resp.persona_name} -> {persona_used}"
             model_used = f"{seat4_resp.model_id} -> {model_used}"
@@ -2763,10 +3371,39 @@ async def execute_claimed_task(
             latency_ms += int(seat4_resp.latency_ms)
             cost_usd = round(cost_usd + float(seat4_resp.cost_usd), 6)
             ready_for_blind_qa = False
+    elif seat_id == ENGINE5_SEAT_ID:
+        (
+            persona_used,
+            model_used,
+            is_standby,
+            artifact_json,
+            summary_text,
+            latency_ms,
+            cost_usd,
+        ) = await _execute_quant_pipeline(
+            effective_spec=effective_spec,
+            raw_prompt=raw_prompt,
+            fallback_prompt=fallback_prompt,
+            router=router,
+            task_row=task_row,
+        )
     elif seat_id == FORGE_SEAT_ID:
-        raw_meta = task_row.get("metadata")
-        meta = raw_meta if isinstance(raw_meta, Mapping) else {}
-        branch_name = str(task_row.get("branch_name") or meta.get("branch") or "").strip() or None
+        branch_name = str(
+            task_row.get("branch_name") or meta.get("branch_name") or meta.get("branch") or ""
+        ).strip() or None
+        repo_target = str(
+            task_row.get("repo_target") or meta.get("repo_target") or ""
+        ).strip() or None
+        verify_cmd = str(
+            task_row.get("verify_cmd") or meta.get("verify_cmd") or ""
+        ).strip() or None
+        forge_dept = (
+            str(task_row.get("department") or meta.get("department") or "").strip()
+            or ("xau" if repo_target == DEFAULT_XAU_REPO else "engineering")
+        )
+        has_explicit_dept = bool(
+            task_row.get("department") or meta.get("department") or repo_target
+        )
         (
             persona_used,
             model_used,
@@ -2781,6 +3418,10 @@ async def execute_claimed_task(
             router=router,
             branch_name=branch_name,
             worktree_runner=worktree_runner,
+            department=forge_dept if has_explicit_dept else None,
+            repo_target=repo_target,
+            verify_cmd=verify_cmd,
+            db_pool=db_pool,
         )
         update_seat_scorecard(
             db_pool,
@@ -2805,7 +3446,10 @@ async def execute_claimed_task(
                 if attached_bundle is not None
                 else POD_SINGLE_SHOT_SYSTEM_PROMPT
             ),
+            department=department,
         )
+        if seat_id == "6":
+            ready_for_blind_qa = False
         if attached_bundle is not None:
             artifact_json = {
                 **artifact_json,

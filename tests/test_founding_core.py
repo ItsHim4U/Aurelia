@@ -5,6 +5,7 @@ import threading
 import warnings
 from collections.abc import Callable
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, date, datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any
@@ -550,15 +551,7 @@ def test_goat_m1_dual_protocol_routing_and_zdr_header() -> None:
     router = SeatModelRouter(ledger=ledger, settings=goat_settings)
     assert router.roster is GOAT_M1_ROSTER
 
-    # Anthropic protocol seat (#7) points at /provider (Anthropic SDK appends /v1/messages)
-    seat7 = router.get_model("7")
-    assert isinstance(seat7, ChatAnthropic)
-    assert seat7.model == "claude-haiku-5.5"
-    assert seat7.anthropic_api_url == "https://api.commandcode.ai/provider"
-    assert seat7.anthropic_api_key.get_secret_value() == "offline-goat-key"
-    assert seat7.default_headers is None
-
-    # OpenAI protocol seats (+1, 1, 2, 3, 4, 5, 6, 8, pool_fast, pool_deep) point at /provider/v1
+    # OpenAI protocol seats (+1, 1, 2, 3, 4, 5, 6, 7, 8, pool_fast, pool_deep) point at /provider/v1
     for seat_key, expected_model in (
         ("+1", "gpt-6-luna"),
         ("1", "qwen4-max"),
@@ -566,10 +559,11 @@ def test_goat_m1_dual_protocol_routing_and_zdr_header() -> None:
         ("3", "gpt-5.6-sol"),
         ("4", "deepseek-v4-pro"),
         ("5", "gemini-3.8-flash"),
-        ("6", "glm-5.3"),
-        ("8", "moonshotai/Kimi-K2.7-Code"),
-        ("pool_fast", "deepseek-v4.1-flash"),
-        ("pool_deep", "gemini-3.8-flash"),
+        ("6", "GLM-5.4"),
+        ("7", "Glyph Cluster"),
+        ("8", "Kimi K3.1 Pro"),
+        ("pool_fast", "MiMo V2.6 Pro"),
+        ("pool_deep", "SubQ Savant 1.4"),
     ):
         model = router.get_model(seat_key)
         assert isinstance(model, ChatOpenAI)
@@ -1000,7 +994,7 @@ def test_chat_anthropic_ignores_empty_auth_token_and_strips_api_key(
     try:
         cases = [
             (
-                GOAT_M1_ROSTER["7"],
+                replace(GOAT_M1_ROSTER["7"], protocol="anthropic", model_name="claude-sonnet-5.5"),
                 _offline_settings(
                     roster_profile="goat_m1",
                     goat_api_key="  goat-trimmed-key \n",
@@ -1009,7 +1003,7 @@ def test_chat_anthropic_ignores_empty_auth_token_and_strips_api_key(
                 "goat-trimmed-key",
             ),
             (
-                GOAT_M1_ROSTER["7"],
+                replace(GOAT_M1_ROSTER["7"], protocol="anthropic", model_name="claude-sonnet-5.5"),
                 _offline_settings(
                     roster_profile="goat_m1",
                     goat_api_key="   ",
@@ -1225,15 +1219,15 @@ def test_connection_pool_resilience_settings_and_llm_timeouts(
 
     goat_settings = _offline_settings(roster_profile="goat_m1", goat_api_key="offline-goat-key")
     openai_goat = build_seat_model(GOAT_M1_ROSTER["1"], goat_settings)
-    anthropic_goat = build_seat_model(GOAT_M1_ROSTER["7"], goat_settings)
+    openai_goat_7 = build_seat_model(GOAT_M1_ROSTER["7"], goat_settings)
     anthropic_fallback = build_seat_fallback_model("3", goat_settings)
     assert isinstance(openai_goat, ChatOpenAI)
-    assert isinstance(anthropic_goat, ChatAnthropic)
+    assert isinstance(openai_goat_7, ChatOpenAI)
     assert isinstance(anthropic_fallback, ChatAnthropic)
     assert openai_goat.request_timeout == 60.0
     assert openai_goat.max_retries == 0
-    assert anthropic_goat.default_request_timeout == 60.0
-    assert anthropic_goat.max_retries == 0
+    assert openai_goat_7.request_timeout == 60.0
+    assert openai_goat_7.max_retries == 0
     assert anthropic_fallback.default_request_timeout == 60.0
     assert anthropic_fallback.max_retries == 0
 

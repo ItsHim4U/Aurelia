@@ -6,6 +6,7 @@ import json
 import logging
 import math
 import re
+import threading
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -352,6 +353,60 @@ def fetch_yfinance_bars(
     return bars[-MAX_BUFFER_BARS:]
 
 
+_BAR_CACHE_5M_LOCK = threading.Lock()
+_BAR_CACHE_5M: dict[tuple[str, datetime, int], list[OhlcBar]] = {}
+
+
+def bar_boundary_5m(ts_utc: datetime) -> datetime:
+    """Floor a UTC timestamp to its 5-minute bar boundary."""
+    utc_dt = _ensure_utc(ts_utc)
+    return utc_dt.replace(minute=(utc_dt.minute // 5) * 5, second=0, microsecond=0)
+
+
+def clear_5m_bar_cache() -> None:
+    """Clear the module-level 5m XAU/USD bar cache."""
+    with _BAR_CACHE_5M_LOCK:
+        _BAR_CACHE_5M.clear()
+
+
+def resample_5m_to_15m_bars(
+    bars_5m: Sequence[OhlcBar],
+    *,
+    now_utc: datetime | None = None,
+) -> list[OhlcBar]:
+    """Resample completed 5m XAU/USD bars into completed 15m OHLCV bars locally."""
+    if not bars_5m:
+        return []
+    cutoff = _ensure_utc(now_utc) if now_utc is not None else None
+    buckets: dict[datetime, list[OhlcBar]] = {}
+    for bar in bars_5m:
+        b_ts = _ensure_utc(bar.ts)
+        bucket_ts = b_ts.replace(minute=(b_ts.minute // 15) * 15, second=0, microsecond=0)
+        if cutoff is not None and bucket_ts + timedelta(minutes=15) > cutoff:
+            continue
+        buckets.setdefault(bucket_ts, []).append(bar)
+
+    resampled: list[OhlcBar] = []
+    for bucket_ts in sorted(buckets):
+        group = sorted(buckets[bucket_ts], key=lambda b: _ensure_utc(b.ts))
+        if cutoff is None:
+            latest_ts = _ensure_utc(group[-1].ts)
+            if len(group) < 3 and latest_ts < bucket_ts + timedelta(minutes=10):
+                continue
+        resampled.append(
+            OhlcBar(
+                ts=bucket_ts,
+                open=float(group[0].open),
+                high=max(float(b.high) for b in group),
+                low=min(float(b.low) for b in group),
+                close=float(group[-1].close),
+                volume=sum(float(b.volume) for b in group),
+                timeframe="15m",
+            )
+        )
+    return resampled[-MAX_BUFFER_BARS:]
+
+
 def fetch_completed_bars(
     timeframe: str,
     *,
@@ -359,26 +414,52 @@ def fetch_completed_bars(
     now_utc: datetime | None = None,
     http_client: httpx.Client | None = None,
 ) -> list[OhlcBar]:
-    """Fetch completed 5m/15m XAU/USD bars using Twelve Data primary or yfinance fallback."""
+    """Fetch completed 5m bars (cached per 5m boundary) and resample 15m locally."""
+    tf_minutes = _timeframe_minutes(timeframe)
     active_settings = settings or get_settings()
     api_key = (active_settings.twelvedata_api_key or "").strip()
-    if api_key:
-        try:
-            bars = fetch_twelvedata_bars(
-                timeframe,
-                api_key,
-                now_utc=now_utc,
-                http_client=http_client,
-            )
-            if bars:
-                return bars
-        except Exception:
-            logger.warning(
-                "Twelve Data fetch failed for %s; falling back to yfinance",
-                timeframe,
-                exc_info=True,
-            )
-    return fetch_yfinance_bars(timeframe, now_utc=now_utc)
+    cutoff = _ensure_utc(now_utc or datetime.now(UTC))
+    boundary = bar_boundary_5m(cutoff)
+    cache_key = (api_key, boundary, id(http_client) if http_client is not None else 0)
+
+    bars_5m: list[OhlcBar] | None = None
+    with _BAR_CACHE_5M_LOCK:
+        cached = _BAR_CACHE_5M.get(cache_key)
+        if cached is not None:
+            bars_5m = list(cached)
+
+    if bars_5m is None:
+        fetched: list[OhlcBar] = []
+        if api_key:
+            try:
+                fetched = fetch_twelvedata_bars(
+                    "5m",
+                    api_key,
+                    now_utc=cutoff,
+                    http_client=http_client,
+                )
+            except Exception:
+                logger.warning(
+                    "Twelve Data fetch failed for 5m; falling back to yfinance",
+                    exc_info=True,
+                )
+        if not fetched:
+            fetched = fetch_yfinance_bars("5m", now_utc=cutoff)
+        bars_5m = list(fetched)
+        if bars_5m:
+            with _BAR_CACHE_5M_LOCK:
+                if len(_BAR_CACHE_5M) >= 16:
+                    oldest_key = next(iter(_BAR_CACHE_5M))
+                    _BAR_CACHE_5M.pop(oldest_key, None)
+                _BAR_CACHE_5M[cache_key] = list(bars_5m)
+
+    if tf_minutes == 5:
+        return bars_5m
+
+    resampled_15m = resample_5m_to_15m_bars(bars_5m, now_utc=cutoff)
+    if resampled_15m:
+        return resampled_15m
+    return fetch_yfinance_bars("15m", now_utc=cutoff)
 
 
 def compute_session_range(
@@ -854,10 +935,21 @@ def evaluate_shadow_candidate_health(
 
         try:
             from core.pod_dispatcher import update_seat_scorecard
+            from core.seat_memory import record_seat_memory
 
             update_seat_scorecard(db_pool, "#4", "shadow_retirement")
+            strat_label = str(cand.get("strategy_name") or cid[:8])
+            for scoped_seat in ("#2", "#4"):
+                record_seat_memory(
+                    db_pool,
+                    seat_id=scoped_seat,
+                    department="xau",
+                    category="mistake",
+                    lesson=f"Shadow #6C retirement ({strat_label}): {post_mortem}",
+                    source_ref=f"shadow:{cid}",
+                )
         except Exception:
-            logger.debug("Skipping #4 scorecard update on shadow retirement", exc_info=True)
+            logger.debug("Skipping #4 scorecard/memory update on shadow retirement", exc_info=True)
 
         woke_alpha = False
         if wake_alpha_fn is not None:
@@ -1959,6 +2051,8 @@ class ShadowTracker:
         self._bars_5m: deque[OhlcBar] = deque(maxlen=MAX_BUFFER_BARS)
         self._bars_15m: deque[OhlcBar] = deque(maxlen=MAX_BUFFER_BARS)
         self._last_processed_ts: dict[str, datetime | None] = {"5m": None, "15m": None}
+        self._cached_5m_boundary: datetime | None = None
+        self._cached_5m_bars: list[OhlcBar] = []
         self._last_daily_summary_date: date | None = None
         self._last_cutoff_eval_date: date | None = None
 
@@ -1975,27 +2069,48 @@ class ShadowTracker:
     def _fetch_bars(self, timeframe: str, now_utc: datetime) -> list[OhlcBar]:
         if self.bar_fetcher is not None:
             raw = list(self.bar_fetcher(timeframe, now_utc))
-        else:
-            raw = fetch_completed_bars(
-                timeframe,
+            normalized = [
+                OhlcBar(
+                    ts=_ensure_utc(b.ts),
+                    open=float(b.open),
+                    high=float(b.high),
+                    low=float(b.low),
+                    close=float(b.close),
+                    volume=float(b.volume),
+                    timeframe=timeframe,
+                )
+                for b in raw
+            ]
+            normalized.sort(key=lambda b: b.ts)
+            return normalized[-MAX_BUFFER_BARS:]
+
+        boundary = bar_boundary_5m(now_utc)
+        if self._cached_5m_boundary != boundary or not self._cached_5m_bars:
+            raw_5m = fetch_completed_bars(
+                "5m",
                 settings=self.settings,
                 now_utc=now_utc,
                 http_client=self.http_client,
             )
-        normalized = [
-            OhlcBar(
-                ts=_ensure_utc(b.ts),
-                open=float(b.open),
-                high=float(b.high),
-                low=float(b.low),
-                close=float(b.close),
-                volume=float(b.volume),
-                timeframe=timeframe,
-            )
-            for b in raw
-        ]
-        normalized.sort(key=lambda b: b.ts)
-        return normalized[-MAX_BUFFER_BARS:]
+            normalized_5m = [
+                OhlcBar(
+                    ts=_ensure_utc(b.ts),
+                    open=float(b.open),
+                    high=float(b.high),
+                    low=float(b.low),
+                    close=float(b.close),
+                    volume=float(b.volume),
+                    timeframe="5m",
+                )
+                for b in raw_5m
+            ]
+            normalized_5m.sort(key=lambda b: b.ts)
+            self._cached_5m_boundary = boundary
+            self._cached_5m_bars = normalized_5m[-MAX_BUFFER_BARS:]
+
+        if _timeframe_minutes(timeframe) == 5:
+            return list(self._cached_5m_bars)
+        return resample_5m_to_15m_bars(self._cached_5m_bars, now_utc=now_utc)
 
     def _ingest_bars(self, timeframe: str, bars: Sequence[OhlcBar]) -> list[OhlcBar]:
         buf = self._bars_5m if timeframe == "5m" else self._bars_15m

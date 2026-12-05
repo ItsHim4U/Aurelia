@@ -43,7 +43,8 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         output_tokens INTEGER NOT NULL CHECK (output_tokens >= 0),
         cached_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cached_tokens >= 0),
         cost_usd NUMERIC(12, 6) NOT NULL CHECK (cost_usd >= 0),
-        is_batch BOOLEAN NOT NULL DEFAULT FALSE
+        is_batch BOOLEAN NOT NULL DEFAULT FALSE,
+        department TEXT NULL CHECK (department IN ('xau', 'engineering', 'assurance'))
     )
     """,
     """
@@ -53,6 +54,15 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_spend_ledger_seat_id
         ON spend_ledger (seat_id)
+    """,
+    """
+    ALTER TABLE spend_ledger
+        ADD COLUMN IF NOT EXISTS department TEXT NULL
+            CHECK (department IN ('xau', 'engineering', 'assurance'))
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_spend_ledger_department_ist_date
+        ON spend_ledger (department, ((created_at AT TIME ZONE 'Asia/Kolkata')::date))
     """,
     """
     CREATE TABLE IF NOT EXISTS board_packets (
@@ -206,10 +216,31 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         target_seat TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'queued'
             CHECK (status IN ('queued', 'running', 'blocked', 'done')),
+        department TEXT NULL CHECK (department IN ('xau', 'engineering', 'assurance')),
+        repo_target TEXT NULL,
+        branch_name TEXT NULL,
+        verify_cmd TEXT NULL,
         metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
         updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
+    """,
+    """
+    ALTER TABLE luna_tasks
+        ADD COLUMN IF NOT EXISTS department TEXT NULL
+            CHECK (department IN ('xau', 'engineering', 'assurance'))
+    """,
+    """
+    ALTER TABLE luna_tasks
+        ADD COLUMN IF NOT EXISTS repo_target TEXT NULL
+    """,
+    """
+    ALTER TABLE luna_tasks
+        ADD COLUMN IF NOT EXISTS branch_name TEXT NULL
+    """,
+    """
+    ALTER TABLE luna_tasks
+        ADD COLUMN IF NOT EXISTS verify_cmd TEXT NULL
     """,
     """
     CREATE TABLE IF NOT EXISTS luna_chat_log (
@@ -268,6 +299,23 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """
     CREATE INDEX IF NOT EXISTS idx_paper_trades_candidate_status
         ON paper_trades (candidate_id, status)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS seat_memory (
+        memory_id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+        seat_id TEXT NOT NULL,
+        department TEXT NOT NULL CHECK (department IN ('xau', 'engineering', 'assurance')),
+        category TEXT NOT NULL CHECK (category IN ('mistake', 'ruling', 'invariant')),
+        lesson TEXT NOT NULL,
+        source_ref TEXT NULL,
+        hit_count INTEGER NOT NULL DEFAULT 0 CHECK (hit_count >= 0),
+        is_active BOOLEAN NOT NULL DEFAULT TRUE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_seat_memory_seat_dept_active
+        ON seat_memory (seat_id, department, is_active, hit_count DESC, created_at DESC)
     """,
 )
 
@@ -396,6 +444,7 @@ class SpendEntry:
     cost_usd: float
     is_batch: bool = False
     created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    department: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -656,6 +705,10 @@ class LedgerRepository(Protocol):
         *,
         status: str = "queued",
         metadata: Mapping[str, Any] | None = None,
+        department: str | None = None,
+        repo_target: str | None = None,
+        branch_name: str | None = None,
+        verify_cmd: str | None = None,
     ) -> dict[str, Any]: ...
 
     def get_luna_task_counts(self) -> dict[str, int]: ...
@@ -1263,15 +1316,26 @@ class InMemoryLedgerRepository:
         *,
         status: str = "queued",
         metadata: Mapping[str, Any] | None = None,
+        department: str | None = None,
+        repo_target: str | None = None,
+        branch_name: str | None = None,
+        verify_cmd: str | None = None,
     ) -> dict[str, Any]:
+        from core.seat_memory import resolve_seat_department
+
         task_id = str(uuid4())
         now = datetime.now(UTC)
+        resolved_dept = resolve_seat_department(target_seat, explicit_department=department)
         row: dict[str, Any] = {
             "task_id": task_id,
             "user_prompt": user_prompt,
             "intent_lane": intent_lane,
             "target_seat": target_seat,
             "status": status,
+            "department": resolved_dept,
+            "repo_target": repo_target,
+            "branch_name": branch_name,
+            "verify_cmd": verify_cmd,
             "metadata": dict(metadata) if metadata else {},
             "created_at": now,
             "updated_at": now,
@@ -1513,11 +1577,16 @@ class PostgresLedgerRepository:
         self._run_with_retry(_op)
 
     def record_spend(self, entry: SpendEntry) -> None:
+        from core.seat_memory import resolve_seat_department
+
+        resolved_dept = resolve_seat_department(
+            entry.seat_id, explicit_department=entry.department
+        )
         insert_sql = """
             INSERT INTO spend_ledger (
                 created_at, seat_id, role_name, model_name, run_id,
-                input_tokens, output_tokens, cached_tokens, cost_usd, is_batch
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                input_tokens, output_tokens, cached_tokens, cost_usd, is_batch, department
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         """
         daily_sql = """
             SELECT COALESCE(SUM(cost_usd), 0)::double precision
@@ -1556,6 +1625,7 @@ class PostgresLedgerRepository:
             entry.cached_tokens,
             entry.cost_usd,
             entry.is_batch,
+            resolved_dept,
         )
 
         def _op(conn: Any) -> tuple[str, float, str] | None:
@@ -2346,12 +2416,23 @@ class PostgresLedgerRepository:
         *,
         status: str = "queued",
         metadata: Mapping[str, Any] | None = None,
+        department: str | None = None,
+        repo_target: str | None = None,
+        branch_name: str | None = None,
+        verify_cmd: str | None = None,
     ) -> dict[str, Any]:
+        from core.seat_memory import resolve_seat_department
+
+        resolved_dept = resolve_seat_department(target_seat, explicit_department=department)
         sql = """
-            INSERT INTO luna_tasks (user_prompt, intent_lane, target_seat, status, metadata)
-            VALUES (%s, %s, %s, %s, %s)
+            INSERT INTO luna_tasks (
+                user_prompt, intent_lane, target_seat, status, metadata,
+                department, repo_target, branch_name, verify_cmd
+            )
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING task_id, user_prompt, intent_lane, target_seat,
-                      status, metadata, created_at, updated_at
+                      status, metadata, created_at, updated_at,
+                      department, repo_target, branch_name, verify_cmd
         """
         params = (
             user_prompt,
@@ -2359,6 +2440,10 @@ class PostgresLedgerRepository:
             target_seat,
             status,
             Jsonb(dict(metadata) if metadata else {}),
+            resolved_dept,
+            repo_target,
+            branch_name,
+            verify_cmd,
         )
         row = self._run_with_retry(lambda conn: conn.execute(sql, params).fetchone())
         if not row:
@@ -2368,6 +2453,10 @@ class PostgresLedgerRepository:
                 "intent_lane": intent_lane,
                 "target_seat": target_seat,
                 "status": status,
+                "department": resolved_dept,
+                "repo_target": repo_target,
+                "branch_name": branch_name,
+                "verify_cmd": verify_cmd,
                 "metadata": dict(metadata) if metadata else {},
             }
         return {
@@ -2379,6 +2468,10 @@ class PostgresLedgerRepository:
             "metadata": _coerce_json_dict(row[5]),
             "created_at": row[6],
             "updated_at": row[7],
+            "department": str(row[8]) if len(row) > 8 and row[8] is not None else resolved_dept,
+            "repo_target": str(row[9]) if len(row) > 9 and row[9] is not None else repo_target,
+            "branch_name": str(row[10]) if len(row) > 10 and row[10] is not None else branch_name,
+            "verify_cmd": str(row[11]) if len(row) > 11 and row[11] is not None else verify_cmd,
         }
 
     def get_luna_task_counts(self) -> dict[str, int]:

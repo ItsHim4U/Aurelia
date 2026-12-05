@@ -17,6 +17,7 @@ from aurelia.ledger import (
     compute_founder_escape_rate,
     should_auto_freeze,
 )
+from core.seat_memory import record_seat_memory
 
 
 class RunNotFoundError(LookupError):
@@ -78,6 +79,18 @@ def _record_verdict_and_escape_gate(
                 f"> {settings.founder_error_ceiling_pct:.2f}% "
                 f"(samples={total_reviewed})"
             ),
+        )
+    db_pool = getattr(ledger, "_pool", None)
+    if db_pool is not None and (verdict == "REJECTED" or (feedback and str(feedback).strip())):
+        ruling_text = str(feedback).strip() if feedback and str(feedback).strip() else (
+            f"Board {verdict} on packet '{packet.title}'"
+        )
+        record_seat_memory(
+            db_pool,
+            seat_id=str(packet.origin_seat or "#1"),
+            category="ruling",
+            lesson=f"Board {verdict}: {ruling_text}",
+            source_ref=f"board:{run_id}",
         )
     return escape_rate, auto_frozen
 
