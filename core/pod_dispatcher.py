@@ -2834,8 +2834,8 @@ _HARDCODED_MINUTE_RANGE_RE = re.compile(
 )
 _HARDCODED_TS_HOUR_RE = re.compile(r"\.ts\.hour\s*(?:<|<=|>|>=)\s*(\d{1,2})\b")
 _FLAT_CUTOFF_TEXT_RE = re.compile(
-    r"(?:\b(?:flat(?:[\s_-]*cutoff)?|flatten|cutoff)\b[^.\n]{0,30}?\b(\d{2}:\d{2})\b"
-    r"|\b(\d{2}:\d{2})\s*(?:UTC\s*)?(?:flat(?:[\s_-]*cutoff)?|flatten|cutoff)\b)",
+    r"(?:\b(?:flat(?:[\s_-]*(?:cutoff|utc))?|flatten|cutoff)\b[^.\n]{0,30}?\b(\d{2}:\d{2})\b"
+    r"|\b(\d{2}:\d{2})\s*(?:UTC\s*)?(?:flat(?:[\s_-]*(?:cutoff|utc))?|flatten|cutoff)\b)",
     re.IGNORECASE,
 )
 _FLAT_CUTOFF_REASON_RE = re.compile(r"FLAT_CUTOFF_(\d{2})(\d{2})\b")
@@ -2845,14 +2845,19 @@ def _extract_flat_cutoff_str(
     strategy_spec: Mapping[str, Any],
     effective_spec: str = "",
 ) -> str | None:
-    """Resolve explicit flat cutoff HH:MM from `spec_json`, `strategy_spec`, or counter spec."""
+    """Resolve explicit flat cutoff HH:MM, prioritizing counter_proposal over raw spec_json."""
+    counter_blob = str(strategy_spec.get("counter_proposal") or "")
+    if counter_blob:
+        for match in _FLAT_CUTOFF_TEXT_RE.finditer(counter_blob):
+            candidate = (match.group(1) or match.group(2) or "").strip()
+            if _parse_hhmm(candidate) is not None:
+                return candidate
     for key in ("flat_cutoff_utc", "flat_cutoff"):
         raw = str(strategy_spec.get(key) or "").upper().replace("UTC", "").strip()
         if _parse_hhmm(raw) is not None:
             return raw
     for blob in (
         str(strategy_spec.get("exit_rule") or ""),
-        str(strategy_spec.get("counter_proposal") or ""),
         str(effective_spec or ""),
     ):
         for match in _FLAT_CUTOFF_TEXT_RE.finditer(blob):
@@ -2860,6 +2865,63 @@ def _extract_flat_cutoff_str(
             if _parse_hhmm(candidate) is not None:
                 return candidate
     return None
+
+
+def _apply_counter_proposal_overrides(
+    spec: dict[str, Any],
+    counter_text: str,
+) -> dict[str, Any]:
+    """Overwrite conflicting spec_json fields with explicit Nova counter_proposal constraints."""
+    text = (counter_text or "").strip()
+    if not text:
+        return spec
+
+    spec["counter_proposal"] = text
+
+    for match in _FLAT_CUTOFF_TEXT_RE.finditer(text):
+        candidate = (match.group(1) or match.group(2) or "").strip()
+        if _parse_hhmm(candidate) is not None:
+            spec["flat_cutoff_utc"] = candidate
+            spec["flat_cutoff"] = f"{candidate} UTC"
+            break
+
+    sess_match = _SESSION_WINDOW_RE.search(text)
+    if sess_match:
+        normalized_sess = _normalize_session_window(sess_match.group(1))
+        s_utc, e_utc = parse_session_window_bounds(normalized_sess)
+        if _parse_hhmm(s_utc) is not None and _parse_hhmm(e_utc) is not None:
+            spec["session_window"] = normalized_sess
+            spec["session_utc"] = normalized_sess
+            spec["session_start_utc"] = s_utc
+            spec["session_end_utc"] = e_utc
+    elif re.search(r"\b(?:session|entry|window)\b", text, re.IGNORECASE):
+        bare_sess = _DIFF_SESSION_STR_RE.search(text)
+        if bare_sess:
+            normalized_sess = _normalize_session_window(bare_sess.group(1))
+            s_utc, e_utc = parse_session_window_bounds(normalized_sess)
+            if _parse_hhmm(s_utc) is not None and _parse_hhmm(e_utc) is not None:
+                spec["session_window"] = normalized_sess
+                spec["session_utc"] = normalized_sess
+                spec["session_start_utc"] = s_utc
+                spec["session_end_utc"] = e_utc
+
+    tf_match = _TIMEFRAME_RE.search(text)
+    if tf_match:
+        spec["timeframe"] = tf_match.group(1).lower()
+
+    for rr_pat in _RR_PATTERNS:
+        rr_match = rr_pat.search(text)
+        if rr_match:
+            try:
+                rr_val = round(float(rr_match.group(1)), 2)
+            except (TypeError, ValueError):
+                continue
+            if rr_val > 0:
+                spec["rr_ratio"] = rr_val
+                spec["rr_target"] = rr_val
+            break
+
+    return spec
 
 
 def _collect_added_src_diff(
@@ -2953,6 +3015,120 @@ def _ast_literal_value(node: ast.AST) -> Any:
     return None
 
 
+def _load_base_src_ast(
+    worktree_path: Path,
+    base_ref: str,
+    rel: str,
+) -> ast.Module | None:
+    """Load and parse `rel` from `base_ref` in `worktree_path`, returning None for new files."""
+    if not base_ref:
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{base_ref}:{rel}"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return ast.parse(proc.stdout, filename=rel)
+    except Exception:
+        pass
+    return None
+
+
+def _extract_archetype_dict_entries(
+    tree: ast.Module,
+) -> dict[str, ast.Dict]:
+    """Return mapping `{archetype_key: value_dict_node}` from `STRATEGY_ARCHETYPES`."""
+    entries: dict[str, ast.Dict] = {}
+    for node in tree.body:
+        dict_node: ast.AST | None = None
+        if (
+            isinstance(node, ast.AnnAssign)
+            and isinstance(node.target, ast.Name)
+            and node.target.id == "STRATEGY_ARCHETYPES"
+        ):
+            dict_node = node.value
+        elif (
+            isinstance(node, ast.Assign)
+            and len(node.targets) == 1
+            and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id == "STRATEGY_ARCHETYPES"
+        ):
+            dict_node = node.value
+        if isinstance(dict_node, ast.Dict):
+            for k_node, v_node in zip(dict_node.keys, dict_node.values, strict=False):
+                key_val = _ast_literal_value(k_node)
+                if isinstance(key_val, str) and isinstance(v_node, ast.Dict):
+                    entries[key_val] = v_node
+    return entries
+
+
+def _collect_new_stmt_lines(
+    stmt: ast.stmt,
+    base_stmt_dumps: set[str],
+    added_line_nums: set[int],
+    *,
+    other_archetypes: set[str],
+) -> set[int]:
+    """Collect added line numbers belonging only to semantically new/changed AST statements."""
+    if ast.dump(stmt) in base_stmt_dumps:
+        return set()
+
+    if isinstance(stmt, ast.If):
+        test_literals = {
+            val
+            for n in ast.walk(stmt.test)
+            if isinstance(val := _ast_literal_value(n), str)
+        }
+        if test_literals & other_archetypes:
+            # Skip pre-existing/unrelated archetype branches (check only orelse chain).
+            collected: set[int] = set()
+            for child in stmt.orelse:
+                collected |= _collect_new_stmt_lines(
+                    child,
+                    base_stmt_dumps,
+                    added_line_nums,
+                    other_archetypes=other_archetypes,
+                )
+            return collected
+
+    compound_children: list[ast.stmt] = []
+    if isinstance(stmt, ast.If):
+        compound_children = [*stmt.body, *stmt.orelse]
+    elif isinstance(stmt, (ast.For, ast.AsyncFor, ast.While)):
+        compound_children = [*stmt.body, *stmt.orelse]
+    elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+        compound_children = list(stmt.body)
+    elif isinstance(stmt, ast.Try):
+        compound_children = [
+            *stmt.body,
+            *[s for h in stmt.handlers for s in h.body],
+            *stmt.orelse,
+            *stmt.finalbody,
+        ]
+
+    if compound_children:
+        first_child_ln = min(c.lineno for c in compound_children)
+        header_lines = {
+            ln for ln in range(stmt.lineno, first_child_ln) if ln in added_line_nums
+        }
+        for child in compound_children:
+            header_lines |= _collect_new_stmt_lines(
+                child,
+                base_stmt_dumps,
+                added_line_nums,
+                other_archetypes=other_archetypes,
+            )
+        return header_lines
+
+    end_ln = getattr(stmt, "end_lineno", stmt.lineno)
+    return {ln for ln in range(stmt.lineno, end_ln + 1) if ln in added_line_nums}
+
+
 def check_spec_driven_strategy_compliance(
     worktree_path: Path,
     *,
@@ -2960,7 +3136,7 @@ def check_spec_driven_strategy_compliance(
     base_ref: str = "HEAD",
     touched_files: Sequence[str] | None = None,
 ) -> tuple[bool, str | None]:
-    """Verify #8 Forge diff/AST honors `spec_json` & counter-constraints without copying."""
+    """Verify #8 Forge diff/AST honors `spec_json` & counter-constraints for target archetype."""
     if not strategy_spec:
         return True, None
 
@@ -2988,8 +3164,138 @@ def check_spec_driven_strategy_compliance(
     if not added_lines and not candidate_files:
         return True, None
 
-    for rel, lines in added_lines.items():
-        for line_no, raw_text in lines:
+    for rel in sorted(candidate_files):
+        fpath = (worktree_path / rel).resolve()
+        if not fpath.exists() or not fpath.is_file() or not fpath.is_relative_to(worktree_path):
+            continue
+        source = fpath.read_text(encoding="utf-8", errors="ignore")
+        try:
+            tree = ast.parse(source, filename=rel)
+        except SyntaxError as exc:
+            return False, f"SyntaxError in {rel}: {exc}"
+
+        base_tree = _load_base_src_ast(worktree_path, base_ref, rel)
+        added_line_map = dict(added_lines.get(rel, ()))
+        added_line_nums = set(added_line_map.keys())
+        all_lines = source.splitlines()
+
+        arch_entries = _extract_archetype_dict_entries(tree)
+        base_arch_entries = _extract_archetype_dict_entries(base_tree) if base_tree else {}
+        other_archetypes = {
+            k for k in (set(arch_entries) | set(base_arch_entries)) if k != archetype
+        }
+
+        # 1. Inspect target archetype entry in STRATEGY_ARCHETYPES (ignore all other entries)
+        scoped_line_nums: set[int] = set()
+        if archetype and archetype in arch_entries:
+            v_node = arch_entries[archetype]
+            entry_map = {
+                _ast_literal_value(ek): _ast_literal_value(ev)
+                for ek, ev in zip(v_node.keys, v_node.values, strict=False)
+            }
+            sw = entry_map.get("session_window")
+            if isinstance(sw, str) and exp_start_min is not None and exp_end_min is not None:
+                s_str, e_str = parse_session_window_bounds(sw)
+                if (_parse_hhmm(s_str), _parse_hhmm(e_str)) != (exp_start_min, exp_end_min):
+                    return (
+                        False,
+                        f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
+                        f"[{archetype!r}]['session_window']={sw!r} != {expected_session!r}.",
+                    )
+            fc = entry_map.get("flat_cutoff")
+            if isinstance(fc, str) and exp_cutoff_min is not None:
+                fc_clean = fc.upper().replace("UTC", "").strip()
+                if _parse_hhmm(fc_clean) != exp_cutoff_min:
+                    return (
+                        False,
+                        f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
+                        f"[{archetype!r}]['flat_cutoff']={fc!r} != {exp_cutoff_str!r}.",
+                    )
+            tf = entry_map.get("timeframe")
+            if isinstance(tf, str) and expected_tf and tf.strip().lower() != expected_tf:
+                return (
+                    False,
+                    f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
+                    f"[{archetype!r}]['timeframe']={tf!r} != {expected_tf!r}.",
+                )
+            min_rr = entry_map.get("min_rr")
+            if (
+                isinstance(min_rr, (int, float))
+                and exp_rr > 0
+                and float(min_rr) > exp_rr + 1e-9
+            ):
+                return (
+                    False,
+                    f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
+                    f"[{archetype!r}]['min_rr']={min_rr} > spec rr={exp_rr}.",
+                )
+            v_end = getattr(v_node, "end_lineno", v_node.lineno)
+            scoped_line_nums |= {
+                ln for ln in range(v_node.lineno, v_end + 1) if ln in added_line_nums
+            }
+
+        # 2. Scope function and statement checks strictly to target archetype / new code
+        scoped_funcs: list[ast.FunctionDef | ast.AsyncFunctionDef] = []
+        if base_tree is None:
+            scoped_line_nums |= added_line_nums or set(range(1, len(all_lines) + 1))
+            scoped_funcs = [
+                n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            ]
+        else:
+            base_funcs = {
+                n.name: n
+                for n in base_tree.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            base_top_dumps = {ast.dump(n) for n in base_tree.body}
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    fn_end = getattr(node, "end_lineno", node.lineno)
+                    if node.name not in base_funcs:
+                        scoped_funcs.append(node)
+                        scoped_line_nums |= {
+                            ln for ln in range(node.lineno, fn_end + 1) if ln in added_line_nums
+                        }
+                    else:
+                        base_fn = base_funcs[node.name]
+                        if ast.dump(node) == ast.dump(base_fn):
+                            continue
+                        base_stmt_dumps = {
+                            ast.dump(s) for s in ast.walk(base_fn) if isinstance(s, ast.stmt)
+                        }
+                        for child_stmt in node.body:
+                            scoped_line_nums |= _collect_new_stmt_lines(
+                                child_stmt,
+                                base_stmt_dumps,
+                                added_line_nums,
+                                other_archetypes=other_archetypes,
+                            )
+                        scoped_funcs.append(node)
+                elif ast.dump(node) not in base_top_dumps:
+                    # Top-level changed non-STRATEGY_ARCHETYPES statement (e.g. new constants)
+                    is_arch_assign = (
+                        isinstance(node, ast.AnnAssign)
+                        and isinstance(node.target, ast.Name)
+                        and node.target.id == "STRATEGY_ARCHETYPES"
+                    ) or (
+                        isinstance(node, ast.Assign)
+                        and len(node.targets) == 1
+                        and isinstance(node.targets[0], ast.Name)
+                        and node.targets[0].id == "STRATEGY_ARCHETYPES"
+                    )
+                    if not is_arch_assign:
+                        n_end = getattr(node, "end_lineno", node.lineno)
+                        scoped_line_nums |= {
+                            ln for ln in range(node.lineno, n_end + 1) if ln in added_line_nums
+                        }
+
+        # 3. Check scoped added lines for copied hardcoded session windows / cutoffs
+        for line_no in sorted(scoped_line_nums):
+            raw_text = added_line_map.get(line_no)
+            if raw_text is None and 1 <= line_no <= len(all_lines):
+                raw_text = all_lines[line_no - 1]
+            if not raw_text:
+                continue
             stripped = raw_text.strip()
             if not stripped or stripped.startswith("#"):
                 continue
@@ -3065,130 +3371,49 @@ def check_spec_driven_strategy_compliance(
                         f"conflicts with spec flat cutoff {exp_cutoff_str} UTC.",
                     )
 
-    for rel in sorted(candidate_files):
-        fpath = (worktree_path / rel).resolve()
-        if not fpath.exists() or not fpath.is_file() or not fpath.is_relative_to(worktree_path):
-            continue
-        source = fpath.read_text(encoding="utf-8", errors="ignore")
-        try:
-            tree = ast.parse(source, filename=rel)
-        except SyntaxError as exc:
-            return False, f"SyntaxError in {rel}: {exc}"
-
-        added_line_nums = {ln for ln, _ in added_lines.get(rel, ())}
-        for node in ast.walk(tree):
-            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-                is_arch_dict = node.target.id == "STRATEGY_ARCHETYPES"
-                dict_node = node.value
-            elif (
-                isinstance(node, ast.Assign)
-                and len(node.targets) == 1
-                and isinstance(node.targets[0], ast.Name)
-            ):
-                is_arch_dict = node.targets[0].id == "STRATEGY_ARCHETYPES"
-                dict_node = node.value
-            else:
-                is_arch_dict = False
-                dict_node = None
-
-            if is_arch_dict and isinstance(dict_node, ast.Dict) and archetype:
-                for k_node, v_node in zip(dict_node.keys, dict_node.values, strict=False):
-                    if _ast_literal_value(k_node) == archetype and isinstance(v_node, ast.Dict):
-                        entry_map = {
-                            _ast_literal_value(ek): _ast_literal_value(ev)
-                            for ek, ev in zip(v_node.keys, v_node.values, strict=False)
-                        }
-                        sw = entry_map.get("session_window")
-                        if (
-                            isinstance(sw, str)
-                            and exp_start_min is not None
-                            and exp_end_min is not None
-                        ):
-                            s_str, e_str = parse_session_window_bounds(sw)
-                            if (_parse_hhmm(s_str), _parse_hhmm(e_str)) != (
-                                exp_start_min,
-                                exp_end_min,
-                            ):
-                                return (
-                                    False,
-                                    f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
-                                    f"[{archetype!r}]['session_window']={sw!r} != "
-                                    f"{expected_session!r}.",
-                                )
-                        fc = entry_map.get("flat_cutoff")
-                        if isinstance(fc, str) and exp_cutoff_min is not None:
-                            fc_clean = fc.upper().replace("UTC", "").strip()
-                            if _parse_hhmm(fc_clean) != exp_cutoff_min:
-                                return (
-                                    False,
-                                    f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
-                                    f"[{archetype!r}]['flat_cutoff']={fc!r} != "
-                                    f"{exp_cutoff_str!r}.",
-                                )
-                        tf = entry_map.get("timeframe")
-                        if (
-                            isinstance(tf, str)
-                            and expected_tf
-                            and tf.strip().lower() != expected_tf
-                        ):
-                            return (
-                                False,
-                                f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
-                                f"[{archetype!r}]['timeframe']={tf!r} != {expected_tf!r}.",
-                            )
-                        min_rr = entry_map.get("min_rr")
-                        if (
-                            isinstance(min_rr, (int, float))
-                            and exp_rr > 0
-                            and float(min_rr) > exp_rr + 1e-9
-                        ):
-                            return (
-                                False,
-                                f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
-                                f"[{archetype!r}]['min_rr']={min_rr} > spec rr={exp_rr}.",
-                            )
-
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                fn_end = getattr(node, "end_lineno", node.lineno)
-                if not any(node.lineno <= ln <= fn_end for ln in added_line_nums):
-                    continue
-                if node.name.startswith(("_simulate_", "simulate_")):
-                    arg_names = {
-                        a.arg
-                        for a in (
-                            *node.args.posonlyargs,
-                            *node.args.args,
-                            *node.args.kwonlyargs,
-                        )
-                    }
-                    if "rr_target" in arg_names and not (
-                        {"session_window", "params"} & arg_names
+        # 4. AST signature & load_xau_bars checks scoped strictly to new/changed calls
+        for node in scoped_funcs:
+            is_new_fn = base_tree is None or node.name not in {
+                n.name
+                for n in base_tree.body
+                if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            if is_new_fn and node.name.startswith(("_simulate_", "simulate_")):
+                arg_names = {
+                    a.arg
+                    for a in (
+                        *node.args.posonlyargs,
+                        *node.args.args,
+                        *node.args.kwonlyargs,
+                    )
+                }
+                if "rr_target" in arg_names and not ({"session_window", "params"} & arg_names):
+                    return (
+                        False,
+                        f"Spec compliance failed in {rel}:{node.lineno}: simulator "
+                        f"`{node.name}` must accept `session_window` or `params`.",
+                    )
+            if expected_tf in {"5m", "15m"}:
+                for inner in ast.walk(node):
+                    if (
+                        isinstance(inner, ast.Call)
+                        and isinstance(inner.func, ast.Name)
+                        and inner.func.id == "load_xau_bars"
+                        and (is_new_fn or inner.lineno in scoped_line_nums)
                     ):
-                        return (
-                            False,
-                            f"Spec compliance failed in {rel}:{node.lineno}: simulator "
-                            f"`{node.name}` must accept `session_window` or `params`.",
-                        )
-                if expected_tf in {"5m", "15m"}:
-                    for inner in ast.walk(node):
-                        if (
-                            isinstance(inner, ast.Call)
-                            and isinstance(inner.func, ast.Name)
-                            and inner.func.id == "load_xau_bars"
-                        ):
-                            tf_arg: Any = None
-                            if inner.args:
-                                tf_arg = _ast_literal_value(inner.args[0])
-                            for kw in inner.keywords:
-                                if kw.arg == "timeframe":
-                                    tf_arg = _ast_literal_value(kw.value)
-                            if isinstance(tf_arg, str) and tf_arg.strip().lower() != expected_tf:
-                                return (
-                                    False,
-                                    f"Spec compliance failed in {rel}:{inner.lineno}: "
-                                    f"load_xau_bars({tf_arg!r}) contradicts spec timeframe "
-                                    f"{expected_tf!r}.",
-                                )
+                        tf_arg: Any = None
+                        if inner.args:
+                            tf_arg = _ast_literal_value(inner.args[0])
+                        for kw in inner.keywords:
+                            if kw.arg == "timeframe":
+                                tf_arg = _ast_literal_value(kw.value)
+                        if isinstance(tf_arg, str) and tf_arg.strip().lower() != expected_tf:
+                            return (
+                                False,
+                                f"Spec compliance failed in {rel}:{inner.lineno}: "
+                                f"load_xau_bars({tf_arg!r}) contradicts spec timeframe "
+                                f"{expected_tf!r}.",
+                            )
 
     return True, None
 
@@ -4229,6 +4454,7 @@ async def _execute_forge_sandbox_pipeline(
         "escalation_model": ESCALATION_MODEL if escalated else None,
         "aegis_context_isolated": True,
         "quorum_required": GOVERNANCE_QUORUM["required"],
+        "failure_reason": last_feedback[:2000] if (not passed and last_feedback) else None,
         "diff": last_diff,
         "deliverable": last_artifact,
     }
@@ -4273,11 +4499,17 @@ async def _execute_track_b_forge_workflow(
         dict(raw_spec_json) if isinstance(raw_spec_json, Mapping) else {}
     )
     merged_spec.update(dict(strategy_spec))
-    if raw_meta.get("counter_proposal") and "counter_proposal" not in merged_spec:
-        merged_spec["counter_proposal"] = str(raw_meta["counter_proposal"])
+    counter_text = str(
+        raw_meta.get("counter_proposal")
+        or merged_spec.get("counter_proposal")
+        or ""
+    ).strip()
+    if counter_text:
+        _apply_counter_proposal_overrides(merged_spec, counter_text)
     cutoff_str = _extract_flat_cutoff_str(merged_spec, effective_spec)
-    if cutoff_str and not merged_spec.get("flat_cutoff_utc"):
+    if cutoff_str:
         merged_spec["flat_cutoff_utc"] = cutoff_str
+        merged_spec.setdefault("flat_cutoff", f"{cutoff_str} UTC")
 
     archetype = str(merged_spec.get("archetype") or "custom").strip().lower()
     timeframe = str(merged_spec.get("timeframe") or "15m").strip().lower()
@@ -4370,12 +4602,22 @@ async def _execute_track_b_forge_workflow(
             }
         )
 
+    block_reason: str | None = None
+    if not passed:
+        block_reason = str(
+            artifact.get("failure_reason")
+            or summary_text
+            or "Track B Forge verification failed."
+        ).strip()[:2000]
+        artifact["block_reason"] = block_reason
+        _mark_task_blocked(db_pool, task_id, block_reason=block_reason)
+
     artifact["track"] = "B"
     artifact["proposal_id"] = resolved_proposal_id
     artifact["archetype"] = archetype
     artifact["timeframe"] = timeframe
     artifact["spec_hash"] = spec_hash
-    artifact["strategy_spec"] = dict(strategy_spec)
+    artifact["strategy_spec"] = dict(merged_spec)
     artifact["merge_packet"] = merge_packet
     return persona_used, model_used, is_standby, artifact, summary_text, latency_ms, cost_usd
 
@@ -4565,6 +4807,17 @@ async def execute_claimed_task(
             verify_cmd = (
                 str(task_row.get("verify_cmd") or meta.get("verify_cmd") or "").strip() or None
             )
+            track_b_meta = dict(meta)
+            user_prompt_str = str(task_row.get("user_prompt") or "").strip()
+            if not track_b_meta.get("counter_proposal"):
+                if (
+                    str(task_row.get("counter_proposal") or "").strip()
+                    or str(meta.get("approved_via") or "").lower() == "nova_counter"
+                    or (user_prompt_str and effective_spec.strip() != user_prompt_str)
+                ):
+                    track_b_meta["counter_proposal"] = str(
+                        task_row.get("counter_proposal") or effective_spec
+                    ).strip()
             (
                 persona_used,
                 model_used,
@@ -4584,7 +4837,7 @@ async def execute_claimed_task(
                 repo_target=repo_target,
                 branch_name=branch_name,
                 verify_cmd=verify_cmd,
-                task_metadata=meta,
+                task_metadata=track_b_meta,
             )
             persona_used = f"{seat4_resp.persona_name} -> {persona_used}"
             model_used = f"{seat4_resp.model_id} -> {model_used}"
@@ -4718,16 +4971,32 @@ async def execute_claimed_task(
     )
 
 
-def _mark_task_blocked(db_pool: Any, task_id: str) -> None:
-    """Best-effort update marking a failed pod task as `blocked`."""
+def _mark_task_blocked(
+    db_pool: Any,
+    task_id: str,
+    *,
+    block_reason: str | None = None,
+) -> None:
+    """Best-effort update marking a failed pod task `blocked` and recording `block_reason`."""
     if not task_id or db_pool is None:
         return
+    cleaned_reason = str(block_reason or "").strip()[:2000]
     try:
         with db_pool.connection() as conn:
             conn.execute(
                 "UPDATE luna_tasks SET status = %s, updated_at = NOW() WHERE task_id = %s",
                 ("blocked", task_id),
             )
+            if cleaned_reason:
+                conn.execute(
+                    """
+                    UPDATE luna_tasks
+                    SET metadata = COALESCE(metadata, '{}'::jsonb) || %s,
+                        updated_at = NOW()
+                    WHERE task_id = %s
+                    """,
+                    (Jsonb({"block_reason": cleaned_reason}), task_id),
+                )
     except Exception:
         logger.exception("Failed to mark task %s as blocked in PostgreSQL.", task_id)
 
@@ -4895,7 +5164,13 @@ def run_pod_cycle(
                 reply_markup = None
                 task_status = "blocked"
                 passed = False
-                _mark_task_blocked(db_pool, task_id)
+                block_reason = str(
+                    execution.artifact_json.get("block_reason")
+                    or execution.artifact_json.get("failure_reason")
+                    or execution.summary_text
+                    or "Track B Forge verification failed."
+                ).strip()
+                _mark_task_blocked(db_pool, task_id, block_reason=block_reason)
             qa_id = None
         else:
             assert qa_verdict is not None
@@ -4914,7 +5189,7 @@ def run_pod_cycle(
             qa_id = qa_verdict.qa_id
     except Exception as exc:
         logger.exception("Pod cycle failed for task %s: %s", task_id, exc)
-        _mark_task_blocked(db_pool, task_id)
+        _mark_task_blocked(db_pool, task_id, block_reason=str(exc))
         return {
             "task_id": task_id,
             "status": "blocked",

@@ -259,6 +259,15 @@ class _FakeConn:
                 self.db.luna_tasks[tid]["status"] = status
             return _FakeResult()
 
+        if "UPDATE luna_tasks SET metadata = COALESCE" in normalized:
+            patch_meta, tid = params[0], str(params[1])
+            patch_obj = patch_meta.obj if hasattr(patch_meta, "obj") else patch_meta
+            if tid in self.db.luna_tasks and isinstance(patch_obj, dict):
+                existing = self.db.luna_tasks[tid].setdefault("metadata", {})
+                if isinstance(existing, dict):
+                    existing.update(patch_obj)
+            return _FakeResult()
+
         if "INSERT INTO qa_verdicts" in normalized:
             qa_id = str(uuid4())
             self.db.qa_verdicts.append(
@@ -2837,3 +2846,248 @@ def test_forge_budget_large_reads_final_reminder_and_codebase_anchors(
     final_msgs_text = "\n".join(str(m.get("content") or "") for m in seen_prompts[-1])
     assert "SYSTEM REMINDER (4 tool iterations remaining)" in final_msgs_text
     assert "Stop exploratory reads now" in final_msgs_text
+
+
+def test_forge_compliance_ignores_reformatted_other_strategies_and_persists_block_reason(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import subprocess
+
+    import core.pod_dispatcher as pod_dispatcher_mod
+    from core.pod_dispatcher import (
+        _execute_track_b_forge_workflow,
+        run_forge_worktree_checks,
+    )
+
+    repo_root = tmp_path / "Aurelia"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["src", "."]\n',
+        encoding="utf-8",
+    )
+    (repo_root / "src").mkdir()
+    (repo_root / "tests").mkdir()
+    (repo_root / "src" / "xau_backtester.py").write_text(
+        (
+            '"""Backtester."""\n\n'
+            "STRATEGY_ARCHETYPES = {\n"
+            '    "sma_18_2candle_breakout": {\n'
+            '        "session_window": "07:00-17:00 UTC",\n'
+            '        "flat_cutoff": "20:45 UTC",\n'
+            "    },\n"
+            "}\n\n\n"
+            "def _parse_session_window_minutes(session_window: str) -> tuple[int, int]:\n"
+            '    s, e = session_window.replace("UTC", "").strip().split("-")\n'
+            "    sh, sm = (int(x) for x in s.split(':'))\n"
+            "    eh, em = (int(x) for x in e.split(':'))\n"
+            "    return sh * 60 + sm, eh * 60 + em\n\n\n"
+            "def _simulate_sma18_single_run(minute_of_day: int) -> str:\n"
+            '    if 7 * 60 <= minute_of_day < 17 * 60 and minute_of_day >= (20 * 60 + 45):\n'
+            '        return "FLAT_CUTOFF_2045"\n'
+            '    return "OK"\n\n\n'
+            "def simulate_xau_rr_strategy(archetype: str, minute_of_day: int) -> str:\n"
+            '    if archetype == "sma_18_2candle_breakout":\n'
+            "        return _simulate_sma18_single_run(minute_of_day)\n"
+            '    raise ValueError("unknown")\n'
+        ),
+        encoding="utf-8",
+    )
+    (repo_root / "tests" / "test_xau_backtester.py").write_text(
+        "def test_ok() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    def _git(cwd: Path, *args: str) -> None:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr or proc.stdout}"
+
+    _git(repo_root, "init", "-b", "main")
+    _git(repo_root, "config", "user.email", "test@example.com")
+    _git(repo_root, "config", "user.name", "Test")
+    _git(repo_root, "add", "-A")
+    _git(repo_root, "commit", "-m", "initial commit")
+
+    # 1. Reformatting pre-existing strategy (`sma_18_2candle_breakout`) must NOT fail compliance
+    #    even when target spec uses 00:00-06:00 UTC and flat at 06:00 UTC.
+    spec = {
+        "archetype": "asia_keltner_rsi2_reversion",
+        "timeframe": "5m",
+        "session_window": "00:00-06:00 UTC",
+        "session_start_utc": "00:00",
+        "session_end_utc": "06:00",
+        "flat_cutoff_utc": "06:00",
+        "rr_ratio": 2.0,
+    }
+    res = run_forge_worktree_checks(
+        department="xau",
+        repo_target="au-playground",
+        branch="exp/strat-asia_keltner_rsi2_reversion",
+        strategy_spec=spec,
+        artifact={
+            "edits": [
+                {
+                    "path": "src/xau_backtester.py",
+                    "old_text": (
+                        '    "sma_18_2candle_breakout": {\n'
+                        '        "session_window": "07:00-17:00 UTC",\n'
+                        '        "flat_cutoff": "20:45 UTC",\n'
+                        "    },\n"
+                    ),
+                    "new_text": (
+                        '    "sma_18_2candle_breakout": {\n'
+                        '        "session_window": "07:00-17:00 UTC",\n'
+                        '        "flat_cutoff": "20:45 UTC",\n'
+                        "    },\n"
+                        '    "asia_keltner_rsi2_reversion": {\n'
+                        '        "session_window": "00:00-06:00 UTC",\n'
+                        '        "flat_cutoff": "06:00 UTC",\n'
+                        '        "timeframe": "5m",\n'
+                        '        "min_rr": 2.0,\n'
+                        "    },\n"
+                    ),
+                },
+                {
+                    # Reformat pre-existing _simulate_sma18_single_run onto multiple lines
+                    "path": "src/xau_backtester.py",
+                    "old_text": (
+                        "def _simulate_sma18_single_run(minute_of_day: int) -> str:\n"
+                        "    if 7 * 60 <= minute_of_day < 17 * 60 "
+                        "and minute_of_day >= (20 * 60 + 45):\n"
+                        '        return "FLAT_CUTOFF_2045"\n'
+                        '    return "OK"\n'
+                    ),
+                    "new_text": (
+                        "def _simulate_sma18_single_run(minute_of_day: int) -> str:\n"
+                        "    if (\n"
+                        "        7 * 60 <= minute_of_day < 17 * 60\n"
+                        "        and minute_of_day >= (20 * 60 + 45)\n"
+                        "    ):\n"
+                        '        return "FLAT_CUTOFF_2045"\n'
+                        '    return "OK"\n\n\n'
+                        "def _simulate_asia_keltner(\n"
+                        "    minute_of_day: int,\n"
+                        '    session_window: str = "00:00-06:00 UTC",\n'
+                        "    rr_target: float = 2.0,\n"
+                        ") -> str:\n"
+                        "    del rr_target\n"
+                        "    s_min, e_min = _parse_session_window_minutes(session_window)\n"
+                        "    if minute_of_day >= (6 * 60):\n"
+                        '        return "FLAT_CUTOFF_0600"\n'
+                        '    return "ENTER" if s_min <= minute_of_day < e_min else "WAIT"\n'
+                    ),
+                },
+                {
+                    "path": "src/xau_backtester.py",
+                    "old_text": '    raise ValueError("unknown")\n',
+                    "new_text": (
+                        '    if archetype == "asia_keltner_rsi2_reversion":\n'
+                        "        return _simulate_asia_keltner(minute_of_day)\n"
+                        '    raise ValueError("unknown")\n'
+                    ),
+                },
+            ]
+        },
+        attempt=0,
+        repo_root=repo_root,
+    )
+    assert res["passed"] is True, res["output"]
+
+    # 2. counter_proposal overrides conflicting spec_json fields & failed Forge saves block_reason
+    db = _FakeDbPool()
+    tid = str(uuid4())
+    db.luna_tasks[tid] = {
+        "task_id": tid,
+        "user_prompt": "raw prompt",
+        "target_seat": "#4",
+        "status": "running",
+        "metadata": {
+            "spec_json": {
+                "archetype": "asia_keltner_rsi2_reversion",
+                "timeframe": "15m",
+                "session_window": "01:00-07:00 UTC",
+                "flat_cutoff_utc": "20:45",
+                "rr_ratio": 3.0,
+            },
+            "counter_proposal": (
+                "Use 5m bars, session 00:00-06:00 UTC, flat at 06:00 UTC, 1:2 R:R."
+            ),
+        },
+        "created_at": datetime.now(UTC),
+    }
+
+    captured_runner_specs: list[dict[str, Any]] = []
+
+    def _failing_runner(**kw: Any) -> dict[str, Any]:
+        captured_runner_specs.append(dict(kw.get("strategy_spec") or {}))
+        return {
+            "passed": False,
+            "output": "Spec compliance failed: hardcoded 20:45 cutoff conflicts with 06:00 UTC",
+        }
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {"summary": "Attempted patch", "files_changed": []}
+                            )
+                        }
+                    }
+                ],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            },
+        )
+
+    monkeypatch.setattr(pod_dispatcher_mod, "FORGE_MAX_RETRIES", 0)
+
+    async def _run_fail() -> dict[str, Any]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)) as client:
+            router = SeatRouter(
+                settings=_offline_settings(),
+                http_client=client,
+                seat_loader=lambda: _pod_seat_configs(),
+                api_base_url="https://mock.goat.local/v1",
+                api_key="test-key",
+            )
+            _, _, _, artifact, _, _, _ = await _execute_track_b_forge_workflow(
+                task_id=tid,
+                effective_spec="Use 5m bars, session 00:00-06:00 UTC, flat at 06:00 UTC, 1:2 R:R.",
+                strategy_spec={
+                    "archetype": "asia_keltner_rsi2_reversion",
+                    "timeframe": "15m",
+                    "session_window": "01:00-07:00 UTC",
+                    "rr_ratio": 3.0,
+                },
+                db_pool=db,
+                router=router,
+                worktree_runner=_failing_runner,
+                task_metadata=db.luna_tasks[tid]["metadata"],
+            )
+            return artifact
+
+    coro = _run_fail()
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as exc:
+        fail_artifact = exc.value
+
+    assert captured_runner_specs[0]["flat_cutoff_utc"] == "06:00"
+    assert captured_runner_specs[0]["session_window"] == "00:00-06:00 UTC"
+    assert captured_runner_specs[0]["timeframe"] == "5m"
+    assert captured_runner_specs[0]["rr_ratio"] == 2.0
+    assert fail_artifact["strategy_spec"]["flat_cutoff_utc"] == "06:00"
+    assert "hardcoded 20:45 cutoff" in fail_artifact["block_reason"]
+    assert db.luna_tasks[tid]["status"] == "blocked"
+    assert "hardcoded 20:45 cutoff" in db.luna_tasks[tid]["metadata"]["block_reason"]
