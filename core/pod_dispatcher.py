@@ -248,7 +248,16 @@ You have working repository and shell tools scoped to that worktree:
 `list_files`, `read_file`, `write_file`, `edit_file`, and `run_command`.
 Use `list_files` and `read_file` first to inspect existing code and test conventions,
 then apply your changes with `write_file` / `edit_file` (or return `"files"` / `"edits"` in
-JSON) and verify with `run_command` (`ruff check .`, `pytest -q`) before finishing.
+JSON) and verify with `run_command` (`ruff check .` and targeted `pytest -q
+tests/test_xau_backtester.py <changed_tests>`) before finishing; do NOT fail or block on
+unrelated repo-wide DB or integration suites.
+STRICT SPEC-DRIVEN RULES:
+- Implement entry windows, flat cutoff times, timeframes, and R:R rules strictly from
+  the task's `spec_json` and approved Nova counter-constraints (parse `session_window`
+  dynamically via `_parse_session_window_minutes` and honor the exact `flat_cutoff`).
+- NEVER copy hardcoded session hours (e.g. `00:00-06:00`, `07:00-10:00`, `07:00-17:00`,
+  `07:00-18:00`, `08:00-17:00`, `14:00-17:00`) or hardcoded exit cutoffs (e.g. `20:45` /
+  `FLAT_CUTOFF_2045`) from other existing strategies in `src/aurelia/xau_backtester.py`.
 For any XAU/USD backtest or strategy code, you MUST load real 24-month Dukascopy
 Parquet bars via `load_xau_bars` (`data/xauusd_5m.parquet` / `data/xauusd_15m.parquet`).
 NEVER generate synthetic bars or call synthetic RNG (`np.random`, `random.seed`,
@@ -2792,6 +2801,435 @@ def _execute_forge_sandbox_tool(
     return {"ok": False, "error": f"Unknown Forge sandbox tool: {tool!r}"}
 
 
+_DIFF_HUNK_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+_DIFF_SESSION_STR_RE = re.compile(r"\b(\d{2}:\d{2}\s*-\s*\d{2}:\d{2})\b")
+_HARDCODED_MINUTE_RANGE_RE = re.compile(
+    r"\b(\d{1,2})\s*\*\s*60(?:\s*\+\s*(\d{1,2}))?\s*<=\s*\w+\s*<\s*"
+    r"(\d{1,2})\s*\*\s*60(?:\s*\+\s*(\d{1,2}))?\b"
+)
+_HARDCODED_TS_HOUR_RE = re.compile(r"\.ts\.hour\s*(?:<|<=|>|>=)\s*(\d{1,2})\b")
+_FLAT_CUTOFF_TEXT_RE = re.compile(
+    r"(?:\b(?:flat(?:[\s_-]*cutoff)?|flatten|cutoff)\b[^.\n]{0,30}?\b(\d{2}:\d{2})\b"
+    r"|\b(\d{2}:\d{2})\s*(?:UTC\s*)?(?:flat(?:[\s_-]*cutoff)?|flatten|cutoff)\b)",
+    re.IGNORECASE,
+)
+_FLAT_CUTOFF_REASON_RE = re.compile(r"FLAT_CUTOFF_(\d{2})(\d{2})\b")
+
+
+def _extract_flat_cutoff_str(
+    strategy_spec: Mapping[str, Any],
+    effective_spec: str = "",
+) -> str | None:
+    """Resolve explicit flat cutoff HH:MM from `spec_json`, `strategy_spec`, or counter spec."""
+    for key in ("flat_cutoff_utc", "flat_cutoff"):
+        raw = str(strategy_spec.get(key) or "").upper().replace("UTC", "").strip()
+        if _parse_hhmm(raw) is not None:
+            return raw
+    for blob in (
+        str(strategy_spec.get("exit_rule") or ""),
+        str(strategy_spec.get("counter_proposal") or ""),
+        str(effective_spec or ""),
+    ):
+        for match in _FLAT_CUTOFF_TEXT_RE.finditer(blob):
+            candidate = (match.group(1) or match.group(2) or "").strip()
+            if _parse_hhmm(candidate) is not None:
+                return candidate
+    return None
+
+
+def _collect_added_src_diff(
+    worktree_path: Path,
+    base_ref: str,
+    touched_files: Sequence[str] | None = None,
+) -> tuple[dict[str, list[tuple[int, str]]], set[str]]:
+    """Collect added `(line_no, text)` lines and modified/untracked file paths under `src/`."""
+    added_lines: dict[str, list[tuple[int, str]]] = {}
+    candidate_files: set[str] = set()
+
+    for item in touched_files or ():
+        rel = str(item or "").strip().replace("\\", "/").lstrip("/")
+        if rel.startswith("src/") and rel.endswith(".py"):
+            candidate_files.add(rel)
+
+    diff_cmds: list[list[str]] = [["git", "diff", "-U0", "HEAD", "--", "src"]]
+    if base_ref and base_ref != "HEAD":
+        diff_cmds.insert(0, ["git", "diff", "-U0", base_ref, "--", "src"])
+
+    seen_lines: set[tuple[str, int, str]] = set()
+    for diff_cmd in diff_cmds:
+        try:
+            proc = subprocess.run(
+                diff_cmd,
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode != 0 or not proc.stdout:
+                continue
+            cur_file: str | None = None
+            cur_line = 0
+            for raw_line in proc.stdout.splitlines():
+                if raw_line.startswith("+++ b/"):
+                    rel = raw_line[6:].strip().replace("\\", "/")
+                    cur_file = rel if rel.startswith("src/") and rel.endswith(".py") else None
+                    if cur_file:
+                        candidate_files.add(cur_file)
+                elif raw_line.startswith("@@ "):
+                    m = _DIFF_HUNK_RE.match(raw_line)
+                    if m:
+                        cur_line = int(m.group(1))
+                elif raw_line.startswith("+") and not raw_line.startswith("+++"):
+                    if cur_file:
+                        text = raw_line[1:]
+                        key = (cur_file, cur_line, text)
+                        if key not in seen_lines:
+                            seen_lines.add(key)
+                            added_lines.setdefault(cur_file, []).append((cur_line, text))
+                    cur_line += 1
+        except Exception:
+            pass
+
+    try:
+        untracked_proc = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "--", "src"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        if untracked_proc.returncode == 0:
+            for line in (untracked_proc.stdout or "").splitlines():
+                rel = line.strip().replace("\\", "/").lstrip("/")
+                if rel.startswith("src/") and rel.endswith(".py"):
+                    candidate_files.add(rel)
+    except Exception:
+        pass
+
+    for rel in sorted(candidate_files):
+        if rel not in added_lines:
+            fpath = (worktree_path / rel).resolve()
+            if fpath.exists() and fpath.is_file() and fpath.is_relative_to(worktree_path):
+                if rel in {
+                    str(x or "").strip().replace("\\", "/").lstrip("/")
+                    for x in (touched_files or ())
+                }:
+                    lines = fpath.read_text(encoding="utf-8", errors="ignore").splitlines()
+                    added_lines[rel] = [(idx + 1, ln) for idx, ln in enumerate(lines)]
+
+    return added_lines, candidate_files
+
+
+def _ast_literal_value(node: ast.AST) -> Any:
+    if isinstance(node, ast.Constant):
+        return node.value
+    return None
+
+
+def check_spec_driven_strategy_compliance(
+    worktree_path: Path,
+    *,
+    strategy_spec: Mapping[str, Any] | None = None,
+    base_ref: str = "HEAD",
+    touched_files: Sequence[str] | None = None,
+) -> tuple[bool, str | None]:
+    """Verify #8 Forge diff/AST honors `spec_json` & counter-constraints without copying."""
+    if not strategy_spec:
+        return True, None
+
+    archetype = str(strategy_spec.get("archetype") or "").strip().lower()
+    expected_tf = str(strategy_spec.get("timeframe") or "").strip().lower()
+    expected_session = str(strategy_spec.get("session_window") or "").strip()
+    start_str = str(strategy_spec.get("session_start_utc") or "").strip()
+    end_str = str(strategy_spec.get("session_end_utc") or "").strip()
+    if (not start_str or not end_str) and expected_session:
+        start_str, end_str = parse_session_window_bounds(expected_session)
+    exp_start_min = _parse_hhmm(start_str)
+    exp_end_min = _parse_hhmm(end_str)
+    exp_cutoff_str = _extract_flat_cutoff_str(strategy_spec)
+    exp_cutoff_min = _parse_hhmm(exp_cutoff_str) if exp_cutoff_str else None
+    try:
+        exp_rr = float(strategy_spec.get("rr_ratio") or strategy_spec.get("rr_target") or 0.0)
+    except (TypeError, ValueError):
+        exp_rr = 0.0
+
+    added_lines, candidate_files = _collect_added_src_diff(
+        worktree_path,
+        base_ref=base_ref,
+        touched_files=touched_files,
+    )
+    if not added_lines and not candidate_files:
+        return True, None
+
+    for rel, lines in added_lines.items():
+        for line_no, raw_text in lines:
+            stripped = raw_text.strip()
+            if not stripped or stripped.startswith("#"):
+                continue
+
+            if exp_start_min is not None and exp_end_min is not None:
+                for m in _DIFF_SESSION_STR_RE.finditer(raw_text):
+                    s_raw, e_raw = [p.strip() for p in m.group(1).split("-", 1)]
+                    s_min = _parse_hhmm(s_raw)
+                    e_min = _parse_hhmm(e_raw)
+                    if (
+                        s_min is not None
+                        and e_min is not None
+                        and (s_min, e_min) != (exp_start_min, exp_end_min)
+                    ):
+                        return (
+                            False,
+                            f"Spec compliance failed in {rel}:{line_no}: added session window "
+                            f"{m.group(1)!r} does not match spec session {expected_session!r}.",
+                        )
+
+                for m in _HARDCODED_MINUTE_RANGE_RE.finditer(raw_text):
+                    s_min = int(m.group(1)) * 60 + int(m.group(2) or 0)
+                    e_min = int(m.group(3)) * 60 + int(m.group(4) or 0)
+                    if (s_min, e_min) != (exp_start_min, exp_end_min):
+                        return (
+                            False,
+                            f"Spec compliance failed in {rel}:{line_no}: hardcoded session bounds "
+                            f"{s_min // 60:02d}:{s_min % 60:02d}-"
+                            f"{e_min // 60:02d}:{e_min % 60:02d} do not match spec session "
+                            f"{expected_session!r}; parse session_window dynamically.",
+                        )
+
+                allowed_hours = {exp_start_min // 60, exp_end_min // 60}
+                if exp_cutoff_min is not None:
+                    allowed_hours.add(exp_cutoff_min // 60)
+                for m in _HARDCODED_TS_HOUR_RE.finditer(raw_text):
+                    hr = int(m.group(1))
+                    if hr not in allowed_hours:
+                        return (
+                            False,
+                            f"Spec compliance failed in {rel}:{line_no}: hardcoded `.ts.hour` "
+                            f"threshold {hr} is outside spec session {expected_session!r}.",
+                        )
+
+            if exp_cutoff_min is not None:
+                for m in _FLAT_CUTOFF_REASON_RE.finditer(raw_text):
+                    found_min = int(m.group(1)) * 60 + int(m.group(2))
+                    if found_min != exp_cutoff_min:
+                        return (
+                            False,
+                            f"Spec compliance failed in {rel}:{line_no}: hardcoded cutoff "
+                            f"FLAT_CUTOFF_{m.group(1)}{m.group(2)} conflicts with spec flat "
+                            f"cutoff {exp_cutoff_str} UTC.",
+                        )
+                if "flat_cutoff" in raw_text.lower():
+                    for hhmm in re.findall(r"\b(\d{2}:\d{2})\b", raw_text):
+                        found_min = _parse_hhmm(hhmm)
+                        if found_min is not None and found_min != exp_cutoff_min:
+                            return (
+                                False,
+                                f"Spec compliance failed in {rel}:{line_no}: flat_cutoff {hhmm!r} "
+                                f"conflicts with spec flat cutoff {exp_cutoff_str!r}.",
+                            )
+                if exp_cutoff_min != (20 * 60 + 45) and (
+                    re.search(r"\b20\s*\*\s*60\s*\+\s*45\b", raw_text)
+                    or '"20:45' in raw_text
+                    or "'20:45" in raw_text
+                    or re.search(r"\b1245\b", raw_text)
+                ):
+                    return (
+                        False,
+                        f"Spec compliance failed in {rel}:{line_no}: hardcoded 20:45 cutoff "
+                        f"conflicts with spec flat cutoff {exp_cutoff_str} UTC.",
+                    )
+
+    for rel in sorted(candidate_files):
+        fpath = (worktree_path / rel).resolve()
+        if not fpath.exists() or not fpath.is_file() or not fpath.is_relative_to(worktree_path):
+            continue
+        source = fpath.read_text(encoding="utf-8", errors="ignore")
+        try:
+            tree = ast.parse(source, filename=rel)
+        except SyntaxError as exc:
+            return False, f"SyntaxError in {rel}: {exc}"
+
+        added_line_nums = {ln for ln, _ in added_lines.get(rel, ())}
+        for node in ast.walk(tree):
+            if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                is_arch_dict = node.target.id == "STRATEGY_ARCHETYPES"
+                dict_node = node.value
+            elif (
+                isinstance(node, ast.Assign)
+                and len(node.targets) == 1
+                and isinstance(node.targets[0], ast.Name)
+            ):
+                is_arch_dict = node.targets[0].id == "STRATEGY_ARCHETYPES"
+                dict_node = node.value
+            else:
+                is_arch_dict = False
+                dict_node = None
+
+            if is_arch_dict and isinstance(dict_node, ast.Dict) and archetype:
+                for k_node, v_node in zip(dict_node.keys, dict_node.values, strict=False):
+                    if _ast_literal_value(k_node) == archetype and isinstance(v_node, ast.Dict):
+                        entry_map = {
+                            _ast_literal_value(ek): _ast_literal_value(ev)
+                            for ek, ev in zip(v_node.keys, v_node.values, strict=False)
+                        }
+                        sw = entry_map.get("session_window")
+                        if (
+                            isinstance(sw, str)
+                            and exp_start_min is not None
+                            and exp_end_min is not None
+                        ):
+                            s_str, e_str = parse_session_window_bounds(sw)
+                            if (_parse_hhmm(s_str), _parse_hhmm(e_str)) != (
+                                exp_start_min,
+                                exp_end_min,
+                            ):
+                                return (
+                                    False,
+                                    f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
+                                    f"[{archetype!r}]['session_window']={sw!r} != "
+                                    f"{expected_session!r}.",
+                                )
+                        fc = entry_map.get("flat_cutoff")
+                        if isinstance(fc, str) and exp_cutoff_min is not None:
+                            fc_clean = fc.upper().replace("UTC", "").strip()
+                            if _parse_hhmm(fc_clean) != exp_cutoff_min:
+                                return (
+                                    False,
+                                    f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
+                                    f"[{archetype!r}]['flat_cutoff']={fc!r} != "
+                                    f"{exp_cutoff_str!r}.",
+                                )
+                        tf = entry_map.get("timeframe")
+                        if (
+                            isinstance(tf, str)
+                            and expected_tf
+                            and tf.strip().lower() != expected_tf
+                        ):
+                            return (
+                                False,
+                                f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
+                                f"[{archetype!r}]['timeframe']={tf!r} != {expected_tf!r}.",
+                            )
+                        min_rr = entry_map.get("min_rr")
+                        if (
+                            isinstance(min_rr, (int, float))
+                            and exp_rr > 0
+                            and float(min_rr) > exp_rr + 1e-9
+                        ):
+                            return (
+                                False,
+                                f"Spec compliance failed in {rel}: STRATEGY_ARCHETYPES"
+                                f"[{archetype!r}]['min_rr']={min_rr} > spec rr={exp_rr}.",
+                            )
+
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fn_end = getattr(node, "end_lineno", node.lineno)
+                if not any(node.lineno <= ln <= fn_end for ln in added_line_nums):
+                    continue
+                if node.name.startswith(("_simulate_", "simulate_")):
+                    arg_names = {
+                        a.arg
+                        for a in (
+                            *node.args.posonlyargs,
+                            *node.args.args,
+                            *node.args.kwonlyargs,
+                        )
+                    }
+                    if "rr_target" in arg_names and not (
+                        {"session_window", "params"} & arg_names
+                    ):
+                        return (
+                            False,
+                            f"Spec compliance failed in {rel}:{node.lineno}: simulator "
+                            f"`{node.name}` must accept `session_window` or `params`.",
+                        )
+                if expected_tf in {"5m", "15m"}:
+                    for inner in ast.walk(node):
+                        if (
+                            isinstance(inner, ast.Call)
+                            and isinstance(inner.func, ast.Name)
+                            and inner.func.id == "load_xau_bars"
+                        ):
+                            tf_arg: Any = None
+                            if inner.args:
+                                tf_arg = _ast_literal_value(inner.args[0])
+                            for kw in inner.keywords:
+                                if kw.arg == "timeframe":
+                                    tf_arg = _ast_literal_value(kw.value)
+                            if isinstance(tf_arg, str) and tf_arg.strip().lower() != expected_tf:
+                                return (
+                                    False,
+                                    f"Spec compliance failed in {rel}:{inner.lineno}: "
+                                    f"load_xau_bars({tf_arg!r}) contradicts spec timeframe "
+                                    f"{expected_tf!r}.",
+                                )
+
+    return True, None
+
+
+def _resolve_forge_targeted_tests(
+    worktree_path: Path,
+    base_ref: str,
+    explicit_files: Sequence[str] = (),
+) -> list[str]:
+    """Return targeted pytest targets: tests/test_xau_backtester.py + branch-changed tests."""
+    targets: list[str] = []
+    seen: set[str] = set()
+
+    def _add_if_exists(rel: str) -> None:
+        norm = str(rel or "").strip().replace("\\", "/").lstrip("/")
+        if not norm or norm in seen:
+            return
+        candidate = (worktree_path / norm).resolve()
+        if candidate.exists() and candidate.is_file() and candidate.is_relative_to(worktree_path):
+            seen.add(norm)
+            targets.append(norm)
+
+    _add_if_exists("tests/test_xau_backtester.py")
+
+    changed_tests: list[str] = []
+    for item in explicit_files:
+        norm = str(item or "").strip().replace("\\", "/").lstrip("/")
+        if (
+            norm.startswith("tests/")
+            and Path(norm).name.startswith("test_")
+            and norm.endswith(".py")
+        ):
+            changed_tests.append(norm)
+
+    for git_cmd in (
+        ["git", "diff", "--name-only", f"{base_ref}..HEAD", "--", "tests"],
+        ["git", "diff", "--name-only", "HEAD", "--", "tests"],
+        ["git", "ls-files", "--others", "--exclude-standard", "--", "tests"],
+    ):
+        try:
+            proc = subprocess.run(
+                git_cmd,
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    norm = line.strip().replace("\\", "/").lstrip("/")
+                    if (
+                        norm.startswith("tests/")
+                        and Path(norm).name.startswith("test_")
+                        and norm.endswith(".py")
+                    ):
+                        changed_tests.append(norm)
+        except Exception:
+            pass
+
+    for rel in sorted(set(changed_tests)):
+        _add_if_exists(rel)
+
+    return targets
+
+
 def run_forge_worktree_checks(
     *,
     target_repo: str | None = None,
@@ -2803,8 +3241,9 @@ def run_forge_worktree_checks(
     repo_target: str | None = None,
     verify_cmd: str | None = None,
     reset_worktree: bool = True,
+    strategy_spec: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute #8 Forge sandbox guardrails, ruff, pytest/verify_cmd, and commit inside worktree."""
+    """Execute #8 Forge sandbox guardrails, ruff, targeted pytest, and commit inside worktree."""
     del attempt
     root = (repo_root or _repo_root()).resolve()
     resolved_repo, worktree_path = resolve_forge_worktree(
@@ -2845,6 +3284,22 @@ def run_forge_worktree_checks(
         return {
             "passed": False,
             "output": rng_err or "Synthetic RNG blocked in src/.",
+            "worktree_path": str(worktree_path),
+            "target_repo": resolved_repo,
+            "branch": branch,
+            "diff": "",
+        }
+
+    spec_ok, spec_err = check_spec_driven_strategy_compliance(
+        worktree_path,
+        strategy_spec=strategy_spec,
+        base_ref=base_ref,
+        touched_files=touched_files,
+    )
+    if not spec_ok:
+        return {
+            "passed": False,
+            "output": spec_err or "Spec-driven strategy compliance check failed.",
             "worktree_path": str(worktree_path),
             "target_repo": resolved_repo,
             "branch": branch,
@@ -2893,7 +3348,13 @@ def run_forge_worktree_checks(
     if verify_cmd and str(verify_cmd).strip():
         test_cmd = shlex.split(str(verify_cmd).strip())
     else:
-        test_cmd = [*_resolve_venv_tool(worktree_path, root, "pytest"), "-q"]
+        pytest_bin = _resolve_venv_tool(worktree_path, root, "pytest")
+        targeted_tests = _resolve_forge_targeted_tests(
+            worktree_path,
+            base_ref=base_ref,
+            explicit_files=touched_files,
+        )
+        test_cmd = [*pytest_bin, "-q", *targeted_tests] if targeted_tests else [*pytest_bin, "-q"]
     pytest_proc = subprocess.run(
         test_cmd,
         cwd=str(worktree_path),
@@ -3360,6 +3821,7 @@ def _invoke_worktree_runner(
     verify_cmd: str | None,
     repo_root: Path | None = None,
     reset_worktree: bool | None = None,
+    strategy_spec: Mapping[str, Any] | None = None,
 ) -> Any:
     """Invoke `worktree_runner` while staying compatible with minimal mock runner signatures."""
     kwargs: dict[str, Any] = {
@@ -3382,6 +3844,8 @@ def _invoke_worktree_runner(
             kwargs["repo_root"] = repo_root
         if reset_worktree is not None and (accepts_varkw or "reset_worktree" in params):
             kwargs["reset_worktree"] = reset_worktree
+        if strategy_spec is not None and (accepts_varkw or "strategy_spec" in params):
+            kwargs["strategy_spec"] = strategy_spec
     except (TypeError, ValueError):
         pass
     return worktree_runner(**kwargs)
@@ -3431,6 +3895,7 @@ async def _execute_forge_sandbox_pipeline(
     verify_cmd: str | None = None,
     db_pool: Any | None = None,
     repo_root: Path | None = None,
+    strategy_spec: Mapping[str, Any] | None = None,
 ) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
     """Run #8 Forge sandbox codegen + pytest/ruff loop in isolated git worktree (max 2 retries)."""
     default_branch = f"{FORGE_BRANCH_PREFIX}forge-{task_id[:8] or 'sandbox'}"
@@ -3596,6 +4061,7 @@ async def _execute_forge_sandbox_pipeline(
             verify_cmd=verify_cmd,
             repo_root=repo_root,
             reset_worktree=False if worktree_prepared else None,
+            strategy_spec=strategy_spec,
         )
         if inspect.isawaitable(outcome):
             outcome = await outcome
@@ -3677,12 +4143,25 @@ async def _execute_track_b_forge_workflow(
     repo_target: str | None = None,
     branch_name: str | None = None,
     verify_cmd: str | None = None,
+    task_metadata: Mapping[str, Any] | None = None,
 ) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
     """Dispatch Track B (#8 Forge in ../au-playground on exp/strat-*) and stage 3/4 merge."""
-    archetype = str(strategy_spec.get("archetype") or "custom").strip().lower()
-    timeframe = str(strategy_spec.get("timeframe") or "15m").strip().lower()
-    spec_hash = str(strategy_spec.get("spec_hash") or "")
-    resolved_proposal_id = str(proposal_id or strategy_spec.get("proposal_id") or "")
+    raw_meta = task_metadata if isinstance(task_metadata, Mapping) else {}
+    raw_spec_json = raw_meta.get("spec_json")
+    merged_spec: dict[str, Any] = (
+        dict(raw_spec_json) if isinstance(raw_spec_json, Mapping) else {}
+    )
+    merged_spec.update(dict(strategy_spec))
+    if raw_meta.get("counter_proposal") and "counter_proposal" not in merged_spec:
+        merged_spec["counter_proposal"] = str(raw_meta["counter_proposal"])
+    cutoff_str = _extract_flat_cutoff_str(merged_spec, effective_spec)
+    if cutoff_str and not merged_spec.get("flat_cutoff_utc"):
+        merged_spec["flat_cutoff_utc"] = cutoff_str
+
+    archetype = str(merged_spec.get("archetype") or "custom").strip().lower()
+    timeframe = str(merged_spec.get("timeframe") or "15m").strip().lower()
+    spec_hash = str(merged_spec.get("spec_hash") or "")
+    resolved_proposal_id = str(proposal_id or merged_spec.get("proposal_id") or "")
     slug = re.sub(r"[^a-z0-9_-]+", "-", archetype).strip("-") or "custom"
     resolved_branch = (branch_name or f"{FORGE_BRANCH_PREFIX}strat-{slug}").strip()
     resolved_repo, _ = resolve_forge_worktree(
@@ -3691,11 +4170,16 @@ async def _execute_track_b_forge_workflow(
     )
     active_runner = worktree_runner if worktree_runner is not None else run_forge_worktree_checks
 
+    spec_json_block = json.dumps(merged_spec, indent=2, sort_keys=True, default=str)
     forge_prompt = (
         f"Implement deterministic XAU/USD OHLC simulator for unimplemented archetype "
-        f"`{archetype}` ({timeframe}, {strategy_spec.get('session_window')}, "
+        f"`{archetype}` ({timeframe}, {merged_spec.get('session_window')}, "
         f"spec_hash={spec_hash}) inside {resolved_repo} on branch `{resolved_branch}`.\n"
         f"MUST load real 24-month Dukascopy bars via `load_xau_bars` (no synthetic RNG).\n"
+        f"MUST derive entry window, flat cutoff, timeframe, and R:R strictly from "
+        f"spec_json and Nova counter-constraints (never copy hardcoded session hours or "
+        f"cutoffs from other strategies).\n"
+        f"Authoritative Spec JSON:\n{spec_json_block}\n\n"
         f"Spec:\n{effective_spec}"
     )
     (
@@ -3716,6 +4200,7 @@ async def _execute_track_b_forge_workflow(
         repo_target=resolved_repo,
         verify_cmd=verify_cmd,
         db_pool=db_pool,
+        strategy_spec=merged_spec,
     )
 
     passed = bool(artifact.get("passed"))
@@ -3975,6 +4460,7 @@ async def execute_claimed_task(
                 repo_target=repo_target,
                 branch_name=branch_name,
                 verify_cmd=verify_cmd,
+                task_metadata=meta,
             )
             persona_used = f"{seat4_resp.persona_name} -> {persona_used}"
             model_used = f"{seat4_resp.model_id} -> {model_used}"

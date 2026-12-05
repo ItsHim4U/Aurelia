@@ -2446,3 +2446,264 @@ def test_forge_sandbox_tool_loop_and_structured_edits_end_to_end(tmp_path: Path)
     assert res_edits["passed"] is True, res_edits["output"]
     assert res_edits["commits_ahead"] >= 1
     assert "+    return 2" in res_edits["diff"]
+
+
+def test_forge_worktree_checks_runs_targeted_xau_and_branch_tests_only(tmp_path: Path) -> None:
+    import subprocess
+
+    from core.pod_dispatcher import run_forge_worktree_checks
+
+    repo_root = tmp_path / "Aurelia"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["src", "."]\n',
+        encoding="utf-8",
+    )
+    (repo_root / "src").mkdir()
+    (repo_root / "tests").mkdir()
+    (repo_root / "src" / "xau_mod.py").write_text(
+        '"""Base XAU."""\n\n\ndef edge() -> int:\n    return 1\n',
+        encoding="utf-8",
+    )
+    (repo_root / "tests" / "test_xau_backtester.py").write_text(
+        "from src.xau_mod import edge\n\n\ndef test_base() -> None:\n    assert edge() >= 1\n",
+        encoding="utf-8",
+    )
+    # Unrelated failing integration/DB test must NOT block Forge's targeted build gate
+    (repo_root / "tests" / "test_unrelated_db_fail.py").write_text(
+        'def test_unrelated_db() -> None:\n    raise AssertionError("unrelated DB failure")\n',
+        encoding="utf-8",
+    )
+
+    def _git(cwd: Path, *args: str) -> None:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr or proc.stdout}"
+
+    _git(repo_root, "init", "-b", "main")
+    _git(repo_root, "config", "user.email", "test@example.com")
+    _git(repo_root, "config", "user.name", "Test")
+    _git(repo_root, "add", "-A")
+    _git(repo_root, "commit", "-m", "initial commit")
+
+    # Without verify_cmd, Forge runs ruff check . + tests/test_xau_backtester.py + new branch test
+    res = run_forge_worktree_checks(
+        department="xau",
+        repo_target="au-playground",
+        branch="exp/strat-targeted",
+        artifact={
+            "files": {
+                "src/xau_mod.py": '"""Base XAU."""\n\n\ndef edge() -> int:\n    return 2\n',
+                "tests/test_new_strat.py": (
+                    "from src.xau_mod import edge\n\n\n"
+                    "def test_new_edge() -> None:\n    assert edge() == 2\n"
+                ),
+            }
+        },
+        attempt=0,
+        repo_root=repo_root,
+    )
+    assert res["passed"] is True, res["output"]
+    assert "2 passed" in res["output"]
+    assert res["commits_ahead"] >= 1
+
+
+def test_forge_spec_driven_compliance_rejects_copied_hours_and_cutoff(tmp_path: Path) -> None:
+    import subprocess
+
+    from core.pod_dispatcher import check_spec_driven_strategy_compliance, run_forge_worktree_checks
+
+    repo_root = tmp_path / "Aurelia"
+    repo_root.mkdir()
+    (repo_root / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\npythonpath = ["src", "."]\n',
+        encoding="utf-8",
+    )
+    (repo_root / "src").mkdir()
+    (repo_root / "tests").mkdir()
+    (repo_root / "src" / "xau_backtester.py").write_text(
+        (
+            '"""Backtester."""\n\n'
+            "STRATEGY_ARCHETYPES = {\n"
+            '    "asian_breakout": {"session_window": "00:00-06:00 UTC", "min_rr": 2.0},\n'
+            "}\n\n\n"
+            'def load_xau_bars(timeframe: str = "15m") -> list[object]:\n'
+            "    del timeframe\n"
+            "    return []\n\n\n"
+            "def _parse_session_window_minutes(session_window: str) -> tuple[int, int]:\n"
+            '    start_s, end_s = session_window.replace("UTC", "").strip().split("-")\n'
+            "    sh, sm = (int(x) for x in start_s.split(':'))\n"
+            "    eh, em = (int(x) for x in end_s.split(':'))\n"
+            "    return sh * 60 + sm, eh * 60 + em\n"
+        ),
+        encoding="utf-8",
+    )
+    (repo_root / "tests" / "test_xau_backtester.py").write_text(
+        "def test_ok() -> None:\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    def _git(cwd: Path, *args: str) -> None:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr or proc.stdout}"
+
+    _git(repo_root, "init", "-b", "main")
+    _git(repo_root, "config", "user.email", "test@example.com")
+    _git(repo_root, "config", "user.name", "Test")
+    _git(repo_root, "add", "-A")
+    _git(repo_root, "commit", "-m", "initial commit")
+
+    spec = {
+        "archetype": "asia_keltner_rsi2_reversion",
+        "timeframe": "5m",
+        "session_window": "01:00-05:30 UTC",
+        "session_start_utc": "01:00",
+        "session_end_utc": "05:30",
+        "flat_cutoff_utc": "19:30",
+        "rr_ratio": 2.0,
+    }
+
+    # 1. Reject copied 08:00-17:00 hardcoded bounds from three_candle_breakout
+    bad_session = run_forge_worktree_checks(
+        department="xau",
+        repo_target="au-playground",
+        branch="exp/strat-bad-session",
+        strategy_spec=spec,
+        artifact={
+            "edits": [
+                {
+                    "path": "src/xau_backtester.py",
+                    "old_text": "    return sh * 60 + sm, eh * 60 + em\n",
+                    "new_text": (
+                        "    return sh * 60 + sm, eh * 60 + em\n\n\n"
+                        "def _sim_asia_keltner(minute_of_day: int) -> bool:\n"
+                        "    return 8 * 60 <= minute_of_day < 17 * 60\n"
+                    ),
+                }
+            ]
+        },
+        attempt=0,
+        repo_root=repo_root,
+    )
+    assert bad_session["passed"] is False
+    assert "hardcoded session bounds" in bad_session["output"]
+
+    # 2. Reject hardcoded 20:45 flat cutoff when Nova counter-constraint specifies 19:30 UTC
+    bad_cutoff = run_forge_worktree_checks(
+        department="xau",
+        repo_target="au-playground",
+        branch="exp/strat-bad-cutoff",
+        strategy_spec=spec,
+        artifact={
+            "edits": [
+                {
+                    "path": "src/xau_backtester.py",
+                    "old_text": "    return sh * 60 + sm, eh * 60 + em\n",
+                    "new_text": (
+                        "    return sh * 60 + sm, eh * 60 + em\n\n\n"
+                        "def _sim_asia_keltner(minute_of_day: int) -> str:\n"
+                        "    if minute_of_day >= (20 * 60 + 45):\n"
+                        '        return "FLAT_CUTOFF_2045"\n'
+                        '    return "HOLD"\n'
+                    ),
+                }
+            ]
+        },
+        attempt=0,
+        repo_root=repo_root,
+    )
+    assert bad_cutoff["passed"] is False
+    assert "cutoff" in bad_cutoff["output"].lower()
+
+    # 3. Reject load_xau_bars("15m") when spec requires timeframe="5m"
+    bad_tf = run_forge_worktree_checks(
+        department="xau",
+        repo_target="au-playground",
+        branch="exp/strat-bad-tf",
+        strategy_spec=spec,
+        artifact={
+            "edits": [
+                {
+                    "path": "src/xau_backtester.py",
+                    "old_text": "    return sh * 60 + sm, eh * 60 + em\n",
+                    "new_text": (
+                        "    return sh * 60 + sm, eh * 60 + em\n\n\n"
+                        "def _sim_asia_keltner() -> list[object]:\n"
+                        '    return load_xau_bars("15m")\n'
+                    ),
+                }
+            ]
+        },
+        attempt=0,
+        repo_root=repo_root,
+    )
+    assert bad_tf["passed"] is False
+    assert "timeframe" in bad_tf["output"].lower()
+
+    # 4. Pass cleanly when session_window, flat_cutoff (19:30), timeframe (5m), and R:R match spec
+    good = run_forge_worktree_checks(
+        department="xau",
+        repo_target="au-playground",
+        branch="exp/strat-asia_keltner_rsi2_reversion",
+        strategy_spec=spec,
+        artifact={
+            "edits": [
+                {
+                    "path": "src/xau_backtester.py",
+                    "old_text": (
+                        '    "asian_breakout": '
+                        '{"session_window": "00:00-06:00 UTC", "min_rr": 2.0},\n'
+                    ),
+                    "new_text": (
+                        '    "asian_breakout": '
+                        '{"session_window": "00:00-06:00 UTC", "min_rr": 2.0},\n'
+                        '    "asia_keltner_rsi2_reversion": {\n'
+                        '        "session_window": "01:00-05:30 UTC",\n'
+                        '        "flat_cutoff": "19:30 UTC",\n'
+                        '        "timeframe": "5m",\n'
+                        '        "min_rr": 2.0,\n'
+                        "    },\n"
+                    ),
+                },
+                {
+                    "path": "src/xau_backtester.py",
+                    "old_text": "    return sh * 60 + sm, eh * 60 + em\n",
+                    "new_text": (
+                        "    return sh * 60 + sm, eh * 60 + em\n\n\n"
+                        "def _simulate_asia_keltner(\n"
+                        "    minute_of_day: int,\n"
+                        '    session_window: str = "01:00-05:30 UTC",\n'
+                        "    rr_target: float = 2.0,\n"
+                        ") -> str:\n"
+                        "    del rr_target\n"
+                        "    _ = load_xau_bars(\"5m\")\n"
+                        "    s_min, e_min = _parse_session_window_minutes(session_window)\n"
+                        "    if minute_of_day >= (19 * 60 + 30):\n"
+                        '        return "FLAT_CUTOFF_1930"\n'
+                        '    return "ENTER" if s_min <= minute_of_day < e_min else "WAIT"\n'
+                    ),
+                },
+            ]
+        },
+        attempt=0,
+        repo_root=repo_root,
+    )
+    assert good["passed"] is True, good["output"]
+    assert good["commits_ahead"] >= 1
+    ok, err = check_spec_driven_strategy_compliance(
+        repo_root.parent / "au-playground",
+        strategy_spec=spec,
+        base_ref="main",
+    )
+    assert ok is True, err

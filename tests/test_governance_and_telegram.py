@@ -51,6 +51,7 @@ def _offline_settings(**overrides: Any) -> Settings:
         "openai_api_key": "offline-openai",
         "anthropic_api_key": "offline-anthropic",
         "google_api_key": "offline-google",
+        "database_url": "postgresql://offline:offline@127.0.0.1:1/aurelia_test",
         "daily_soft_cap_usd": 2.50,
         "daily_hard_cap_usd": 4.00,
         "founder_error_ceiling_pct": 5.0,
@@ -1074,3 +1075,60 @@ def test_telegram_bridge_retries_without_parse_mode_on_http_400_and_caps_text() 
     assert len(recorded_calls[0]["text"]) == 4096
     assert len(recorded_calls[1]["text"]) == 4096
     assert "parse_mode" not in recorded_calls[1]
+
+
+def test_governance_and_telegram_tests_isolated_from_live_database_url(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aurelia.config import get_settings
+
+    live_pg_guard = "PostgresLedgerRepository.from_dsn must not be called in offline tests"
+    monkeypatch.setattr(
+        PostgresLedgerRepository,
+        "from_dsn",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError(live_pg_guard)),
+    )
+
+    assert "127.0.0.1:1/aurelia_test" in get_settings().database_url
+    settings = _offline_settings(telegram_founder_chat_id="555000111")
+    assert settings.database_url == "postgresql://offline:offline@127.0.0.1:1/aurelia_test"
+
+    ledger = InMemoryLedgerRepository(settings=settings)
+    overrides = _happy_graph_overrides()
+    router = SeatModelRouter(ledger=ledger, settings=settings, seat_overrides=overrides)
+    checkpointer = InMemorySaver()
+    graph = compile_founding_core(checkpointer=checkpointer, router=router, settings=settings)
+    recorded_http: list[tuple[str, dict[str, Any]]] = []
+    bridge = TelegramBridge(
+        settings=settings,
+        ledger=ledger,
+        router=router,
+        graph=graph,
+        http_client=_make_mock_telegram_client(recorded_http),
+    )
+
+    run_id = str(uuid4())
+    res = graph.invoke(
+        {
+            "run_id": run_id,
+            "task_title": "Synthetic Briefing Isolation Check",
+            "task_brief": "Ensure synthetic briefings stay in-memory only.",
+            "origin_seat": "3",
+        },
+        config={"configurable": {"thread_id": run_id}},
+    )
+    briefing = res["__interrupt__"][0].value["briefing"]
+    ledger.upsert_board_packet(
+        BoardPacketRecord(
+            run_id=run_id,
+            origin_seat="3",
+            title="Synthetic Briefing Isolation Check",
+            payload={"luna_briefing": briefing},
+            qa_status="PASSED",
+            ceo_status="APPROVED",
+            founder_verdict="PENDING",
+        )
+    )
+    bridge.send_luna_briefing(run_id, "Synthetic Briefing Isolation Check", briefing)
+    assert len(ledger.list_pending_board_packets()) == 1
+    assert any(method == "sendMessage" for method, _ in recorded_http)
