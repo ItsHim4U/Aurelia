@@ -40,20 +40,28 @@ _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
     "gpt-5.6-luna": (0.10, 0.50),
     "gpt-6-luna": (0.10, 0.50),
     "qwen4-max": (1.50, 4.50),
+    "Qwen/Qwen4-Max": (1.50, 4.50),
+    "qwen/qwen4-max": (1.50, 4.50),
     "qwen-3.8-max-prime": (0.60, 1.80),
     "Qwen/Qwen3.8-Max-Prime": (0.60, 1.80),
     "gpt-5.6-sol": (2.00, 10.00),
     "claude-sonnet-5.5": (2.00, 10.00),
+    "claude-sonnet-5-5": (2.00, 10.00),
     "claude-haiku-5.5": (0.10, 0.50),
     "kimi-k2.7-code": (0.95, 4.00),
     "moonshotai/Kimi-K2.7-Code": (0.95, 4.00),
     "moonshotai/kimi-k2.7-code": (0.95, 4.00),
+    "moonshotai/Kimi-K3.1-Pro": (0.95, 4.00),
+    "moonshotai/kimi-k3.1-pro": (0.95, 4.00),
     "deepseek-v4-pro": (0.66, 1.98),
     "deepseek/deepseek-v4-pro": (0.66, 1.98),
     "deepseek-v4-flash": (0.15, 0.50),
     "deepseek/deepseek-v4-flash": (0.15, 0.50),
     "deepseek-v4.1-flash": (0.15, 0.60),
+    "deepseek/deepseek-v4.1-flash": (0.15, 0.60),
     "gemini-3.8-flash": (0.375, 1.875),
+    "google/gemini-3.8-flash": (1.50, 7.50),
+    "google/gemini-3.7-flash": (0.375, 1.875),
     "z-ai/glm-5.3-flash": (0.15, 0.50),
     "glm-5.3-flash": (0.15, 0.50),
     "glm-5.3": (1.40, 4.40),
@@ -61,18 +69,25 @@ _MODEL_RATES_PER_1M: dict[str, tuple[float, float]] = {
     "zai-org/glm-5.3": (1.40, 4.40),
     "GLM-5.4": (1.40, 4.40),
     "glm-5.4": (1.40, 4.40),
+    "zai-org/GLM-5.4": (1.40, 4.40),
+    "zai-org/glm-5.4": (1.40, 4.40),
     "Kimi K3.1 Pro": (0.95, 4.00),
     "kimi k3.1 pro": (0.95, 4.00),
     "Grok 4.7": (1.40, 4.40),
     "grok 4.7": (1.40, 4.40),
+    "xai/grok-4.7": (1.40, 4.40),
     "Glyph Cluster": (0.10, 0.50),
     "glyph cluster": (0.10, 0.50),
+    "stealth/glyph-cluster:free": (0.0, 0.0),
     "Flint 1.1": (0.10, 0.50),
     "flint 1.1": (0.10, 0.50),
+    "recursive/flint-v1.1:free": (0.0, 0.0),
     "SubQ Savant 1.4": (1.50, 7.50),
     "subq savant 1.4": (1.50, 7.50),
+    "subquadratic/subq-savant-1.4": (1.50, 7.50),
     "MiMo V2.6 Pro": (0.15, 0.60),
     "mimo v2.6 pro": (0.15, 0.60),
+    "xiaomi/mimo-v2.6-pro": (0.15, 0.60),
 }
 
 
@@ -572,11 +587,12 @@ class SeatRouter:
         if _is_reasoning_model(model_id):
             effective_max_tokens = max(DEFAULT_MAX_TOKENS, effective_max_tokens)
 
+        temperature = 1.0 if "kimi-k" in model_id.lower() else 0.2
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": messages,
             "max_tokens": effective_max_tokens,
-            "temperature": 0.2,
+            "temperature": temperature,
         }
         if reasoning_effort is not None:
             payload["reasoning_effort"] = reasoning_effort

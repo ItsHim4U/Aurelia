@@ -72,24 +72,31 @@ def test_all_10_seats_and_2_pools_resolve_to_exact_models() -> None:
     assert LOCKED_ROSTER["pool_fast"].model_name == "deepseek-v4.1-flash"
     assert LOCKED_ROSTER["pool_deep"].model_name == "gemini-3.8-flash"
 
-    assert GOAT_M1_ROSTER["6"].model_name == "GLM-5.4"
-    assert GOAT_M1_ROSTER["6"].fallback_model_name == "Grok 4.7"
-    assert GOAT_M1_ROSTER["7"].model_name == "Glyph Cluster"
-    assert GOAT_M1_ROSTER["7"].fallback_model_name == "Flint 1.1"
-    assert GOAT_M1_ROSTER["8"].model_name == "Kimi K3.1 Pro"
-    assert GOAT_M1_ROSTER["8"].fallback_model_name == "GLM-5.4"
-    assert GOAT_M1_ROSTER["pool_fast"].model_name == "MiMo V2.6 Pro"
-    assert GOAT_M1_ROSTER["pool_deep"].model_name == "SubQ Savant 1.4"
+    assert GOAT_M1_ROSTER["1"].model_name == "Qwen/Qwen4-Max"
+    assert GOAT_M1_ROSTER["1"].fallback_model_name == "claude-sonnet-5-5"
+    assert GOAT_M1_ROSTER["2"].model_name == "deepseek/deepseek-v4-pro"
+    assert GOAT_M1_ROSTER["2"].fallback_model_name == "zai-org/GLM-5.4"
+    assert GOAT_M1_ROSTER["4"].model_name == "zai-org/GLM-5.4"
+    assert GOAT_M1_ROSTER["4"].fallback_model_name == "xai/grok-4.7"
+    assert GOAT_M1_ROSTER["5"].model_name == "google/gemini-3.8-flash"
+    assert GOAT_M1_ROSTER["5"].fallback_model_name == "google/gemini-3.7-flash"
+    assert GOAT_M1_ROSTER["6"].model_name == "zai-org/GLM-5.4"
+    assert GOAT_M1_ROSTER["6"].fallback_model_name == "xai/grok-4.7"
+    assert GOAT_M1_ROSTER["7"].model_name == "stealth/glyph-cluster:free"
+    assert GOAT_M1_ROSTER["7"].fallback_model_name == "recursive/flint-v1.1:free"
+    assert GOAT_M1_ROSTER["8"].model_name == "moonshotai/Kimi-K3.1-Pro"
+    assert GOAT_M1_ROSTER["8"].fallback_model_name == "zai-org/GLM-5.4"
+    assert GOAT_M1_ROSTER["8"].temperature == 1.0
+    assert GOAT_M1_ROSTER["pool_fast"].model_name == "xiaomi/mimo-v2.6-pro"
+    assert GOAT_M1_ROSTER["pool_fast"].fallback_model_name == "deepseek/deepseek-v4.1-flash"
+    assert GOAT_M1_ROSTER["pool_deep"].model_name == "subquadratic/subq-savant-1.4"
+    assert GOAT_M1_ROSTER["pool_deep"].fallback_model_name == "google/gemini-3.8-flash"
 
     for roster in (LOCKED_ROSTER, GOAT_M1_ROSTER):
         assert roster["+1"].model_name == "gpt-6-luna"
-        assert roster["1"].model_name == "qwen4-max"
         assert roster["2"].model_name == "deepseek/deepseek-v4-pro"
-        assert roster["2"].fallback_model_name == "zai-org/GLM-5.3"
         assert roster["2"].role_name == "XAU Strategy Architect"
         assert roster["3"].model_name == "gpt-5.6-sol"
-        assert roster["4"].model_name == "deepseek-v4-pro"
-        assert roster["5"].model_name == "gemini-3.8-flash"
 
 
 def test_quorum_math_and_demon_veto_override() -> None:

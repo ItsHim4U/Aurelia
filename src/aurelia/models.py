@@ -111,6 +111,7 @@ def _build_chat_openai(
     max_retries: int = DEFAULT_MODEL_MAX_RETRIES,
     reasoning_effort: str | None = None,
     max_tokens: int | None = None,
+    temperature: float | None = None,
 ) -> ChatOpenAI:
     """Instantiate `ChatOpenAI` with an explicit default request timeout and zero SDK retries."""
     kwargs: dict[str, Any] = {
@@ -128,6 +129,8 @@ def _build_chat_openai(
         kwargs["reasoning_effort"] = reasoning_effort
     if max_tokens is not None:
         kwargs["max_tokens"] = max_tokens
+    if temperature is not None:
+        kwargs["temperature"] = temperature
     return ChatOpenAI(**kwargs)
 
 
@@ -136,6 +139,8 @@ def _build_goat_model(
     protocol: ProtocolName | None,
     settings: Settings,
     seat_id: str,
+    *,
+    temperature: float | None = None,
 ) -> ChatOpenAI | ChatAnthropic:
     """Instantiate a dual-protocol GOAT client targeting Command Code Provider API."""
     goat_key = (
@@ -161,6 +166,11 @@ def _build_goat_model(
     if protocol == "openai":
         is_luna = seat_id == "+1" or "luna" in model_name.lower()
         luna_max_tokens = int(getattr(settings, "luna_max_tokens", DEFAULT_LUNA_MAX_TOKENS))
+        effective_temp = (
+            1.0
+            if (temperature is None and "kimi-k" in model_name.lower())
+            else temperature
+        )
         return _build_chat_openai(
             model_name,
             api_key=api_key,
@@ -168,6 +178,7 @@ def _build_goat_model(
             default_headers=headers,
             reasoning_effort="medium" if is_luna else None,
             max_tokens=luna_max_tokens if is_luna else None,
+            temperature=effective_temp,
         )
 
     raise ValueError(f"Unsupported GOAT protocol {protocol!r} for seat {seat_id!r}")
@@ -179,16 +190,28 @@ def build_seat_model(
 ) -> ChatOpenAI | ChatAnthropic | ChatGoogleGenerativeAI:
     """Instantiate the locked LangChain chat model client for a roster seat."""
     if spec.provider == "goat":
-        return _build_goat_model(spec.model_name, spec.protocol, settings, spec.seat_id)
+        return _build_goat_model(
+            spec.model_name,
+            spec.protocol,
+            settings,
+            spec.seat_id,
+            temperature=spec.temperature,
+        )
 
     if spec.provider == "openai":
         is_luna = spec.seat_id == "+1" or "luna" in spec.model_name.lower()
         luna_max_tokens = int(getattr(settings, "luna_max_tokens", DEFAULT_LUNA_MAX_TOKENS))
+        effective_temp = (
+            1.0
+            if (spec.temperature is None and "kimi-k" in spec.model_name.lower())
+            else spec.temperature
+        )
         return _build_chat_openai(
             spec.model_name,
             api_key=settings.openai_api_key or None,
             reasoning_effort="medium" if is_luna else None,
             max_tokens=luna_max_tokens if is_luna else None,
+            temperature=effective_temp,
         )
 
     if spec.provider == "anthropic":

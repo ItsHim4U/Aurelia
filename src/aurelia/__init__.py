@@ -123,6 +123,8 @@ __all__ = [
     "get_settings",
     "has_distinct_qa_ceo_families",
     "invoke_with_seat_fallback",
+    "resolve_seat_entry",
+    "resolve_seat_model",
     "run_daily_scrum",
     "run_eod_rollup",
     "run_midnight_reset",

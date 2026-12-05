@@ -129,6 +129,7 @@ ENGINE5_SEAT_ID = "5"
 ALPHA_SEAT_ID = "2"
 FORGE_SEAT_ID = "8"
 FORGE_MAX_RETRIES = 2
+FORGE_MAX_TOOL_ITERATIONS = 16
 DEFAULT_XAU_REPO = "au-playground"
 WORKTREES_DIR_NAME = "worktrees"
 FORGE_TARGET_REPO = DEFAULT_XAU_REPO
@@ -243,18 +244,145 @@ Respond ONLY with a single valid JSON object containing your structured delivera
 FORGE_SYSTEM_PROMPT = """You are Seat #8 (Forge, Dedicated Sandbox Builder) for Aurelia.
 Operate strictly inside an isolated git worktree (`../au-playground` for XAU,
 `../worktrees/<repo_target>` for engineering) on an `exp/*` branch.
+You have working repository and shell tools scoped to that worktree:
+`list_files`, `read_file`, `write_file`, `edit_file`, and `run_command`.
+Use `list_files` and `read_file` first to inspect existing code and test conventions,
+then apply your changes with `write_file` / `edit_file` (or return `"files"` / `"edits"` in
+JSON) and verify with `run_command` (`ruff check .`, `pytest -q`) before finishing.
 For any XAU/USD backtest or strategy code, you MUST load real 24-month Dukascopy
 Parquet bars via `load_xau_bars` (`data/xauusd_5m.parquet` / `data/xauusd_15m.parquet`).
 NEVER generate synthetic bars or call synthetic RNG (`np.random`, `random.seed`,
 `Random(`) in `src/`.
-Generate clean Python code and tests, and iterate on pytest and ruff feedback (max 2 retries).
 Never touch main directly and never route /dev build logs or PR diffs to Seat #4 (Aegis).
 Respond ONLY with a single valid JSON object:
 {
   "summary": "Concise summary of the sandbox patch and verification",
   "files_changed": ["relative/path.py"],
+  "files": {},
   "patch_notes": "Short implementation note"
 }"""
+
+FORGE_SANDBOX_TOOLS: list[dict[str, Any]] = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list_files",
+            "description": (
+                "List files inside the isolated sandbox worktree (ignores .git, .venv, caches)."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "subdir": {
+                        "type": "string",
+                        "description": "Optional relative subdirectory (e.g. 'src' or 'tests').",
+                    },
+                    "glob_pattern": {
+                        "type": "string",
+                        "description": "Optional filename glob filter (e.g. '*.py').",
+                    },
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "description": "Read a text file inside the isolated sandbox worktree.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the worktree.",
+                    },
+                    "start_line": {
+                        "type": "integer",
+                        "description": "1-based start line (default 1).",
+                    },
+                    "end_line": {
+                        "type": "integer",
+                        "description": "1-based inclusive end line (default 400).",
+                    },
+                },
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write_file",
+            "description": "Create or overwrite a file inside the isolated sandbox worktree.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the worktree.",
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full text content to write to the file.",
+                    },
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit_file",
+            "description": (
+                "Replace an exact existing text block inside a worktree file with new text."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Relative file path inside the worktree.",
+                    },
+                    "old_text": {
+                        "type": "string",
+                        "description": "Exact existing text to replace (must match uniquely).",
+                    },
+                    "new_text": {
+                        "type": "string",
+                        "description": "Replacement text.",
+                    },
+                },
+                "required": ["path", "old_text", "new_text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_command",
+            "description": (
+                "Run a verification or inspection command (e.g. pytest, ruff, git status) "
+                "inside the isolated sandbox worktree."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Shell command to execute inside the worktree.",
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "description": "Optional timeout in seconds (5..120, default 120).",
+                    },
+                },
+                "required": ["command"],
+            },
+        },
+    },
+]
 
 
 def resolve_forge_worktree(
@@ -2265,26 +2393,42 @@ def check_no_synthetic_rng(
     return True, None
 
 
-def run_forge_worktree_checks(
-    *,
-    target_repo: str | None = None,
-    branch: str,
-    artifact: Mapping[str, Any],
-    attempt: int,
-    repo_root: Path | None = None,
-    department: str | None = None,
-    repo_target: str | None = None,
-    verify_cmd: str | None = None,
-) -> dict[str, Any]:
-    """Execute #8 Forge sandbox guardrails, ruff, pytest/verify_cmd, and commit inside worktree."""
-    del attempt
-    root = (repo_root or _repo_root()).resolve()
-    resolved_repo, worktree_path = resolve_forge_worktree(
-        department=department,
-        repo_target=repo_target or target_repo,
-        repo_root=root,
-    )
+_FORGE_IGNORED_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", "__pycache__", ".pytest_cache", ".ruff_cache", "node_modules"}
+)
+_FORGE_BLOCKED_CMD_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bgit\s+(?:push|remote|merge)\b", re.IGNORECASE),
+    re.compile(r"\bgit\s+(?:checkout|switch)\s+main\b", re.IGNORECASE),
+    re.compile(r"\brm\s+-rf\s+/($|\s)", re.IGNORECASE),
+    re.compile(r"\b(?:sudo|curl|wget)\b", re.IGNORECASE),
+)
+_SHELL_META_CHARS = ("|", ";", "&&", "||", ">", "<", "$(", "`")
 
+
+def _resolve_worktree_file_path(worktree_path: Path, rel_path: str) -> Path:
+    """Resolve `rel_path` strictly inside `worktree_path`, rejecting escapes and `.git`."""
+    wt_root = worktree_path.resolve()
+    rel_str = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
+    if not rel_str:
+        raise ValueError("Empty path is not allowed.")
+    dest = (wt_root / rel_str).resolve()
+    if not dest.is_relative_to(wt_root):
+        raise ValueError(f"Blocked unsafe path outside worktree: {rel_path}")
+    rel_parts = dest.relative_to(wt_root).parts
+    if not rel_parts or ".git" in rel_parts:
+        raise ValueError(f"Blocked unsafe .git or root path: {rel_path}")
+    return dest
+
+
+def prepare_forge_worktree(
+    *,
+    worktree_path: Path,
+    branch: str,
+    repo_root: Path | None = None,
+    reset_worktree: bool = True,
+) -> tuple[bool, str, str]:
+    """Create or reset the isolated git worktree on `branch` branched from `main`/`HEAD`."""
+    root = (repo_root or _repo_root()).resolve()
     base_ref = "main"
     chk = subprocess.run(
         ["git", "rev-parse", "--verify", "main"],
@@ -2309,19 +2453,23 @@ def run_forge_worktree_checks(
         )
         if wt_add.returncode != 0:
             err_tail = _concise_output(wt_add.stdout, wt_add.stderr)
-            return {
-                "passed": False,
-                "output": f"git worktree add failed: {err_tail}",
-                "worktree_path": str(worktree_path),
-                "target_repo": resolved_repo,
-                "branch": branch,
-                "diff": "",
-            }
-    else:
+            return False, base_ref, f"git worktree add failed: {err_tail}"
+        return True, base_ref, ""
+
+    if reset_worktree:
+        wt_chk = subprocess.run(
+            ["git", "rev-parse", "--verify", base_ref],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        wt_base = base_ref if wt_chk.returncode == 0 else "HEAD"
         for prep_cmd in (
             ["git", "reset", "--hard", "HEAD"],
             ["git", "clean", "-fd"],
-            ["git", "checkout", "-B", branch, base_ref],
+            ["git", "checkout", "-B", branch, wt_base],
         ):
             prep_proc = subprocess.run(
                 prep_cmd,
@@ -2332,38 +2480,365 @@ def run_forge_worktree_checks(
                 check=False,
             )
             if prep_proc.returncode != 0:
-                return {
-                    "passed": False,
-                    "output": (
-                        f"{' '.join(prep_cmd)} failed: "
-                        f"{_concise_output(prep_proc.stdout, prep_proc.stderr)}"
-                    ),
-                    "worktree_path": str(worktree_path),
-                    "target_repo": resolved_repo,
-                    "branch": branch,
-                    "diff": "",
-                }
+                return (
+                    False,
+                    wt_base,
+                    f"{' '.join(prep_cmd)} failed: "
+                    f"{_concise_output(prep_proc.stdout, prep_proc.stderr)}",
+                )
+        return True, wt_base, ""
 
+    wt_chk = subprocess.run(
+        ["git", "rev-parse", "--verify", base_ref],
+        cwd=str(worktree_path),
+        capture_output=True,
+        text=True,
+        timeout=5.0,
+        check=False,
+    )
+    return True, (base_ref if wt_chk.returncode == 0 else "HEAD"), ""
+
+
+def _apply_forge_structured_edits(
+    worktree_path: Path,
+    artifact: Mapping[str, Any],
+) -> tuple[list[str], str | None]:
+    """Deterministically apply structured `files` and `edits` from Forge JSON into worktree."""
     touched_files: list[str] = []
-    files_map = artifact.get("files") if isinstance(artifact, Mapping) else None
-    if isinstance(files_map, Mapping):
-        for rel_path, content in files_map.items():
-            rel_str = str(rel_path or "").strip().lstrip("/")
+    if not isinstance(artifact, Mapping):
+        return touched_files, None
+
+    files_val = artifact.get("files")
+    if isinstance(files_val, Mapping):
+        for rel_path, content in files_val.items():
+            rel_str = str(rel_path or "").strip().replace("\\", "/").lstrip("/")
             if not rel_str:
                 continue
-            dest = (worktree_path / rel_str).resolve()
-            if not dest.is_relative_to(worktree_path):
-                return {
-                    "passed": False,
-                    "output": f"Blocked unsafe path outside worktree: {rel_path}",
-                    "worktree_path": str(worktree_path),
-                    "target_repo": resolved_repo,
-                    "branch": branch,
-                    "diff": "",
-                }
+            try:
+                dest = _resolve_worktree_file_path(worktree_path, rel_str)
+            except ValueError as exc:
+                return touched_files, str(exc)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(str(content), encoding="utf-8")
             touched_files.append(rel_str)
+    elif isinstance(files_val, Sequence) and not isinstance(files_val, (str, bytes)):
+        for entry in files_val:
+            if not isinstance(entry, Mapping):
+                continue
+            rel_str = str(entry.get("path") or "").strip().replace("\\", "/").lstrip("/")
+            if not rel_str or "content" not in entry:
+                continue
+            try:
+                dest = _resolve_worktree_file_path(worktree_path, rel_str)
+            except ValueError as exc:
+                return touched_files, str(exc)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(str(entry["content"]), encoding="utf-8")
+            touched_files.append(rel_str)
+
+    edits_val = artifact.get("edits")
+    if isinstance(edits_val, Sequence) and not isinstance(edits_val, (str, bytes)):
+        for idx, edit in enumerate(edits_val):
+            if not isinstance(edit, Mapping):
+                continue
+            rel_str = (
+                str(edit.get("path") or edit.get("file") or "")
+                .strip()
+                .replace("\\", "/")
+                .lstrip("/")
+            )
+            if not rel_str:
+                continue
+            try:
+                dest = _resolve_worktree_file_path(worktree_path, rel_str)
+            except ValueError as exc:
+                return touched_files, str(exc)
+            if "content" in edit and edit.get("old_text") is None:
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_text(str(edit["content"]), encoding="utf-8")
+                touched_files.append(rel_str)
+                continue
+            old_text = edit.get("old_text")
+            if old_text is None:
+                old_text = edit.get("old")
+            if old_text is None:
+                old_text = edit.get("search")
+            if old_text is None:
+                old_text = edit.get("target")
+            new_text = edit.get("new_text")
+            if new_text is None:
+                new_text = edit.get("new")
+            if new_text is None:
+                new_text = edit.get("replace")
+            if new_text is None:
+                new_text = edit.get("replacement")
+            if old_text is None or new_text is None:
+                return (
+                    touched_files,
+                    f"Invalid edit entry #{idx} for {rel_str}: missing old_text/new_text.",
+                )
+            if not dest.exists() or not dest.is_file():
+                return touched_files, f"Edit target does not exist: {rel_str}"
+            current = dest.read_text(encoding="utf-8")
+            old_str = str(old_text)
+            occurrences = current.count(old_str)
+            if occurrences == 0:
+                return touched_files, f"Edit old_text not found in {rel_str} (edit #{idx})."
+            if occurrences > 1 and not bool(edit.get("replace_all")):
+                return (
+                    touched_files,
+                    f"Edit old_text matched {occurrences} times in {rel_str} (edit #{idx}); "
+                    "provide more context.",
+                )
+            updated = current.replace(old_str, str(new_text), -1 if edit.get("replace_all") else 1)
+            dest.write_text(updated, encoding="utf-8")
+            touched_files.append(rel_str)
+
+    return touched_files, None
+
+
+def _collect_worktree_touched_py(worktree_path: Path, explicit_files: Sequence[str]) -> list[str]:
+    """Collect modified/untracked `.py` paths in `worktree_path` for ruff formatting."""
+    seen: dict[str, None] = {}
+    for rel in explicit_files:
+        norm = str(rel or "").strip().replace("\\", "/").lstrip("/")
+        if norm.endswith(".py") and (worktree_path / norm).exists():
+            seen[norm] = None
+    for git_cmd in (
+        ["git", "diff", "--name-only", "HEAD"],
+        ["git", "ls-files", "--others", "--exclude-standard"],
+    ):
+        try:
+            proc = subprocess.run(
+                git_cmd,
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                check=False,
+            )
+            if proc.returncode == 0:
+                for line in (proc.stdout or "").splitlines():
+                    norm = line.strip().replace("\\", "/").lstrip("/")
+                    if norm.endswith(".py") and (worktree_path / norm).exists():
+                        seen[norm] = None
+        except Exception:
+            pass
+    return list(seen.keys())
+
+
+def _execute_forge_sandbox_tool(
+    *,
+    name: str,
+    args: Mapping[str, Any],
+    worktree_path: Path,
+    repo_root: Path,
+    touched_files: list[str],
+) -> dict[str, Any]:
+    """Execute one #8 Forge sandbox tool call scoped strictly to `worktree_path`."""
+    wt_root = worktree_path.resolve()
+    tool = (name or "").strip()
+
+    if tool == "list_files":
+        subdir = str(args.get("subdir") or "").strip().replace("\\", "/").lstrip("/")
+        glob_pat = str(args.get("glob_pattern") or "").strip()
+        try:
+            base_dir = _resolve_worktree_file_path(wt_root, subdir) if subdir else wt_root
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if not base_dir.exists() or not base_dir.is_dir():
+            return {"ok": False, "error": f"Directory not found: {subdir or '.'}"}
+        results: list[str] = []
+        for dirpath, dirnames, filenames in os.walk(base_dir):
+            dirnames[:] = sorted(d for d in dirnames if d not in _FORGE_IGNORED_DIRS)
+            for fname in sorted(filenames):
+                fpath = Path(dirpath) / fname
+                rel = fpath.relative_to(wt_root).as_posix()
+                if glob_pat and not Path(fname).match(glob_pat) and not Path(rel).match(glob_pat):
+                    continue
+                results.append(rel)
+                if len(results) >= 200:
+                    break
+            if len(results) >= 200:
+                break
+        return {"ok": True, "files": results, "truncated": len(results) >= 200}
+
+    if tool == "read_file":
+        rel_path = str(args.get("path") or "")
+        try:
+            fpath = _resolve_worktree_file_path(wt_root, rel_path)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if not fpath.exists() or not fpath.is_file():
+            return {"ok": False, "error": f"File not found: {rel_path}"}
+        start_line = max(1, int(args.get("start_line") or 1))
+        end_line = max(start_line, min(start_line + 499, int(args.get("end_line") or 400)))
+        all_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        selected = all_lines[start_line - 1 : end_line]
+        content = "\n".join(f"{start_line + idx}: {line}" for idx, line in enumerate(selected))
+        if len(content) > 20_000:
+            content = content[:20_000] + "\n...[truncated]"
+        return {
+            "ok": True,
+            "path": fpath.relative_to(wt_root).as_posix(),
+            "total_lines": len(all_lines),
+            "start_line": start_line,
+            "end_line": min(end_line, len(all_lines)),
+            "content": content,
+        }
+
+    if tool == "write_file":
+        rel_path = str(args.get("path") or "")
+        if "content" not in args:
+            return {"ok": False, "error": "Missing required parameter: content"}
+        try:
+            fpath = _resolve_worktree_file_path(wt_root, rel_path)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        fpath.parent.mkdir(parents=True, exist_ok=True)
+        fpath.write_text(str(args["content"]), encoding="utf-8")
+        norm_rel = fpath.relative_to(wt_root).as_posix()
+        if norm_rel not in touched_files:
+            touched_files.append(norm_rel)
+        return {"ok": True, "path": norm_rel, "bytes_written": fpath.stat().st_size}
+
+    if tool == "edit_file":
+        rel_path = str(args.get("path") or "")
+        if "old_text" not in args or "new_text" not in args:
+            return {"ok": False, "error": "Missing required parameters: old_text and new_text"}
+        try:
+            fpath = _resolve_worktree_file_path(wt_root, rel_path)
+        except ValueError as exc:
+            return {"ok": False, "error": str(exc)}
+        if not fpath.exists() or not fpath.is_file():
+            return {"ok": False, "error": f"File not found: {rel_path}"}
+        current = fpath.read_text(encoding="utf-8")
+        old_text = str(args["old_text"])
+        new_text = str(args["new_text"])
+        count = current.count(old_text)
+        if count == 0:
+            return {"ok": False, "error": f"old_text not found in {rel_path}"}
+        if count > 1:
+            return {
+                "ok": False,
+                "error": f"old_text matched {count} times in {rel_path}; provide more context.",
+            }
+        fpath.write_text(current.replace(old_text, new_text, 1), encoding="utf-8")
+        norm_rel = fpath.relative_to(wt_root).as_posix()
+        if norm_rel not in touched_files:
+            touched_files.append(norm_rel)
+        return {"ok": True, "path": norm_rel}
+
+    if tool == "run_command":
+        raw_cmd = str(args.get("command") or "").strip()
+        if not raw_cmd:
+            return {"ok": False, "error": "Empty command."}
+        for pat in _FORGE_BLOCKED_CMD_PATTERNS:
+            if pat.search(raw_cmd):
+                return {"ok": False, "error": f"Blocked unsafe command in Forge sandbox: {raw_cmd}"}
+        timeout_s = max(5, min(120, int(args.get("timeout_seconds") or 120)))
+        env = dict(os.environ)
+        venv_paths = [
+            str(p)
+            for base in (wt_root, repo_root.resolve())
+            for p in (base / ".venv" / "bin", base / ".venv" / "Scripts")
+            if p.exists()
+        ]
+        if venv_paths:
+            env["PATH"] = os.pathsep.join([*venv_paths, env.get("PATH", "")])
+        try:
+            use_shell = any(tok in raw_cmd for tok in _SHELL_META_CHARS)
+            if not use_shell:
+                argv = shlex.split(raw_cmd)
+                if not argv:
+                    return {"ok": False, "error": "Empty command."}
+                head = argv[0].lower()
+                if head in {"pytest", "ruff"}:
+                    argv = [*_resolve_venv_tool(wt_root, repo_root, head), *argv[1:]]
+                elif head in {"python", "python3"}:
+                    argv = [*_resolve_venv_tool(wt_root, repo_root, "python"), *argv[1:]]
+                    if argv[0:2] == [sys.executable, "-m"]:
+                        argv = [sys.executable, *argv[3:]]
+                proc = subprocess.run(
+                    argv,
+                    cwd=str(wt_root),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=float(timeout_s),
+                    check=False,
+                )
+            else:
+                proc = subprocess.run(
+                    raw_cmd,
+                    cwd=str(wt_root),
+                    env=env,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=float(timeout_s),
+                    check=False,
+                )
+            return {
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "output": _concise_output(proc.stdout, proc.stderr, max_chars=4000),
+            }
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "error": f"Command timed out after {timeout_s}s: {raw_cmd}"}
+        except Exception as exc:
+            return {"ok": False, "error": f"Command execution failed: {exc}"}
+
+    return {"ok": False, "error": f"Unknown Forge sandbox tool: {tool!r}"}
+
+
+def run_forge_worktree_checks(
+    *,
+    target_repo: str | None = None,
+    branch: str,
+    artifact: Mapping[str, Any],
+    attempt: int,
+    repo_root: Path | None = None,
+    department: str | None = None,
+    repo_target: str | None = None,
+    verify_cmd: str | None = None,
+    reset_worktree: bool = True,
+) -> dict[str, Any]:
+    """Execute #8 Forge sandbox guardrails, ruff, pytest/verify_cmd, and commit inside worktree."""
+    del attempt
+    root = (repo_root or _repo_root()).resolve()
+    resolved_repo, worktree_path = resolve_forge_worktree(
+        department=department,
+        repo_target=repo_target or target_repo,
+        repo_root=root,
+    )
+
+    prep_ok, base_ref, prep_err = prepare_forge_worktree(
+        worktree_path=worktree_path,
+        branch=branch,
+        repo_root=root,
+        reset_worktree=reset_worktree,
+    )
+    if not prep_ok:
+        return {
+            "passed": False,
+            "output": prep_err,
+            "worktree_path": str(worktree_path),
+            "target_repo": resolved_repo,
+            "branch": branch,
+            "diff": "",
+        }
+
+    touched_files, edit_err = _apply_forge_structured_edits(worktree_path, artifact)
+    if edit_err:
+        return {
+            "passed": False,
+            "output": edit_err,
+            "worktree_path": str(worktree_path),
+            "target_repo": resolved_repo,
+            "branch": branch,
+            "diff": "",
+        }
 
     rng_ok, rng_err = check_no_synthetic_rng(worktree_path, touched_files=touched_files)
     if not rng_ok:
@@ -2377,11 +2852,7 @@ def run_forge_worktree_checks(
         }
 
     ruff_bin = _resolve_venv_tool(worktree_path, root, "ruff")
-    touched_py = [
-        rel
-        for rel in touched_files
-        if rel.endswith(".py") and (worktree_path / rel).exists()
-    ]
+    touched_py = _collect_worktree_touched_py(worktree_path, touched_files)
     if touched_py:
         subprocess.run(
             [*ruff_bin, "check", "--fix", *touched_py],
@@ -2499,8 +2970,9 @@ def run_forge_worktree_checks(
         return {
             "passed": False,
             "output": (
-                f"Commit guard failed: git rev-list --count {base_ref}..HEAD = "
-                f"{commit_count} (< 1)."
+                f"Commit guard failed: no file changes committed in worktree "
+                f"(git rev-list --count {base_ref}..HEAD = {commit_count} < 1). "
+                "Use write_file/edit_file tools or return 'files': {'path': 'content'} in JSON."
             ),
             "worktree_path": str(worktree_path),
             "target_repo": resolved_repo,
@@ -2528,6 +3000,9 @@ def run_forge_worktree_checks(
         "commits_ahead": commit_count,
         "diff": (diff_proc.stdout or "")[:8000],
     }
+
+
+_ORIGINAL_RUN_FORGE_WORKTREE_CHECKS = run_forge_worktree_checks
 
 
 def stage_forge_merge_packet(packet: Mapping[str, Any]) -> dict[str, Any]:
@@ -2883,6 +3358,8 @@ def _invoke_worktree_runner(
     attempt: int,
     department: str,
     verify_cmd: str | None,
+    repo_root: Path | None = None,
+    reset_worktree: bool | None = None,
 ) -> Any:
     """Invoke `worktree_runner` while staying compatible with minimal mock runner signatures."""
     kwargs: dict[str, Any] = {
@@ -2901,9 +3378,45 @@ def _invoke_worktree_runner(
             kwargs["repo_target"] = target_repo
         if verify_cmd and (accepts_varkw or "verify_cmd" in params):
             kwargs["verify_cmd"] = verify_cmd
+        if repo_root is not None and (accepts_varkw or "repo_root" in params):
+            kwargs["repo_root"] = repo_root
+        if reset_worktree is not None and (accepts_varkw or "reset_worktree" in params):
+            kwargs["reset_worktree"] = reset_worktree
     except (TypeError, ValueError):
         pass
     return worktree_runner(**kwargs)
+
+
+def _parse_forge_tool_call(
+    tc: Mapping[str, Any], idx: int
+) -> tuple[str, str, dict[str, Any], str | None]:
+    """Normalize an OpenAI/LangChain tool_call entry into (call_id, name, args, error)."""
+    call_id = str(tc.get("id") or f"call_{idx}")
+    fn = tc.get("function")
+    if isinstance(fn, Mapping):
+        name = str(fn.get("name") or "")
+        raw_args = fn.get("arguments")
+    else:
+        name = str(tc.get("name") or "")
+        raw_args = tc.get("args")
+    if isinstance(raw_args, Mapping):
+        return call_id, name, dict(raw_args), None
+    if raw_args is None or raw_args == "":
+        return call_id, name, {}, None
+    if isinstance(raw_args, str):
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, Mapping):
+                return call_id, name, dict(parsed), None
+            return (
+                call_id,
+                name,
+                {},
+                f"Tool arguments must decode to JSON object, got {type(parsed).__name__}.",
+            )
+        except json.JSONDecodeError as exc:
+            return call_id, name, {}, f"Invalid JSON tool arguments: {exc}"
+    return call_id, name, {}, f"Unsupported tool arguments type: {type(raw_args).__name__}"
 
 
 async def _execute_forge_sandbox_pipeline(
@@ -2917,6 +3430,7 @@ async def _execute_forge_sandbox_pipeline(
     repo_target: str | None = None,
     verify_cmd: str | None = None,
     db_pool: Any | None = None,
+    repo_root: Path | None = None,
 ) -> tuple[str, str, bool, dict[str, Any], str, int, float]:
     """Run #8 Forge sandbox codegen + pytest/ruff loop in isolated git worktree (max 2 retries)."""
     default_branch = f"{FORGE_BRANCH_PREFIX}forge-{task_id[:8] or 'sandbox'}"
@@ -2927,10 +3441,26 @@ async def _execute_forge_sandbox_pipeline(
     resolved_dept = normalize_department(department) or (
         "xau" if str(repo_target or "").strip() == DEFAULT_XAU_REPO else "engineering"
     )
+    root = (repo_root or _repo_root()).resolve()
     resolved_repo, resolved_wt_path = resolve_forge_worktree(
         department=resolved_dept if repo_target or department else None,
         repo_target=repo_target,
+        repo_root=root,
     )
+
+    using_real_worktree = worktree_runner is _ORIGINAL_RUN_FORGE_WORKTREE_CHECKS
+    worktree_prepared = False
+    prep_error: str | None = None
+    if using_real_worktree:
+        prep_ok, _, err_msg = prepare_forge_worktree(
+            worktree_path=resolved_wt_path,
+            branch=target_branch,
+            repo_root=root,
+            reset_worktree=True,
+        )
+        worktree_prepared = prep_ok
+        if not prep_ok:
+            prep_error = err_msg
 
     total_latency_ms = 0
     total_cost_usd = 0.0
@@ -2938,14 +3468,19 @@ async def _execute_forge_sandbox_pipeline(
     last_diff = ""
     last_worktree_path = str(resolved_wt_path)
     last_artifact: dict[str, Any] = {}
+    tool_touched_files: list[str] = []
     persona_used = "Forge"
-    model_used = "moonshotai/Kimi-K2.7-Code"
+    model_used = "moonshotai/Kimi-K3.1-Pro"
     is_standby = False
     passed = False
     retries_used = 0
 
     for attempt in range(FORGE_MAX_RETRIES + 1):
         retries_used = attempt
+        if prep_error:
+            last_feedback = prep_error
+            break
+
         prompt = effective_spec
         if last_feedback:
             prompt = (
@@ -2953,25 +3488,99 @@ async def _execute_forge_sandbox_pipeline(
                 f"Previous pytest/ruff feedback (attempt {attempt}):\n{last_feedback}"
             )
 
-        resp: SeatResponse = await router.invoke_seat(
-            FORGE_SEAT_ID,
-            [
-                {"role": "system", "content": FORGE_SYSTEM_PROMPT},
-                {"role": "user", "content": prompt},
-            ],
-            max_tokens=4096,
-            department=resolved_dept,
-        )
-        persona_used = resp.persona_name
-        model_used = resp.model_id
-        is_standby = bool(resp.is_standby)
-        total_latency_ms += int(resp.latency_ms)
-        total_cost_usd += float(resp.cost_usd)
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": FORGE_SYSTEM_PROMPT},
+            {"role": "user", "content": prompt},
+        ]
+        resp: SeatResponse | None = None
+        for _tool_step in range(FORGE_MAX_TOOL_ITERATIONS):
+            resp = await router.invoke_seat(
+                FORGE_SEAT_ID,
+                messages,
+                max_tokens=4096,
+                tools=FORGE_SANDBOX_TOOLS,
+                department=resolved_dept,
+            )
+            persona_used = resp.persona_name
+            model_used = resp.model_id
+            is_standby = bool(resp.is_standby)
+            total_latency_ms += int(resp.latency_ms)
+            total_cost_usd += float(resp.cost_usd)
 
+            if not resp.tool_calls:
+                break
+
+            if not worktree_prepared:
+                prep_ok, _, err_msg = prepare_forge_worktree(
+                    worktree_path=resolved_wt_path,
+                    branch=target_branch,
+                    repo_root=root,
+                    reset_worktree=True,
+                )
+                worktree_prepared = prep_ok
+                if not prep_ok:
+                    last_feedback = err_msg
+                    break
+
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": resp.text or "",
+                    "tool_calls": resp.tool_calls,
+                }
+            )
+            for idx, tc in enumerate(resp.tool_calls):
+                call_id, fn_name, parsed_args, parse_err = _parse_forge_tool_call(tc, idx)
+                if parse_err is not None:
+                    tool_result: dict[str, Any] = {"ok": False, "error": parse_err}
+                else:
+                    tool_result = _execute_forge_sandbox_tool(
+                        name=fn_name,
+                        args=parsed_args,
+                        worktree_path=resolved_wt_path,
+                        repo_root=root,
+                        touched_files=tool_touched_files,
+                    )
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "content": json.dumps(tool_result, default=str),
+                    }
+                )
+        else:
+            if resp is not None and resp.tool_calls:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            "Tool iteration limit reached. Respond ONLY with your final JSON "
+                            "summary object now."
+                        ),
+                    }
+                )
+                resp = await router.invoke_seat(
+                    FORGE_SEAT_ID,
+                    messages,
+                    max_tokens=4096,
+                    department=resolved_dept,
+                )
+                persona_used = resp.persona_name
+                model_used = resp.model_id
+                is_standby = bool(resp.is_standby)
+                total_latency_ms += int(resp.latency_ms)
+                total_cost_usd += float(resp.cost_usd)
+
+        if prep_error or (not worktree_prepared and last_feedback and using_real_worktree):
+            break
+
+        resp_text = resp.text if resp is not None else ""
         try:
-            last_artifact = _parse_json_object(resp.text)
+            last_artifact = _parse_json_object(resp_text)
         except ValueError:
-            last_artifact = {"summary": (resp.text or "").strip()[:300], "raw": resp.text}
+            last_artifact = {"summary": (resp_text or "").strip()[:300], "raw": resp_text}
+        if tool_touched_files and not last_artifact.get("files_changed"):
+            last_artifact["files_changed"] = list(tool_touched_files)
 
         if worktree_runner is None:
             passed = True
@@ -2985,6 +3594,8 @@ async def _execute_forge_sandbox_pipeline(
             attempt=attempt,
             department=resolved_dept,
             verify_cmd=verify_cmd,
+            repo_root=repo_root,
+            reset_worktree=False if worktree_prepared else None,
         )
         if inspect.isawaitable(outcome):
             outcome = await outcome
@@ -3417,7 +4028,9 @@ async def execute_claimed_task(
             effective_spec=effective_spec,
             router=router,
             branch_name=branch_name,
-            worktree_runner=worktree_runner,
+            worktree_runner=(
+                worktree_runner if worktree_runner is not None else run_forge_worktree_checks
+            ),
             department=forge_dept if has_explicit_dept else None,
             repo_target=repo_target,
             verify_cmd=verify_cmd,

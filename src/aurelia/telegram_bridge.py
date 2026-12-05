@@ -185,12 +185,55 @@ class TelegramBridge:
             return None
 
         url = f"{self.api_base_url}/bot{self.bot_token}/{method}"
-        try:
-            kwargs: dict[str, Any] = {"json": payload}
+        outgoing = dict(payload)
+        if (
+            isinstance(outgoing.get("text"), str)
+            and len(outgoing["text"]) > TELEGRAM_MAX_MESSAGE_LENGTH
+        ):
+            outgoing["text"] = _truncate_telegram_text(
+                outgoing["text"], TELEGRAM_MAX_MESSAGE_LENGTH
+            )
+
+        def _send(body: dict[str, Any]) -> httpx.Response:
+            kwargs: dict[str, Any] = {"json": body}
             if timeout is not None:
                 kwargs["timeout"] = timeout
-            response = self._http_client.post(url, **kwargs)
-            response.raise_for_status()
+            return self._http_client.post(url, **kwargs)
+
+        try:
+            retried = False
+            try:
+                response = _send(outgoing)
+                if response.status_code == 400 and outgoing.get("parse_mode") is not None:
+                    retried = True
+                    logger.warning(
+                        "Telegram API %s returned HTTP 400 with parse_mode=%r; "
+                        "retrying without parse_mode.",
+                        method,
+                        outgoing.get("parse_mode"),
+                    )
+                    plain_payload = {k: v for k, v in outgoing.items() if k != "parse_mode"}
+                    response = _send(plain_payload)
+                response.raise_for_status()
+            except httpx.HTTPStatusError as exc:
+                if (
+                    not retried
+                    and exc.response is not None
+                    and exc.response.status_code == 400
+                    and outgoing.get("parse_mode") is not None
+                ):
+                    logger.warning(
+                        "Telegram API %s raised HTTP 400 with parse_mode=%r; "
+                        "retrying without parse_mode.",
+                        method,
+                        outgoing.get("parse_mode"),
+                    )
+                    plain_payload = {k: v for k, v in outgoing.items() if k != "parse_mode"}
+                    response = _send(plain_payload)
+                    response.raise_for_status()
+                else:
+                    raise
+
             data = response.json()
             if isinstance(data, Mapping) and not data.get("ok", True):
                 logger.warning("Telegram API %s returned ok=false: %s", method, data)

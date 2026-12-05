@@ -639,8 +639,9 @@ def test_invoke_seat_enforces_4096_floor_goat_m1_roster_and_scoped_memory() -> N
                 department="engineering",
             )
         assert isinstance(SeatConfig, type)
-        assert resp.model_id == "Kimi K3.1 Pro"
-        assert payloads[0]["model"] == "Kimi K3.1 Pro"
+        assert resp.model_id == "moonshotai/Kimi-K3.1-Pro"
+        assert payloads[0]["model"] == "moonshotai/Kimi-K3.1-Pro"
+        assert payloads[0]["temperature"] == 1.0
         assert payloads[0]["max_tokens"] == DEFAULT_MAX_TOKENS
         sys_contents = " ".join(
             str(m.get("content") or "")
@@ -649,5 +650,90 @@ def test_invoke_seat_enforces_4096_floor_goat_m1_roster_and_scoped_memory() -> N
         )
         assert "Never bypass ruff check" in sys_contents
         assert "Assurance-only lesson" not in sys_contents
+
+    _run_coro(_run())
+
+
+def test_seat_memory_lazy_import_prevents_circular_import() -> None:
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join([str(root / "src"), str(root)])
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import core.seat_memory as sm; "
+                "import aurelia.verdicts; "
+                "import aurelia.config; "
+                "assert sm.resolve_memory_target_seat('8') == '#1'; "
+                "print('ok')"
+            ),
+        ],
+        cwd=str(root),
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=15.0,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert "ok" in proc.stdout
+
+
+def test_seat_router_kimi_k_enforces_temperature_1() -> None:
+    from aurelia.config import Settings
+    from core.seat_router import SeatConfig, SeatRouter
+
+    payloads: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        payloads.append(body)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": {"content": "ok"}}],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 5},
+            },
+        )
+
+    async def _run() -> None:
+        settings = Settings(_env_file=None, roster_profile="goat_m1", goat_api_key="test-key")
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            router = SeatRouter(
+                settings=settings,
+                http_client=client,
+                seat_loader=lambda: [
+                    SeatConfig(
+                        seat_id="8",
+                        role="Dedicated Sandbox Builder",
+                        pod="engineering",
+                        primary_name="Forge",
+                        primary_model="moonshotai/Kimi-K3.1-Pro",
+                    ),
+                    SeatConfig(
+                        seat_id="6",
+                        role="QA",
+                        pod="qa",
+                        primary_name="Veritas",
+                        primary_model="zai-org/GLM-5.4",
+                    ),
+                ],
+                api_base_url="https://mock.goat.local/v1",
+                api_key="test-key",
+            )
+            await router.invoke_seat("8", [{"role": "user", "content": "hi"}])
+            await router.invoke_seat("6", [{"role": "user", "content": "hi"}])
+
+        assert payloads[0]["model"] == "moonshotai/Kimi-K3.1-Pro"
+        assert payloads[0]["temperature"] == 1.0
+        assert payloads[1]["model"] == "zai-org/GLM-5.4"
+        assert payloads[1]["temperature"] == 0.2
 
     _run_coro(_run())

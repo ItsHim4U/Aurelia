@@ -2247,3 +2247,202 @@ def test_approve_merge_packet_propagates_proposal_id_and_enqueues_chronos() -> N
     assert enqueued["status"] == "approved"
     assert enqueued["metadata"]["proposal_id"] == "prop-chrono-99"
     assert enqueued["metadata"]["chronos_enqueued"] is True
+
+
+def test_forge_sandbox_tool_loop_and_structured_edits_end_to_end(tmp_path: Path) -> None:
+    import subprocess
+    import sys
+
+    from core.pod_dispatcher import (
+        _execute_forge_sandbox_pipeline,
+        _execute_forge_sandbox_tool,
+        run_forge_worktree_checks,
+    )
+
+    repo_root = tmp_path / "Aurelia"
+    repo_root.mkdir()
+    (repo_root / "src").mkdir()
+    (repo_root / "tests").mkdir()
+    (repo_root / "src" / "strat.py").write_text(
+        '"""Sample strategy."""\n\n\ndef signal() -> int:\n    return 1\n',
+        encoding="utf-8",
+    )
+    (repo_root / "tests" / "test_strat.py").write_text(
+        "from src.strat import signal\n\n\ndef test_signal() -> None:\n    assert signal() == 2\n",
+        encoding="utf-8",
+    )
+
+    def _git(cwd: Path, *args: str) -> None:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stderr or proc.stdout}"
+
+    _git(repo_root, "init", "-b", "main")
+    _git(repo_root, "config", "user.email", "test@example.com")
+    _git(repo_root, "config", "user.name", "Test")
+    _git(repo_root, "add", "-A")
+    _git(repo_root, "commit", "-m", "initial commit")
+
+    # 1. Verify sandbox tool path-traversal guard
+    wt_probe = tmp_path / "worktrees" / "probe"
+    wt_probe.mkdir(parents=True)
+    bad_write = _execute_forge_sandbox_tool(
+        name="write_file",
+        args={"path": "../escape.py", "content": "x = 1\n"},
+        worktree_path=wt_probe,
+        repo_root=repo_root,
+        touched_files=[],
+    )
+    assert bad_write["ok"] is False
+    assert "outside worktree" in bad_write["error"]
+
+    # 2. Tool-call loop inside _execute_forge_sandbox_pipeline -> real run_forge_worktree_checks
+    turn = 0
+    captured_tools: list[Any] = []
+    tool_outputs_seen: list[dict[str, Any]] = []
+    pytest_cmd = f"{sys.executable.replace(chr(92), '/')} -m pytest -q"
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal turn
+        body = json.loads(request.content.decode("utf-8"))
+        captured_tools.append(body.get("tools"))
+        for m in body.get("messages") or []:
+            if m.get("role") == "tool":
+                tool_outputs_seen.append(json.loads(m["content"]))
+        turn += 1
+        if turn == 1:
+            msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc_list",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": "{}"},
+                    },
+                    {
+                        "id": "tc_read",
+                        "type": "function",
+                        "function": {
+                            "name": "read_file",
+                            "arguments": json.dumps({"path": "src/strat.py"}),
+                        },
+                    },
+                ],
+            }
+        elif turn == 2:
+            msg = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": "tc_edit",
+                        "type": "function",
+                        "function": {
+                            "name": "edit_file",
+                            "arguments": json.dumps(
+                                {
+                                    "path": "src/strat.py",
+                                    "old_text": "return 1",
+                                    "new_text": "return 2",
+                                }
+                            ),
+                        },
+                    },
+                    {
+                        "id": "tc_cmd",
+                        "type": "function",
+                        "function": {
+                            "name": "run_command",
+                            "arguments": json.dumps({"command": pytest_cmd}),
+                        },
+                    },
+                ],
+            }
+        else:
+            msg = {
+                "role": "assistant",
+                "content": json.dumps(
+                    {
+                        "summary": "Updated signal() to return 2 and verified pytest green.",
+                        "files_changed": ["src/strat.py"],
+                        "patch_notes": "Edited via sandbox tools.",
+                    }
+                ),
+            }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": msg}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 20},
+            },
+        )
+
+    async def _run() -> tuple[str, str, bool, dict[str, Any], str, int, float]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            router = SeatRouter(
+                settings=_offline_settings(),
+                http_client=client,
+                seat_loader=lambda: _pod_seat_configs(),
+                api_base_url="https://mock.goat.local/v1",
+                api_key="test-key",
+            )
+            return await _execute_forge_sandbox_pipeline(
+                task_id="forge-tools-1",
+                effective_spec="Fix signal() to return 2.",
+                router=router,
+                branch_name="exp/tool-loop",
+                worktree_runner=run_forge_worktree_checks,
+                department="engineering",
+                repo_target="tool-demo",
+                verify_cmd=pytest_cmd,
+                repo_root=repo_root,
+            )
+
+    coro = _run()
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as exc:
+        _, _, _, artifact, summary, _, _ = exc.value
+
+    assert turn == 3
+    assert captured_tools[0] is not None
+    assert {t["function"]["name"] for t in captured_tools[0]} == {
+        "list_files",
+        "read_file",
+        "write_file",
+        "edit_file",
+        "run_command",
+    }
+    assert any(o.get("ok") and "src/strat.py" in o.get("files", []) for o in tool_outputs_seen)
+    assert any(o.get("ok") and o.get("returncode") == 0 for o in tool_outputs_seen)
+    assert artifact["passed"] is True, summary
+    assert "return 2" in artifact["diff"]
+
+    # 3. Structured `edits` in artifact JSON are deterministically applied when no tools are used
+    res_edits = run_forge_worktree_checks(
+        department="engineering",
+        repo_target="edits-demo",
+        branch="exp/structured-edits",
+        artifact={
+            "edits": [
+                {
+                    "path": "src/strat.py",
+                    "old_text": "return 1",
+                    "new_text": "return 2",
+                }
+            ]
+        },
+        attempt=0,
+        repo_root=repo_root,
+        verify_cmd=pytest_cmd,
+    )
+    assert res_edits["passed"] is True, res_edits["output"]
+    assert res_edits["commits_ahead"] >= 1
+    assert "+    return 2" in res_edits["diff"]

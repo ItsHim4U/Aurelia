@@ -554,16 +554,16 @@ def test_goat_m1_dual_protocol_routing_and_zdr_header() -> None:
     # OpenAI protocol seats (+1, 1, 2, 3, 4, 5, 6, 7, 8, pool_fast, pool_deep) point at /provider/v1
     for seat_key, expected_model in (
         ("+1", "gpt-6-luna"),
-        ("1", "qwen4-max"),
+        ("1", "Qwen/Qwen4-Max"),
         ("2", "deepseek/deepseek-v4-pro"),
         ("3", "gpt-5.6-sol"),
-        ("4", "deepseek-v4-pro"),
-        ("5", "gemini-3.8-flash"),
-        ("6", "GLM-5.4"),
-        ("7", "Glyph Cluster"),
-        ("8", "Kimi K3.1 Pro"),
-        ("pool_fast", "MiMo V2.6 Pro"),
-        ("pool_deep", "SubQ Savant 1.4"),
+        ("4", "zai-org/GLM-5.4"),
+        ("5", "google/gemini-3.8-flash"),
+        ("6", "zai-org/GLM-5.4"),
+        ("7", "stealth/glyph-cluster:free"),
+        ("8", "moonshotai/Kimi-K3.1-Pro"),
+        ("pool_fast", "xiaomi/mimo-v2.6-pro"),
+        ("pool_deep", "subquadratic/subq-savant-1.4"),
     ):
         model = router.get_model(seat_key)
         assert isinstance(model, ChatOpenAI)
@@ -575,7 +575,7 @@ def test_goat_m1_dual_protocol_routing_and_zdr_header() -> None:
     # Seat #3 crosses protocols on fallback: OpenAI primary -> Anthropic escalation
     seat3_fallback = build_seat_fallback_model("3", goat_settings)
     assert isinstance(seat3_fallback, ChatAnthropic)
-    assert seat3_fallback.model == "claude-sonnet-5.5"
+    assert seat3_fallback.model == "claude-sonnet-5-5"
     assert seat3_fallback.anthropic_api_url == "https://api.commandcode.ai/provider"
 
     # Optional ZDR header toggled cleanly via goat_enforce_zdr=True
@@ -638,12 +638,12 @@ def test_seat_fallback_on_quota_errors_logs_exact_rate_and_respects_spend_gate()
         },
     )
 
-    # 429 triggers Seat #1 fallback and bills against claude-sonnet-5.5 ($2.00/$10.00)
+    # 429 triggers Seat #1 fallback and bills against claude-sonnet-5-5 ($2.00/$10.00)
     resp_1 = router.invoke_seat("1", [HumanMessage(content="Review")], run_id="run-fb-1")
     assert "Fallback approved." in resp_1.content
     assert len(fallback_ceo.calls) == 1
     entry_1 = ledger.spend_entries[0]
-    assert entry_1.model_name == "claude-sonnet-5.5"
+    assert entry_1.model_name == "claude-sonnet-5-5"
     assert entry_1.cost_usd == pytest.approx(
         calculate_call_cost(
             "1",
@@ -654,11 +654,11 @@ def test_seat_fallback_on_quota_errors_logs_exact_rate_and_respects_spend_gate()
         )
     )
 
-    # 403 triggers Seat #3 fallback and bills against claude-sonnet-5.5 ($2.00/$10.00)
+    # 403 triggers Seat #3 fallback and bills against claude-sonnet-5-5 ($2.00/$10.00)
     resp_3 = router.invoke_seat("3", [HumanMessage(content="Deploy")], run_id="run-fb-3")
     assert resp_3.content == "fallback ok"
     entry_3 = ledger.spend_entries[1]
-    assert entry_3.model_name == "claude-sonnet-5.5"
+    assert entry_3.model_name == "claude-sonnet-5-5"
     assert entry_3.cost_usd == pytest.approx(
         calculate_call_cost(
             "3",
@@ -787,7 +787,7 @@ def test_seat_fallback_handles_524_and_transient_gateway_errors() -> None:
     ceo_reply = router.invoke_seat("1", [HumanMessage(content="Draft charter")], run_id="run-524-1")
     assert "524 fallback ok" in ceo_reply.content
     assert len(fallback_ceo.calls) == 1
-    assert ledger.spend_entries[0].model_name == "claude-sonnet-5.5"
+    assert ledger.spend_entries[0].model_name == "claude-sonnet-5-5"
     assert ledger.spend_entries[0].cost_usd == pytest.approx(
         calculate_call_cost(
             "1",
@@ -801,7 +801,7 @@ def test_seat_fallback_handles_524_and_transient_gateway_errors() -> None:
     seat3_reply = router.invoke_seat("3", [HumanMessage(content="CI check")], run_id="run-524-3")
     assert seat3_reply.content == "anthropic 524 fallback ok"
     assert len(fallback_seat3.calls) == 1
-    assert ledger.spend_entries[1].model_name == "claude-sonnet-5.5"
+    assert ledger.spend_entries[1].model_name == "claude-sonnet-5-5"
 
     # Message-only 524 errors ("Error code: 524") on OpenAI/Anthropic APIError also trigger fallback
     for raiser in (_openai_msg_only_524, _anthropic_msg_only_524):
@@ -814,7 +814,7 @@ def test_seat_fallback_handles_524_and_transient_gateway_errors() -> None:
             fallback_model=fb,
         )
         assert resp.content == "msg-524-recovered"
-        assert model_name == "claude-sonnet-5.5"
+        assert model_name == "claude-sonnet-5-5"
         assert used_fallback is True
         assert len(fb.calls) == 1
 
@@ -833,7 +833,7 @@ def test_seat_fallback_handles_524_and_transient_gateway_errors() -> None:
             fallback_model=fb,
         )
         assert resp.content == "transient-recovered"
-        assert model_name == "claude-sonnet-5.5"
+        assert model_name == "claude-sonnet-5-5"
         assert used_fallback is True
 
     # Non-transient 400 error does not trigger fallback
@@ -932,7 +932,7 @@ def test_goat_m1_qa_node_sanitizes_proposal_and_luna_tracks_fallback() -> None:
         {
             "seat_id": "1",
             "role_name": "Principal Engineer",
-            "model_name": "claude-sonnet-5.5",
+            "model_name": "claude-sonnet-5-5",
             "used_fallback": True,
             "cost_usd": pytest.approx(
                 calculate_call_cost(
@@ -946,7 +946,7 @@ def test_goat_m1_qa_node_sanitizes_proposal_and_luna_tracks_fallback() -> None:
         }
     ]
     luna_prompt_text = "\n".join(str(m.content) for m in overrides["+1"].calls[0])
-    assert "claude-sonnet-5.5" in luna_prompt_text
+    assert "claude-sonnet-5-5" in luna_prompt_text
 
 
 @pytest.mark.parametrize("auth_token_env", ["", "   "])

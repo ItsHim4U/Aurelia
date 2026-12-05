@@ -6,9 +6,14 @@ import logging
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from aurelia.config import normalize_roster_seat_key
-
 logger = logging.getLogger(__name__)
+
+
+def _normalize_seat_key(seat_id: str) -> str:
+    """Lazily import `normalize_roster_seat_key` to avoid circular imports with `aurelia`."""
+    from aurelia.config import normalize_roster_seat_key
+
+    return normalize_roster_seat_key(seat_id)
 
 VALID_DEPARTMENTS: frozenset[str] = frozenset({"xau", "engineering", "assurance"})
 VALID_MEMORY_CATEGORIES: frozenset[str] = frozenset({"mistake", "ruling", "invariant"})
@@ -75,7 +80,7 @@ def resolve_seat_department(seat_id: str, *, explicit_department: str | None = N
     norm_explicit = normalize_department(explicit_department)
     if norm_explicit is not None:
         return norm_explicit
-    norm_seat = normalize_roster_seat_key(seat_id)
+    norm_seat = _normalize_seat_key(seat_id)
     if norm_seat in DEPARTMENT_SEAT_MAP:
         return DEPARTMENT_SEAT_MAP[norm_seat]
     bare = norm_seat.lstrip("#")
@@ -86,7 +91,7 @@ def resolve_seat_department(seat_id: str, *, explicit_department: str | None = N
 
 def resolve_memory_target_seat(seat_id: str, department: str | None = None) -> str:
     """Map any seat_id to a scoped seat in {#1, #2, #3, #4, #6}."""
-    norm_seat = normalize_roster_seat_key(seat_id)
+    norm_seat = _normalize_seat_key(seat_id)
     if norm_seat in SCOPED_MEMORY_SEATS:
         return norm_seat
     dept = resolve_seat_department(norm_seat, explicit_department=department)
@@ -201,7 +206,7 @@ def load_active_seat_memories(
     if db_pool is None:
         return []
 
-    norm_seat = normalize_roster_seat_key(seat_id)
+    norm_seat = _normalize_seat_key(seat_id)
     if norm_seat not in SCOPED_MEMORY_SEATS and norm_seat != "#8":
         return []
 

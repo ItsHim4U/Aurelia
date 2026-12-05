@@ -82,12 +82,16 @@ def _build_synthetic_long_po3_bars(
     # Sweep below accum_low (3499.5) into 15m Bullish FVG [3496.0, 3498.0]
     # while forming a 5m Bearish FVG [3498.0, 3499.0]
     t_manip = datetime(2025, 7, 2, 14, 0, tzinfo=UTC)
-    bars_5m.append(_bar(t_manip + timedelta(minutes=0), 3501.5, 3501.8, 3499.0, 3499.2))  # b0: low=3499.0
-    bars_5m.append(_bar(t_manip + timedelta(minutes=5), 3499.2, 3499.3, 3497.5, 3497.8))  # b1: sweeps into 15m FVG
-    bars_5m.append(_bar(t_manip + timedelta(minutes=10), 3497.8, 3498.0, 3497.0, 3497.6))  # b2: high=3498.0 -> 5m Bear FVG [3498.0, 3499.0], sweep_extreme=3497.0
+    # b0: low=3499.0
+    bars_5m.append(_bar(t_manip + timedelta(minutes=0), 3501.5, 3501.8, 3499.0, 3499.2))
+    # b1: sweeps into 15m FVG
+    bars_5m.append(_bar(t_manip + timedelta(minutes=5), 3499.2, 3499.3, 3497.5, 3497.8))
+    # b2: high=3498.0 -> 5m Bear FVG [3498.0, 3499.0], sweep_extreme=3497.0
+    bars_5m.append(_bar(t_manip + timedelta(minutes=10), 3497.8, 3498.0, 3497.0, 3497.6))
     # Bullish 5m IFVG close > 3499.0 -> LONG entry at 3499.5
     bars_5m.append(_bar(t_manip + timedelta(minutes=15), 3497.6, 3499.8, 3497.4, 3499.5))
-    # Follow-through bar hitting 1.5R TP (SL = 3497.0 - 0.05 = 3496.95 -> risk=2.55 -> TP = 3499.5 + 3.825 = 3503.325)
+    # Follow-through bar hitting 1.5R TP
+    # (SL = 3497.0 - 0.05 = 3496.95 -> risk=2.55 -> TP = 3499.5 + 3.825 = 3503.325)
     bars_5m.append(_bar(t_manip + timedelta(minutes=20), 3499.5, 3504.0, 3499.0, 3503.8))
     # Second potential IFVG on same day -> must be ignored (max 1 trade/day)
     bars_5m.append(_bar(t_manip + timedelta(minutes=25), 3503.8, 3504.0, 3498.5, 3499.0))
@@ -198,15 +202,21 @@ class TestNyPo3Ifvg:
         # 10:00-12:00 NY (14:00-15:55 UTC):
         # Sweep above accum_high (3501.5) into 15m Bearish FVG [3502.0, 3504.0],
         # with sweep_extreme = 3502.10, forming 5m Bullish FVG [3501.7, 3502.0],
-        # then bearish close at 3502.00 (< 3501.7? wait: close at 3501.95 if FVG bottom=3502.0 -> distance=0.15+0.05=0.20 < 0.30 -> min 30 pts!)
+        # then bearish close at 3501.95 (FVG bottom=3502.0 -> dist=0.20 < 0.30 -> min 30 pts)
         t_manip = datetime(2025, 7, 3, 14, 0, tzinfo=UTC)
-        bars_5m.append(_bar(t_manip + timedelta(minutes=0), 3499.5, 3501.9, 3499.2, 3501.8))  # b0: high=3501.9
-        bars_5m.append(_bar(t_manip + timedelta(minutes=5), 3501.8, 3502.1, 3501.7, 3502.05))  # b1: sweeps 3501.5 & tags [3502.0, 3504.0]
-        bars_5m.append(_bar(t_manip + timedelta(minutes=10), 3502.05, 3502.1, 3502.0, 3502.05))  # b2: low=3502.0 -> 5m Bull FVG [3501.9, 3502.0]
-        # Bearish IFVG close < 3501.9 -> SHORT entry at 3501.88 (raw_sl = 3502.1 + 0.05 = 3502.15 -> dist=0.27 < 0.30 -> clamped to 30 pts = 0.30)
+        # b0: high=3501.9
+        bars_5m.append(_bar(t_manip + timedelta(minutes=0), 3499.5, 3501.9, 3499.2, 3501.8))
+        # b1: sweeps 3501.5 & tags [3502.0, 3504.0]
+        bars_5m.append(_bar(t_manip + timedelta(minutes=5), 3501.8, 3502.1, 3501.7, 3502.05))
+        # b2: low=3502.0 -> 5m Bull FVG [3501.9, 3502.0]
+        bars_5m.append(_bar(t_manip + timedelta(minutes=10), 3502.05, 3502.1, 3502.0, 3502.05))
+        # Bearish IFVG close < 3501.9 -> SHORT entry at 3501.88
+        # (raw_sl = 3502.1 + 0.05 = 3502.15 -> dist=0.27 < 0.30 -> clamped to 30 pts = 0.30)
         bars_5m.append(_bar(t_manip + timedelta(minutes=15), 3502.05, 3502.08, 3501.85, 3501.88))
         # Flat until 20:45 UTC flatten
-        bars_5m.append(_bar(datetime(2025, 7, 3, 20, 45, tzinfo=UTC), 3501.88, 3501.95, 3501.70, 3501.80))
+        bars_5m.append(
+            _bar(datetime(2025, 7, 3, 20, 45, tzinfo=UTC), 3501.88, 3501.95, 3501.70, 3501.80)
+        )
 
         m = simulate_xau_rr_strategy(
             seed=42,

@@ -1025,3 +1025,52 @@ def test_telegram_chunking_over_4096_chars_splits_safely_and_sends_all_chunks() 
     # Inline keyboard only attached to the last chunk
     assert all("reply_markup" not in call for call in send_calls[:-1])
     assert send_calls[-1]["reply_markup"] == keyboard
+
+
+def test_telegram_bridge_retries_without_parse_mode_on_http_400_and_caps_text() -> None:
+    recorded_calls: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        recorded_calls.append(body)
+        if body.get("parse_mode"):
+            return httpx.Response(
+                400,
+                json={"ok": False, "error_code": 400, "description": "Bad Request: can't parse"},
+            )
+        return httpx.Response(200, json={"ok": True, "result": {"message_id": 77}})
+
+    settings = _offline_settings(telegram_founder_chat_id="555000111", telegram_enabled=True)
+    ledger = InMemoryLedgerRepository(settings=settings)
+    router = SeatModelRouter(
+        ledger=ledger,
+        settings=settings,
+        seat_overrides=_happy_graph_overrides(),
+    )
+    bridge = TelegramBridge(
+        settings=settings,
+        ledger=ledger,
+        router=router,
+        http_client=httpx.Client(transport=httpx.MockTransport(_handler)),
+    )
+
+    alert_text = "Alert: metric_foo <100 triggered on exp/strat_bar"
+    res = bridge.send_message(alert_text, parse_mode="HTML")
+    assert res is not None and res["ok"] is True
+    assert len(recorded_calls) == 2
+    assert recorded_calls[0]["parse_mode"] == "HTML"
+    assert "parse_mode" not in recorded_calls[1]
+    assert recorded_calls[1]["text"] == alert_text
+
+    # Direct _post_bot_api also caps text at 4096 characters
+    recorded_calls.clear()
+    huge_text = "A" * 5000
+    direct = bridge._post_bot_api(
+        "sendMessage",
+        {"chat_id": "555000111", "text": huge_text, "parse_mode": "HTML"},
+    )
+    assert direct is not None and direct["ok"] is True
+    assert len(recorded_calls) == 2
+    assert len(recorded_calls[0]["text"]) == 4096
+    assert len(recorded_calls[1]["text"]) == 4096
+    assert "parse_mode" not in recorded_calls[1]
