@@ -2707,3 +2707,133 @@ def test_forge_spec_driven_compliance_rejects_copied_hours_and_cutoff(tmp_path: 
         base_ref="main",
     )
     assert ok is True, err
+
+
+def test_forge_budget_large_reads_final_reminder_and_codebase_anchors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import core.pod_dispatcher as pod_dispatcher_mod
+    from core.pod_dispatcher import (
+        FORGE_MAX_TOOL_ITERATIONS,
+        _build_forge_codebase_anchor_map,
+        _execute_forge_sandbox_pipeline,
+        _execute_forge_sandbox_tool,
+    )
+
+    assert FORGE_MAX_TOOL_ITERATIONS == 36
+
+    # 1. read_file returns up to 500 lines with clear pagination metadata
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    big_file = wt / "big.py"
+    big_file.write_text("\n".join(f"line_{i} = {i}" for i in range(1, 651)), encoding="utf-8")
+
+    read_res = _execute_forge_sandbox_tool(
+        name="read_file",
+        args={"path": "big.py"},
+        worktree_path=wt,
+        repo_root=tmp_path,
+        touched_files=[],
+    )
+    assert read_res["ok"] is True
+    assert read_res["total_lines"] == 650
+    assert read_res["start_line"] == 1
+    assert read_res["end_line"] == 500
+    assert read_res["lines_returned"] == 500
+    assert read_res["has_more"] is True
+    assert read_res["next_start_line"] == 501
+
+    list_res = _execute_forge_sandbox_tool(
+        name="list_files",
+        args={},
+        worktree_path=wt,
+        repo_root=tmp_path,
+        touched_files=[],
+    )
+    assert list_res["ok"] is True
+    assert list_res["count"] == 1
+    assert list_res["total_matched"] == 1
+
+    # 2. Codebase anchor map covers real xau_backtester.py & test_xau_backtester.py
+    real_root = Path(__file__).resolve().parents[1]
+    anchor_text = _build_forge_codebase_anchor_map(real_root, real_root)
+    for expected in (
+        "STRATEGY_ARCHETYPES",
+        "load_xau_bars",
+        "simulate_xau_rr_strategy",
+        "run_xau_backtest_batch",
+        "tests/test_xau_backtester.py",
+    ):
+        assert expected in anchor_text
+
+    # 3. Final 4 iterations reminder & XAU anchor injection in _execute_forge_sandbox_pipeline
+    monkeypatch.setattr(pod_dispatcher_mod, "FORGE_MAX_TOOL_ITERATIONS", 6)
+    seen_prompts: list[list[dict[str, Any]]] = []
+    call_idx = 0
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        nonlocal call_idx
+        body = json.loads(request.content.decode("utf-8"))
+        seen_prompts.append(body["messages"])
+        call_idx += 1
+        if call_idx < 5:
+            msg: dict[str, Any] = {
+                "role": "assistant",
+                "content": "",
+                "tool_calls": [
+                    {
+                        "id": f"tc_{call_idx}",
+                        "type": "function",
+                        "function": {"name": "list_files", "arguments": "{}"},
+                    }
+                ],
+            }
+        else:
+            msg = {
+                "role": "assistant",
+                "content": json.dumps({"summary": "Done after reminder", "files_changed": []}),
+            }
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"message": msg}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            },
+        )
+
+    async def _run() -> dict[str, Any]:
+        async with httpx.AsyncClient(transport=httpx.MockTransport(_handler)) as client:
+            router = SeatRouter(
+                settings=_offline_settings(),
+                http_client=client,
+                seat_loader=lambda: _pod_seat_configs(),
+                api_base_url="https://mock.goat.local/v1",
+                api_key="test-key",
+            )
+            _, _, _, artifact, _, _, _ = await _execute_forge_sandbox_pipeline(
+                task_id="forge-rem-1",
+                effective_spec="Implement strategy",
+                router=router,
+                branch_name="exp/strat-rem",
+                worktree_runner=lambda **_kw: {"passed": True, "diff": "+pass"},
+                department="xau",
+                repo_target="au-playground",
+                repo_root=real_root,
+            )
+            return artifact
+
+    coro = _run()
+    try:
+        while True:
+            coro.send(None)
+    except StopIteration as exc:
+        artifact = exc.value
+
+    assert artifact["passed"] is True
+    assert "Codebase Anchors (" in seen_prompts[0][1]["content"]
+    assert "STRATEGY_ARCHETYPES" in seen_prompts[0][1]["content"]
+    # After step 2 (idx=1 -> remaining=4) and step 3 (idx=2 -> remaining=3), reminder appears
+    final_msgs_text = "\n".join(str(m.get("content") or "") for m in seen_prompts[-1])
+    assert "SYSTEM REMINDER (4 tool iterations remaining)" in final_msgs_text
+    assert "Stop exploratory reads now" in final_msgs_text

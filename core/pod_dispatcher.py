@@ -129,7 +129,8 @@ ENGINE5_SEAT_ID = "5"
 ALPHA_SEAT_ID = "2"
 FORGE_SEAT_ID = "8"
 FORGE_MAX_RETRIES = 2
-FORGE_MAX_TOOL_ITERATIONS = 16
+FORGE_MAX_TOOL_ITERATIONS = 36
+FORGE_FINAL_ITERATIONS_WARNING = 4
 DEFAULT_XAU_REPO = "au-playground"
 WORKTREES_DIR_NAME = "worktrees"
 FORGE_TARGET_REPO = DEFAULT_XAU_REPO
@@ -290,6 +291,10 @@ FORGE_SANDBOX_TOOLS: list[dict[str, Any]] = [
                         "type": "string",
                         "description": "Optional filename glob filter (e.g. '*.py').",
                     },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Max files to return (default 300, max 500).",
+                    },
                 },
             },
         },
@@ -298,7 +303,9 @@ FORGE_SANDBOX_TOOLS: list[dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a text file inside the isolated sandbox worktree.",
+            "description": (
+                "Read a text file inside the isolated sandbox worktree (up to 500 lines per call)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -312,7 +319,9 @@ FORGE_SANDBOX_TOOLS: list[dict[str, Any]] = [
                     },
                     "end_line": {
                         "type": "integer",
-                        "description": "1-based inclusive end line (default 400).",
+                        "description": (
+                            "1-based inclusive end line (default start_line + 499; max 500 lines)."
+                        ),
                     },
                 },
                 "required": ["path"],
@@ -2651,6 +2660,7 @@ def _execute_forge_sandbox_tool(
     if tool == "list_files":
         subdir = str(args.get("subdir") or "").strip().replace("\\", "/").lstrip("/")
         glob_pat = str(args.get("glob_pattern") or "").strip()
+        max_items = max(1, min(500, int(args.get("limit") or 300)))
         try:
             base_dir = _resolve_worktree_file_path(wt_root, subdir) if subdir else wt_root
         except ValueError as exc:
@@ -2658,6 +2668,7 @@ def _execute_forge_sandbox_tool(
         if not base_dir.exists() or not base_dir.is_dir():
             return {"ok": False, "error": f"Directory not found: {subdir or '.'}"}
         results: list[str] = []
+        total_matched = 0
         for dirpath, dirnames, filenames in os.walk(base_dir):
             dirnames[:] = sorted(d for d in dirnames if d not in _FORGE_IGNORED_DIRS)
             for fname in sorted(filenames):
@@ -2665,12 +2676,16 @@ def _execute_forge_sandbox_tool(
                 rel = fpath.relative_to(wt_root).as_posix()
                 if glob_pat and not Path(fname).match(glob_pat) and not Path(rel).match(glob_pat):
                     continue
-                results.append(rel)
-                if len(results) >= 200:
-                    break
-            if len(results) >= 200:
-                break
-        return {"ok": True, "files": results, "truncated": len(results) >= 200}
+                total_matched += 1
+                if len(results) < max_items:
+                    results.append(rel)
+        return {
+            "ok": True,
+            "files": results,
+            "count": len(results),
+            "total_matched": total_matched,
+            "truncated": total_matched > len(results),
+        }
 
     if tool == "read_file":
         rel_path = str(args.get("path") or "")
@@ -2680,19 +2695,29 @@ def _execute_forge_sandbox_tool(
             return {"ok": False, "error": str(exc)}
         if not fpath.exists() or not fpath.is_file():
             return {"ok": False, "error": f"File not found: {rel_path}"}
-        start_line = max(1, int(args.get("start_line") or 1))
-        end_line = max(start_line, min(start_line + 499, int(args.get("end_line") or 400)))
         all_lines = fpath.read_text(encoding="utf-8", errors="replace").splitlines()
+        total_lines = len(all_lines)
+        start_line = max(1, int(args.get("start_line") or 1))
+        requested_end = int(args.get("end_line") or (start_line + 499))
+        end_line = max(start_line, min(start_line + 499, requested_end))
         selected = all_lines[start_line - 1 : end_line]
+        actual_end = min(end_line, total_lines)
         content = "\n".join(f"{start_line + idx}: {line}" for idx, line in enumerate(selected))
-        if len(content) > 20_000:
-            content = content[:20_000] + "\n...[truncated]"
+        char_truncated = False
+        if len(content) > 32_000:
+            content = content[:32_000] + "\n...[truncated]"
+            char_truncated = True
+        has_more = actual_end < total_lines
         return {
             "ok": True,
             "path": fpath.relative_to(wt_root).as_posix(),
-            "total_lines": len(all_lines),
+            "total_lines": total_lines,
             "start_line": start_line,
-            "end_line": min(end_line, len(all_lines)),
+            "end_line": actual_end,
+            "lines_returned": len(selected),
+            "has_more": has_more,
+            "next_start_line": actual_end + 1 if has_more else None,
+            "truncated": char_truncated,
             "content": content,
         }
 
@@ -3883,6 +3908,83 @@ def _parse_forge_tool_call(
     return call_id, name, {}, f"Unsupported tool arguments type: {type(raw_args).__name__}"
 
 
+_XAU_ANCHOR_SYMBOLS: frozenset[str] = frozenset(
+    {
+        "STRATEGY_ARCHETYPES",
+        "is_archetype_implemented",
+        "load_xau_bars",
+        "_parse_session_window_minutes",
+        "simulate_xau_rr_strategy",
+        "_seat4_validate_params",
+        "_seat4_validate_results",
+        "_seat6_blind_qa",
+        "run_xau_backtest_batch",
+    }
+)
+
+
+def _build_forge_codebase_anchor_map(worktree_path: Path, repo_root: Path) -> str:
+    """Build a compact AST line-range anchor map of xau_backtester & tests for Forge Turn 1."""
+    base = (
+        worktree_path
+        if (worktree_path / "src" / "aurelia" / "xau_backtester.py").exists()
+        else repo_root
+    )
+    backtester_path = base / "src" / "aurelia" / "xau_backtester.py"
+    test_path = base / "tests" / "test_xau_backtester.py"
+    if not backtester_path.exists() and not test_path.exists():
+        return ""
+
+    sections: list[str] = [
+        "Codebase Anchors (jump directly with `read_file` start_line/end_line):"
+    ]
+    if backtester_path.exists():
+        src = backtester_path.read_text(encoding="utf-8", errors="ignore")
+        total_lines = len(src.splitlines())
+        anchors: list[str] = []
+        try:
+            tree = ast.parse(src, filename="src/aurelia/xau_backtester.py")
+            for node in tree.body:
+                end_ln = getattr(node, "end_lineno", node.lineno)
+                if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                    if node.target.id in _XAU_ANCHOR_SYMBOLS:
+                        anchors.append(f"  * {node.target.id}: L{node.lineno}-{end_ln}")
+                elif (
+                    isinstance(node, ast.Assign)
+                    and len(node.targets) == 1
+                    and isinstance(node.targets[0], ast.Name)
+                    and node.targets[0].id in _XAU_ANCHOR_SYMBOLS
+                ):
+                    anchors.append(f"  * {node.targets[0].id}: L{node.lineno}-{end_ln}")
+                elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    is_sim = node.name.startswith("_simulate_") and node.name.endswith(
+                        "_single_run"
+                    )
+                    if node.name in _XAU_ANCHOR_SYMBOLS or is_sim:
+                        anchors.append(f"  * {node.name}: L{node.lineno}-{end_ln}")
+        except SyntaxError:
+            pass
+        sections.append(f"- src/aurelia/xau_backtester.py ({total_lines} lines):")
+        sections.extend(anchors)
+
+    if test_path.exists():
+        tsrc = test_path.read_text(encoding="utf-8", errors="ignore")
+        t_total = len(tsrc.splitlines())
+        t_anchors: list[str] = []
+        try:
+            ttree = ast.parse(tsrc, filename="tests/test_xau_backtester.py")
+            for node in ttree.body:
+                if isinstance(node, ast.ClassDef):
+                    end_ln = getattr(node, "end_lineno", node.lineno)
+                    t_anchors.append(f"  * {node.name}: L{node.lineno}-{end_ln}")
+        except SyntaxError:
+            pass
+        sections.append(f"- tests/test_xau_backtester.py ({t_total} lines):")
+        sections.extend(t_anchors)
+
+    return "\n".join(sections)
+
+
 async def _execute_forge_sandbox_pipeline(
     *,
     task_id: str,
@@ -3947,9 +4049,16 @@ async def _execute_forge_sandbox_pipeline(
             break
 
         prompt = effective_spec
+        if (
+            (resolved_dept == "xau" or resolved_repo == DEFAULT_XAU_REPO)
+            and "Codebase Anchors (" not in prompt
+        ):
+            anchor_map = _build_forge_codebase_anchor_map(resolved_wt_path, root)
+            if anchor_map:
+                prompt = f"{prompt}\n\n{anchor_map}"
         if last_feedback:
             prompt = (
-                f"{effective_spec}\n\n"
+                f"{prompt}\n\n"
                 f"Previous pytest/ruff feedback (attempt {attempt}):\n{last_feedback}"
             )
 
@@ -4011,6 +4120,18 @@ async def _execute_forge_sandbox_pipeline(
                         "role": "tool",
                         "tool_call_id": call_id,
                         "content": json.dumps(tool_result, default=str),
+                    }
+                )
+            remaining_iters = FORGE_MAX_TOOL_ITERATIONS - (_tool_step + 1)
+            if 0 < remaining_iters <= FORGE_FINAL_ITERATIONS_WARNING:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": (
+                            f"SYSTEM REMINDER ({remaining_iters} tool iterations remaining): "
+                            "Stop exploratory reads now, complete your edits, and run "
+                            "`ruff check .` plus targeted `pytest` immediately."
+                        ),
                     }
                 )
         else:
@@ -4164,13 +4285,15 @@ async def _execute_track_b_forge_workflow(
     resolved_proposal_id = str(proposal_id or merged_spec.get("proposal_id") or "")
     slug = re.sub(r"[^a-z0-9_-]+", "-", archetype).strip("-") or "custom"
     resolved_branch = (branch_name or f"{FORGE_BRANCH_PREFIX}strat-{slug}").strip()
-    resolved_repo, _ = resolve_forge_worktree(
+    resolved_repo, resolved_wt_path = resolve_forge_worktree(
         department="xau",
         repo_target=repo_target or DEFAULT_XAU_REPO,
     )
     active_runner = worktree_runner if worktree_runner is not None else run_forge_worktree_checks
 
     spec_json_block = json.dumps(merged_spec, indent=2, sort_keys=True, default=str)
+    anchor_map = _build_forge_codebase_anchor_map(resolved_wt_path, _repo_root())
+    anchor_section = f"\n\n{anchor_map}" if anchor_map else ""
     forge_prompt = (
         f"Implement deterministic XAU/USD OHLC simulator for unimplemented archetype "
         f"`{archetype}` ({timeframe}, {merged_spec.get('session_window')}, "
@@ -4179,7 +4302,8 @@ async def _execute_track_b_forge_workflow(
         f"MUST derive entry window, flat cutoff, timeframe, and R:R strictly from "
         f"spec_json and Nova counter-constraints (never copy hardcoded session hours or "
         f"cutoffs from other strategies).\n"
-        f"Authoritative Spec JSON:\n{spec_json_block}\n\n"
+        f"Authoritative Spec JSON:\n{spec_json_block}"
+        f"{anchor_section}\n\n"
         f"Spec:\n{effective_spec}"
     )
     (
